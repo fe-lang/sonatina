@@ -16,10 +16,10 @@ functions:
 
 --------------- OBSERVABILITY ---------------
 
-object schema=0.3.0
+object schema=0.4.0
 totals section_bytes=196 code=36 data=160 embed=0 mapped=0 unmapped=36
 
-section runtime schema=0.3.0
+section runtime schema=0.4.0
 bytes total=196 code=36 data=160 embed=0
 coverage mapped=0 unmapped=36
 unmapped missing_provenance=36 no_machine_inst=0 label_or_fixup_only=0 synthetic=0 unknown=0

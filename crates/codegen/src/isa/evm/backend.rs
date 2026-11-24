@@ -132,6 +132,12 @@ impl EvmBackend {
         self
     }
 
+    /// Record what the stack allocator plans for each function: the text trace of
+    /// [`EvmPreparedSection::stackify_trace`] and the stack before each instruction, which the
+    /// compiler derives the exported operand stack records from. The trace text is unchanged by
+    /// the records. Recording observes the allocation and does not change generated code. It is
+    /// off by default. When it is off, no trace is collected and no replay runs; some empty
+    /// capture fields remain.
     pub fn with_stackify_trace_capture(mut self, enable: bool) -> Self {
         self.capture_stackify_trace = enable;
         self

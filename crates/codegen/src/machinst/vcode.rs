@@ -3,9 +3,10 @@ use cranelift_entity::{
     entity_impl,
     packed_option::{PackedOption, ReservedValue},
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use sonatina_ir::{
-    BlockId, InstId, U256,
+    BlockId, InstId, U256, ValueId,
     inst::data::SymbolRef,
     ir_writer::{FuncWriteCtx, FunctionSignature, InstStatement, IrWrite},
     module::FuncRef,
@@ -80,6 +81,52 @@ pub enum VCodeFixup {
     JumpTable(JumpTableFixup),
 }
 
+/// What the words an opcode leaves on the stack hold, identified on the code as the allocator
+/// planned it (right after lowering, before any rewrite).
+///
+/// Capture only: the operand stack records are derived from it, and no pass reads it to make a
+/// code decision. See [`VCode::stack_words`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProducedWords<Op> {
+    /// The operation when the words were identified.
+    pub op: Op,
+    /// The block the opcode was in.
+    pub block: BlockId,
+    /// Output 0 (the top word) first: the machine value that the word holds, or `None`. For the
+    /// `JUMPDEST` that a call returns to, the words the callee leaves, one per result.
+    pub values: SmallVec<[Option<ValueId>; 1]>,
+}
+
+/// The words in which the paths into a label-target `JUMPDEST` differ, identified on the code as
+/// the allocator planned it. Capture only: no pass reads it to make a code decision. See
+/// [`VCode::stack_join_words`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JoinWords {
+    /// The block the `JUMPDEST` was in.
+    pub block: BlockId,
+    /// The number of words on the stack at the `JUMPDEST`.
+    pub height: usize,
+    /// Per differing depth (0 is the top), the machine value that a later record gives it.
+    pub values: SmallVec<[(u16, Option<ValueId>); 2]>,
+}
+
+/// Why the compiler could not confirm the stack allocation of a block against the code it
+/// lowered. Each is a defect of the compiler, never of its input.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StackCaptureFault {
+    /// A record disagrees with the replay: a word, a binding, or the height.
+    Conflict,
+    /// The opcodes before the first instruction do not leave the start stack, or the state is not
+    /// known at the first instruction.
+    PrefixChangesStack,
+    /// An instruction's opcodes are not contiguous in the code as lowered.
+    RunsNotContiguous,
+    /// An instruction emits opcodes but has no record.
+    InstWithoutRecord,
+    /// A record lists a call continuation (no instruction starts with one).
+    ContinuationInRecord,
+}
+
 pub struct VCode<Op> {
     pub insts: PrimaryMap<VCodeInst, Op>,
     pub inst_ir: SecondaryMap<VCodeInst, PackedOption<InstId>>,
@@ -109,6 +156,29 @@ pub struct VCode<Op> {
     /// Each spill store and reload lowering emitted, in emission order, when
     /// `record_lowering`.
     pub spill_points: Vec<SpillPoint>,
+
+    /// Which machine value each word that an opcode produced holds, identified on the code as
+    /// planned. Filled only when stack plan capture is on, otherwise empty. Capture-only: it is
+    /// never read to make a code decision.
+    ///
+    /// A pass after lowering may delete, move and rewrite opcodes. An opcode that stays in the
+    /// code with the same operation must compute the same value as before (it may read its
+    /// operands from other places). A pass that changes an opcode's operation in place, or creates
+    /// an opcode, gives it no identity, and the word it produces is listed as a temporary. The
+    /// derivation of the operand stack records checks the operation before it uses an entry.
+    pub stack_words: FxHashMap<VCodeInst, ProducedWords<Op>>,
+    /// The words in which the paths into a label-target `JUMPDEST` differ, identified on the code
+    /// as planned. Capture only, never read to make a code decision. An entry of `stack_words`
+    /// for a `JUMPDEST` always means the continuation of a call, so the two are kept apart.
+    pub stack_join_words: FxHashMap<VCodeInst, JoinWords>,
+    /// Blocks whose start stack is their first planned record: the opcodes before the first
+    /// planned instruction leave the stack as they found it. Capture-only, like `stack_words`.
+    pub stack_checked_entries: FxHashSet<BlockId>,
+    /// The blocks whose stack allocation could not be confirmed against the code as lowered, with
+    /// the instruction where the replay noticed and the kind of the disagreement. A block that is
+    /// listed has no entry in `stack_words`, `stack_join_words` and `stack_checked_entries`, so it
+    /// has no records. Capture only.
+    pub stack_capture_faults: Vec<(BlockId, Option<InstId>, StackCaptureFault)>,
 }
 
 impl<Op> VCode<Op> {
@@ -286,6 +356,10 @@ impl<Op> Default for VCode<Op> {
             redirects: Vec::new(),
             redirect_set: HashSet::new(),
             spill_points: Vec::new(),
+            stack_words: FxHashMap::default(),
+            stack_checked_entries: FxHashSet::default(),
+            stack_join_words: FxHashMap::default(),
+            stack_capture_faults: Vec::new(),
         }
     }
 }

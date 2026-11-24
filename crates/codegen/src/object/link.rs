@@ -1,6 +1,10 @@
 use crate::{
     isa::evm::{
-        EvmBackend, EvmPreparedSection, PushWidthPolicy, opcode::OpCode, record_section_lowering,
+        EvmBackend, EvmPreparedSection, LateCleanupProfile, PushWidthPolicy,
+        opcode::OpCode,
+        record_section_lowering,
+        stack_plan::{OpcodeStack, StackEntry, StackPlan, StackValue},
+        stack_replay::{EmittedWord, emitted_stacks, unconfirmed_blocks},
     },
     machinst::{
         assemble::{CodeUnitOwner, LayoutError, ObjectLayout},
@@ -22,8 +26,8 @@ use tracing::{debug_span, info_span, trace_span};
 use super::{
     CompileOptions,
     artifact::{
-        MachineInstId, OBSERVABILITY_SCHEMA_VERSION, PcAttribution, PcMapEntry, PcMapUnit,
-        SectionArtifact, SectionObservability, SymbolDef, SymbolId, UnmappedReason,
+        FunctionStackPlan, MachineInstId, OBSERVABILITY_SCHEMA_VERSION, PcAttribution, PcMapEntry,
+        PcMapUnit, SectionArtifact, SectionObservability, SymbolDef, SymbolId, UnmappedReason,
         UnmappedReasonCoverage,
     },
     geas,
@@ -48,6 +52,7 @@ struct BuildSectionObservabilityInput<'a, Op> {
     embeds: &'a [SectionEmbed<'a>],
     section: &'a SectionName,
     section_bytes: u32,
+    stack_plans: Vec<FunctionStackPlan>,
 }
 
 pub(crate) struct SectionEmbed<'a> {
@@ -397,6 +402,13 @@ pub(crate) fn link_section(
                         embeds,
                         section,
                         section_bytes,
+                        stack_plans: collect_stack_plans(
+                            backend,
+                            prepared,
+                            &layout,
+                            &layout_func_refs,
+                            module,
+                        ),
                     })
                     .map_err(LinkSectionError::Link)?
                 })
@@ -560,6 +572,80 @@ pub(super) fn symbol_id(sym: &SymbolRef) -> SymbolId {
     }
 }
 
+/// The operand stack records of the functions that were laid out, in the order of `funcs`: the
+/// stack before selected opcodes of the code as emitted (see [`StackPlan`]). Empty when the
+/// prepared section captured no plan.
+///
+/// Records are derived at optimization level 0 only. Above it the passes after lowering change
+/// the code in ways that the derivation does not follow, so each function has an entry with no
+/// records and the count of the blocks whose allocation could not be confirmed, which the
+/// capture checks at every level.
+fn collect_stack_plans(
+    backend: &EvmBackend,
+    prepared: &EvmPreparedSection,
+    layout: &ObjectLayout<OpCode>,
+    funcs: &[FuncRef],
+    module: &Module,
+) -> Vec<FunctionStackPlan> {
+    let with_records = backend.late_cleanup_profile == LateCleanupProfile::Off;
+    funcs
+        .iter()
+        .filter_map(|&func| {
+            let planned = prepared.planned_stacks(func)?;
+            let func_layout = layout.func_layout(func)?;
+            let vcode = func_layout.vcode();
+            let unconfirmed_blocks = unconfirmed_blocks(vcode);
+
+            let mut stacks = if with_records {
+                // A value is live while an identity instruction (`black_box`) result made from it
+                // is read: its word is a copy of the operand's.
+                let identity_results = planned.identity_results();
+                let emitted = emitted_stacks(vcode, func_layout.block_order(), planned);
+                module.func_store.view(func, |function| {
+                    emitted
+                        .into_iter()
+                        .map(|record| OpcodeStack {
+                            pc: func_layout.insn_offset(record.at),
+                            stack: record
+                                .words
+                                .iter()
+                                .map(|word| match *word {
+                                    EmittedWord::Value(value) => {
+                                        let constant = function.dfg.value_is_imm(value);
+                                        let live = record.pending_inst.is_none_or(|inst| {
+                                            planned.is_live(inst, value, &identity_results)
+                                        });
+                                        StackEntry::Value(StackValue {
+                                            value,
+                                            dead: !constant && !live,
+                                            constant,
+                                            labels: function.dfg.value_labels(value).to_vec(),
+                                        })
+                                    }
+                                    EmittedWord::ReturnAddress => StackEntry::ReturnAddress,
+                                    EmittedWord::CallContinuation => StackEntry::CallContinuation,
+                                    EmittedWord::Temporary => StackEntry::Temporary,
+                                })
+                                .collect(),
+                        })
+                        .collect::<Vec<_>>()
+                })
+            } else {
+                Vec::new()
+            };
+            stacks.sort_by_key(|record| record.pc);
+            Some(FunctionStackPlan {
+                func,
+                func_name: module.ctx.func_sig(func, |sig| sig.name().to_string()),
+                plan: StackPlan {
+                    stacks,
+                    unconfirmed_blocks,
+                },
+            })
+        })
+        .collect()
+}
+
 fn build_section_observability<Op>(
     input: BuildSectionObservabilityInput<'_, Op>,
 ) -> Result<SectionObservability, String> {
@@ -573,6 +659,7 @@ fn build_section_observability<Op>(
         embeds,
         section,
         section_bytes,
+        stack_plans,
     } = input;
 
     let code_bytes = layout.code_end();
@@ -815,6 +902,7 @@ fn build_section_observability<Op>(
         unmapped_code_bytes,
         unmapped_reason_coverage,
         pc_map,
+        stack_plans,
     })
 }
 

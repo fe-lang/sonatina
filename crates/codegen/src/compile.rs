@@ -393,6 +393,7 @@ pub struct EvmCompiler {
     emit_observability: bool,
     emit_lowering: bool,
     emit_geas: bool,
+    emit_stack_plans: bool,
     cost_policy: Option<EvmCostPolicy>,
     max_runtime_bytes_override: Option<Option<usize>>,
     #[cfg(test)]
@@ -498,6 +499,30 @@ impl EvmCompiler {
     #[cfg(test)]
     pub(crate) fn with_test_initial_runtime_budget(mut self, budget: usize) -> Self {
         self.test_initial_runtime_budget = Some(budget);
+        self
+    }
+
+    /// Export the operand stack before selected opcodes of every function in
+    /// [`SectionObservability::stack_plans`](crate::object::SectionObservability::stack_plans),
+    /// keyed by program counter.
+    ///
+    /// The records only appear in observability data, so this has an effect only together with
+    /// [`Self::with_observability`]: without it nothing is captured. Capturing records what the
+    /// stack allocator decided and does not change a decision: section bytes and PC maps are the
+    /// same with it on and off, which the tests check over the EVM test fixtures. When capture is
+    /// off, no trace is collected and no replay runs; some empty capture fields remain in the
+    /// compiler's data structures.
+    ///
+    /// Records are produced only at [`OptLevel::O0`], where the late cleanup profile is off. Above
+    /// it each function has an entry with no records and the count of blocks whose allocation could
+    /// not be confirmed, because the passes that run after lowering at higher levels change which
+    /// code runs in ways that the records do not follow, while the allocation is still checked
+    /// against the lowered code at every level. See
+    /// [`StackPlan`](crate::isa::evm::stack_plan::StackPlan) for what a record means, and
+    /// [`SectionArtifact::stack_before`](crate::object::SectionArtifact::stack_before) for the
+    /// stack before any opcode.
+    pub fn with_stack_plans(mut self, on: bool) -> Self {
+        self.emit_stack_plans = on;
         self
     }
 }
@@ -677,7 +702,8 @@ impl Backend for EvmCompiler {
             None
         };
         let backend = evm_backend_for_module(module, options.opt_level, policy, max_runtime_bytes)?
-            .with_lowering_record(self.emit_lowering);
+            .with_lowering_record(self.emit_lowering)
+            .with_stackify_trace_capture(self.emit_stack_plans && self.emit_observability);
         let opts = CompileOptions {
             emit_symtab: self.emit_symbol_table,
             emit_observability: self.emit_observability,
@@ -696,7 +722,8 @@ impl Backend for EvmCompiler {
         let fallback_policy = EvmCostPolicy::min_size().with_max_runtime_bytes(None);
         let backend =
             evm_backend_for_module(module, options.opt_level, Some(fallback_policy), None)?
-                .with_lowering_record(self.emit_lowering);
+                .with_lowering_record(self.emit_lowering)
+                .with_stackify_trace_capture(self.emit_stack_plans && self.emit_observability);
         let opts = CompileOptions {
             emit_symtab: self.emit_symbol_table,
             emit_observability: self.emit_observability,
@@ -788,6 +815,14 @@ impl EvmCompile {
 
     pub fn with_observability(mut self, on: bool) -> Self {
         self.inner.backend = self.inner.backend.with_observability(on);
+        self
+    }
+
+    /// Export the operand stack records; see [`EvmCompiler::with_stack_plans`]. Has an effect
+    /// only together with [`Self::with_observability`], and records are produced at
+    /// [`OptLevel::O0`] only: above it each function has an entry with no records.
+    pub fn with_stack_plans(mut self, on: bool) -> Self {
+        self.inner.backend = self.inner.backend.with_stack_plans(on);
         self
     }
 

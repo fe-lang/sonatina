@@ -72,6 +72,7 @@ use super::{
     pipeline::EvmPipeline,
     ptr_escape::PtrEscapeSummaries,
     ptr_provenance::compute_provenance,
+    stack_plan::PlannedStacks,
     static_arena_alloc::alloca_size_words,
 };
 
@@ -270,6 +271,16 @@ impl EvmPreparedSection {
             .and_then(|plan| plan.stackify_trace.as_deref())
     }
 
+    /// What the allocator planned for `func`, when the backend captured it (see
+    /// [`EvmBackend::with_stackify_trace_capture`]). It is the structured form of
+    /// [`Self::stackify_trace`], from the same planning, and the input of the exported stack
+    /// records.
+    pub(crate) fn planned_stacks(&self, func: FuncRef) -> Option<&PlannedStacks> {
+        self.function_plans
+            .get(&func)
+            .and_then(|plan| plan.planned_stacks.as_ref())
+    }
+
     pub(crate) fn section_plan(&self) -> &EvmSectionPlan {
         &self.section_plan
     }
@@ -300,6 +311,8 @@ pub(crate) struct EvmFunctionPlan {
     pub(crate) entry_free_ptr: Option<(u32, DynSpInitKind)>,
     pub(crate) function_entry_jumpdest: bool,
     pub(crate) stackify_trace: Option<String>,
+    /// The structured form of the trace, captured with it.
+    pub(crate) planned_stacks: Option<PlannedStacks>,
 }
 
 #[derive(Clone, Copy)]
@@ -933,6 +946,29 @@ pub(crate) fn prepare_section(
     prepare_machine_section_after_pipeline(backend, work, funcs, ptr_escape, membership)
 }
 
+/// For each result of an instruction whose result is its operand (today only `black_box`, which
+/// emits no opcode and leaves the operand on the stack), the operand. The derivation of the
+/// operand stack records treats the two as holding the same number.
+fn black_box_identities(function: &Function) -> FxHashMap<ValueId, ValueId> {
+    let machine = EvmMachine::new(function.ctx().triple);
+    let inst_set = machine.inst_set();
+    let mut identities = FxHashMap::default();
+    for block in function.layout.iter_block() {
+        for inst in function.layout.iter_inst(block) {
+            let data = function.dfg.inst(inst);
+            if !inst_set.contains_inst(data) {
+                continue;
+            }
+            if let EvmMachineInstKind::BlackBox(black_box) = inst_set.resolve_inst(data)
+                && let Some(&result) = function.dfg.inst_results(inst).first()
+            {
+                identities.insert(result, *black_box.arg());
+            }
+        }
+    }
+    identities
+}
+
 fn prepare_machine_section_after_pipeline(
     backend: &EvmBackend,
     work: SectionWorkModule,
@@ -1239,13 +1275,18 @@ fn prepare_machine_section_after_pipeline(
                 } else {
                     emitted_block_order
                 };
-                let stackify_trace = stackify_trace.map(|trace| {
-                    machine
-                        .work
-                        .module()
-                        .func_store
-                        .view(func, |function| trace.render(function, &final_spills.alloc))
-                });
+                let (stackify_trace, planned_stacks) = match stackify_trace {
+                    Some(trace) => {
+                        let (text, planned) =
+                            machine.work.module().func_store.view(func, |function| {
+                                let mut planned = trace.planned_stacks(function);
+                                planned.identities = black_box_identities(function);
+                                (trace.render(function, &final_spills.alloc), planned)
+                            });
+                        (Some(text), Some(planned))
+                    }
+                    None => (None, None),
+                };
                 Ok::<_, String>((
                     func,
                     final_spills.required_reserve,
@@ -1261,6 +1302,7 @@ fn prepare_machine_section_after_pipeline(
                         entry_free_ptr: None,
                         function_entry_jumpdest: function_entry_jump_targets.contains(&func),
                         stackify_trace,
+                        planned_stacks,
                     },
                 ))
             },
