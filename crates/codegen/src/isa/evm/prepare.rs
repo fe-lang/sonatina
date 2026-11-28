@@ -408,10 +408,13 @@ pub(crate) enum MemoryLayoutReservation {
     ConservativeFloor,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct SectionMemoryLayout {
     max_reserved_end: u32,
     conservative_floor: bool,
+    /// The word-aligned end of the module's fixed region (`docs/memory.md`,
+    /// E2), which every access with no allocation origin stays below.
+    fixed_region_end: u32,
 }
 
 impl SectionMemoryLayout {
@@ -435,7 +438,7 @@ impl SectionMemoryLayout {
     fn arena_base(&self) -> u32 {
         let base = memory_plan::align_up_to_word(self.max_reserved_end).unwrap_or(STATIC_BASE);
         if self.conservative_floor {
-            base.max(STATIC_BASE)
+            base.max(self.fixed_region_end)
         } else {
             base
         }
@@ -885,7 +888,17 @@ pub(crate) fn scan_fixed_reservations(
     backend: &EvmBackend,
     analyses: &FxHashMap<FuncRef, memory_plan::FuncPreAnalysis>,
 ) -> Result<SectionMemoryLayout, String> {
-    let mut layout = SectionMemoryLayout::default();
+    // A literal access is reserved exactly. Any other access with no
+    // allocation origin lies in the fixed region, so it raises the arena to the
+    // region's end.
+    let limit = module.ctx.evm_fixed_memory_limit.unwrap_or(STATIC_BASE);
+    let mut layout = SectionMemoryLayout {
+        max_reserved_end: 0,
+        conservative_floor: false,
+        fixed_region_end: memory_plan::align_up_to_word(limit).ok_or_else(|| {
+            format!("EVM fixed memory limit 0x{limit:x} does not end within a 32-bit word")
+        })?,
+    };
     for &func in funcs {
         let analysis = expect_func_entry(analyses, func, "pre-analysis");
         module.func_store.view(func, |function| {

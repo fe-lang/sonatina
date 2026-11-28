@@ -2322,6 +2322,31 @@ fn prune_unreachable_funcs_for_optimized_evm_snapshots(
     }
 }
 
+/// The Osaka backend with the profiles of `opt_pipeline`.
+fn evm_test_backend(opt_pipeline: EvmOptPipeline, stackify_reach_depth: u8) -> EvmBackend {
+    EvmBackend::new(Evm::new(sonatina_triple::TargetTriple {
+        architecture: Architecture::Evm,
+        vendor: Vendor::Ethereum,
+        operating_system: OperatingSystem::Evm(sonatina_triple::EvmVersion::Osaka),
+    }))
+    .with_stackify_reach_depth(stackify_reach_depth)
+    .with_late_cleanup_profile(match opt_pipeline {
+        EvmOptPipeline::O0 => LateCleanupProfile::Off,
+        EvmOptPipeline::O1 | EvmOptPipeline::O2 => LateCleanupProfile::Speed,
+        EvmOptPipeline::Os => LateCleanupProfile::Size,
+    })
+    .with_stackify_search_profile(match opt_pipeline {
+        EvmOptPipeline::O0 => StackifySearchProfile::Fast,
+        EvmOptPipeline::O1 => StackifySearchProfile::GreedyWide,
+        EvmOptPipeline::Os | EvmOptPipeline::O2 => StackifySearchProfile::Exact,
+    })
+    .with_immediate_materialization_mode(match opt_pipeline {
+        EvmOptPipeline::Os => ImmediateMaterializationMode::Size,
+        EvmOptPipeline::O2 => ImmediateMaterializationMode::Balanced,
+        EvmOptPipeline::O0 | EvmOptPipeline::O1 => ImmediateMaterializationMode::Gas,
+    })
+}
+
 #[dir_test(
     dir: "$CARGO_MANIFEST_DIR/test_files/evm",
     glob: "*.sntn"
@@ -2373,31 +2398,8 @@ fn test_evm(fixture: Fixture<&str>) {
         })
         .collect();
 
-    let stackify_search_profile = match opt_pipeline {
-        EvmOptPipeline::O0 => StackifySearchProfile::Fast,
-        EvmOptPipeline::O1 => StackifySearchProfile::GreedyWide,
-        EvmOptPipeline::Os | EvmOptPipeline::O2 => StackifySearchProfile::Exact,
-    };
-
-    let backend = EvmBackend::new(Evm::new(sonatina_triple::TargetTriple {
-        architecture: Architecture::Evm,
-        vendor: Vendor::Ethereum,
-        operating_system: OperatingSystem::Evm(sonatina_triple::EvmVersion::Osaka),
-    }))
-    .with_stackify_reach_depth(stackify_reach_depth)
-    .with_late_cleanup_profile(match opt_pipeline {
-        EvmOptPipeline::O0 => LateCleanupProfile::Off,
-        EvmOptPipeline::O1 => LateCleanupProfile::Speed,
-        EvmOptPipeline::Os => LateCleanupProfile::Size,
-        EvmOptPipeline::O2 => LateCleanupProfile::Speed,
-    })
-    .with_stackify_search_profile(stackify_search_profile)
-    .with_stackify_trace_capture(emit_stackify_trace)
-    .with_immediate_materialization_mode(match opt_pipeline {
-        EvmOptPipeline::Os => ImmediateMaterializationMode::Size,
-        EvmOptPipeline::O2 => ImmediateMaterializationMode::Balanced,
-        EvmOptPipeline::O0 | EvmOptPipeline::O1 => ImmediateMaterializationMode::Gas,
-    });
+    let backend = evm_test_backend(opt_pipeline, stackify_reach_depth)
+        .with_stackify_trace_capture(emit_stackify_trace);
 
     let prepared = backend.prepare_section(SectionWorkModule::from_roots(
         &parsed.module,
@@ -3776,6 +3778,55 @@ fn memory_planning_at_all_optimization_levels() {
 )]
 fn test_evm_execution(fixture: Fixture<&str>) {
     assert_evm_cases_at_all_optimization_levels(fixture.path(), fixture.content());
+}
+
+/// Runs each fixture's cases at every optimization level with its
+/// `stack_reach`, so that values spill around its fixed-address accesses
+/// (`docs/memory.md`, E2).
+#[dir_test(
+    dir: "$CARGO_MANIFEST_DIR/test_files/evm_fixed_region",
+    glob: "*.sntn"
+)]
+fn test_evm_fixed_region(fixture: Fixture<&str>) {
+    let verifier_cfg = VerifierConfig::for_level(VerificationLevel::Full);
+    let opts = CompileOptions {
+        fixup_policy: PushWidthPolicy::MinimalRelax,
+        emit_symtab: false,
+        emit_observability: false,
+        emit_lowering: false,
+        verifier_cfg: VerifierConfig::for_level(VerificationLevel::Fast),
+    };
+    for opt_pipeline in [
+        EvmOptPipeline::O0,
+        EvmOptPipeline::O1,
+        EvmOptPipeline::Os,
+        EvmOptPipeline::O2,
+    ] {
+        let name = format!("{} O{}", fixture.path(), opt_pipeline.as_label());
+        let mut parsed = parse_sona(fixture.content());
+        verify_module_or_panic(&parsed.module, &verifier_cfg);
+        let comments = &parsed.debug.module_comments;
+        let stack_reach = evm_directives::parse_evm_config(comments)
+            .unwrap()
+            .stack_reach
+            .unwrap_or(16);
+        let cases = evm_directives::parse_evm_cases(comments).unwrap();
+        assert!(!cases.is_empty(), "{name}: missing evm.case directives");
+        run_opt_pipeline(&mut parsed.module, opt_pipeline);
+        prune_unreachable_funcs_for_optimized_evm_snapshots(&mut parsed.module, opt_pipeline);
+        let backend = evm_test_backend(opt_pipeline, stack_reach);
+        let artifacts = compile_all_objects(&parsed.module, &backend, &opts)
+            .unwrap_or_else(|errs| panic!("{name}: {errs:?}"));
+        let runtime = artifacts[0]
+            .sections
+            .iter()
+            .find(|(name, _)| name.0 == "runtime")
+            .unwrap();
+        for case in &cases {
+            let result = EvmHarness::from_runtime(&runtime.1.bytes).call(&case.calldata);
+            assert_case(case, &result, &name);
+        }
+    }
 }
 
 fn assert_evm_cases_at_all_optimization_levels(name: &str, source: &str) {

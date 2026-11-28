@@ -1,0 +1,39 @@
+#! evm.config: { stack_reach: 2 }
+#! evm.case: ok
+#!   calldata: u256(1) u256(2) u256(3) u256(4)
+#!   expect: return u256(26) u256(99)
+
+target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x200
+
+func public %entry() {
+block0:
+    v1.i256 = evm_calldata_load 0.i256;
+    v2.i256 = evm_calldata_load 32.i256;
+    v3.i256 = evm_calldata_load 64.i256;
+    v4.i256 = evm_calldata_load 96.i256;
+    v30.i256 = mul v1 3.i256;
+    v31.i256 = mul v2 4.i256;
+    v32.i256 = mul v3 5.i256;
+    v40.i1 = eq v4 4.i256;
+    br v40 block1 block2;
+block1:
+    jump block3;
+block2:
+    jump block3;
+block3:
+    v5.i256 = phi (160.i256 block1) (192.i256 block2);
+    evm_mstore v5 99.i256;
+    v101.i256 = add v30 v31;
+    v102.i256 = add v101 v32;
+    v12.i256 = evm_mload v5;
+    evm_mstore 0.i256 v102;
+    evm_mstore 32.i256 v12;
+    evm_return 0.i256 64.i256;
+}
+
+object @Contract {
+  section runtime {
+    entry %entry;
+  }
+}
