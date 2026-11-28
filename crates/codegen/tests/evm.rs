@@ -3893,6 +3893,86 @@ object @Contract {
     }
 }
 
+/// Frames store the free pointer only in a section that shares it: a module
+/// that declares a fixed limit keeps frames that leave `0x40` alone.
+#[test]
+fn evm_frames_store_the_free_pointer_only_where_it_is_shared() {
+    let opts = CompileOptions {
+        fixup_policy: PushWidthPolicy::MinimalRelax,
+        emit_symtab: false,
+        emit_observability: false,
+        emit_lowering: false,
+        verifier_cfg: VerifierConfig::for_level(VerificationLevel::Fast),
+    };
+    for (header, read, shares) in [
+        ("evm_fixed_memory_limit = 0", "", false),
+        (
+            "",
+            "v3.i256 = evm_mload 64.i256;\n    evm_sstore 0.i256 v3;",
+            true,
+        ),
+    ] {
+        let source = format!(
+            r#"
+target = "evm-ethereum-osaka"
+{header}
+
+func inline(never) private %rec(v0.i256, v9.i256) -> i256 {{
+block0:
+    v1.*[i256; 2] = alloca [i256; 2];
+    v2.*i256 = gep v1 0.i256 v9;
+    mstore v2 v0 i256;
+    v3.i1 = is_zero v0;
+    br v3 block2 block1;
+block1:
+    v4.i256 = sub v0 1.i256;
+    v5.i256 = call %rec v4 v9;
+    jump block2;
+block2:
+    v6.i256 = mload v2 i256;
+    return v6;
+}}
+
+func public %entry() {{
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = evm_calldata_load 32.i256;
+    {read}
+    v2.i256 = call %rec v0 v1;
+    v4.*i256 = alloca i256;
+    mstore v4 v2 i256;
+    v5.i256 = ptr_to_int v4 i256;
+    evm_return v5 32.i256;
+}}
+
+object @Contract {{
+  section runtime {{
+    entry %entry;
+  }}
+}}
+"#
+        );
+        for opt_pipeline in [EvmOptPipeline::O0, EvmOptPipeline::O1] {
+            let mut parsed = parse_sona(&source);
+            run_opt_pipeline(&mut parsed.module, opt_pipeline);
+            let artifacts =
+                compile_all_objects(&parsed.module, &evm_test_backend(opt_pipeline, 16), &opts)
+                    .unwrap_or_else(|errs| panic!("{errs:?}"));
+            let code = &artifacts[0].sections[0].bytes;
+            // `DUP1 PUSH1 0x40 MSTORE` at frame entry, `SUB PUSH1 0x40 MSTORE`
+            // at its exit.
+            for sequence in [[0x80, 0x60, 0x40, 0x52], [0x03, 0x60, 0x40, 0x52]] {
+                assert_eq!(
+                    code.windows(4).any(|window| window == sequence),
+                    shares,
+                    "{header:?} {}: {sequence:02x?}",
+                    opt_pipeline.as_label()
+                );
+            }
+        }
+    }
+}
+
 fn assert_evm_cases_at_all_optimization_levels(name: &str, source: &str) {
     for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::Os] {
         let parsed = parse_sona(source);
