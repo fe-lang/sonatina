@@ -449,7 +449,9 @@ pub(crate) fn compute_semantic_memory_placement(
         .copied()
         .map(|func| {
             let func_plan = expect_func_entry(&semantic_plan.funcs, func, "semantic plan");
-            let needs_dyn_sp_clamp = heap_facts[&func].needs_dyn_sp_clamp;
+            // Where the module shares the free pointer, frames are allocated
+            // from it, so it is never below the dynamic SP.
+            let needs_dyn_sp_clamp = heap_facts[&func].needs_dyn_sp_clamp && !shares_free_ptr;
             let malloc_placements = malloc_rules[&func]
                 .iter()
                 .map(|(&inst, &rule)| {
