@@ -1,0 +1,46 @@
+#! evm.config: { stack_reach: 2 }
+#! evm.case: ok
+#!   calldata: u256(3)
+#!   expect: return u256(7)
+
+target = "evm-ethereum-osaka"
+
+func inline(never) private %pure(v0.i256, v1.i256, v2.i256) -> i256 {
+block0:
+    v3.i1 = is_zero v0;
+    br v3 block1 block2;
+block1:
+    return v1;
+block2:
+    v4.i256 = sub v0 1.i256;
+    v5.i256 = add v1 v2;
+    v6.i256 = call %pure v4 v5 v2;
+    v7.i256 = add v6 v0;
+    v8.i256 = add v7 v1;
+    v9.i256 = add v8 v2;
+    return v9;
+}
+
+func public %entry() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.*i8 = evm_malloc 32.i256;
+    v2.i256 = ptr_to_int v1 i256;
+    v3.i256 = add v2 32.i256;
+    mstore 64.i256 v3 i256;
+    v4.i256 = mload 64.i256 i256;
+    v5.i256 = add v4 64.i256;
+    mstore 64.i256 v5 i256;
+    evm_mstore v4 7.i256;
+    v6.i256 = call %pure v0 1.i256 2.i256;
+    v7.i256 = add v4 96.i256;
+    mstore 64.i256 v7 i256;
+    evm_mstore 0.i256 v6;
+    evm_return v4 32.i256;
+}
+
+object @Contract {
+  section runtime {
+    entry %entry;
+  }
+}
