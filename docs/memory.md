@@ -91,7 +91,8 @@ frontend contract.
   - *Shared free pointer.* A module that declares no limit may load and store
     the word at `0x40` through the literal address `0x40`, to share the free
     pointer with `evm_malloc` (solcore-rs), but never through a computed
-    address. Every value it stores there is a memory address at or above the
+    address. A literal address is an immediate operand, or an `int_to_ptr`
+    or `bitcast` of one, as the verifier reads it. Every value it stores there is a memory address at or above the
     one the slot holds, so a store derives from a load of the slot made since
     the last `evm_malloc` or call, and the slot holds nothing else while an
     `evm_malloc` or call runs. The backend does not initialize the slot for a

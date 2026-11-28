@@ -18,8 +18,9 @@ use sonatina_ir::{
     AccessKind, AccessLoc, BlockId, Function, GlobalVariableRef, InstDowncast, InstId, InstSetExt,
     MemoryAccess, Module, ValueId,
     cfg::ControlFlowGraph,
-    inst::evm::{
-        EvmReturn, EvmRevert, inst_set::EvmInstKind, machine_inst_set::EvmMachineInstKind,
+    inst::{
+        cast::{Bitcast, IntToPtr},
+        evm::{EvmReturn, EvmRevert, inst_set::EvmInstKind, machine_inst_set::EvmMachineInstKind},
     },
     ir_writer::{FuncWriteCtx, InstStatement, IrWrite},
     isa::{
@@ -254,18 +255,32 @@ fn addr_len_overlaps_range(lhs_start: u32, lhs_len: u32, rhs_start: u32, rhs_end
         .is_none_or(|lhs_end| lhs_start < rhs_end && rhs_start < lhs_end)
 }
 
+/// The address `addr` names literally: an immediate, seen through
+/// `int_to_ptr` and `bitcast` as the verifier's fixed-memory check sees it and
+/// as machine lowering folds it.
+fn literal_addr_u32(function: &Function, mut addr: ValueId) -> Option<u32> {
+    while !function.dfg.value_is_imm(addr) {
+        let inst = function.dfg.value_inst(addr)?;
+        addr = match function.dfg.downcast::<&IntToPtr>(inst) {
+            Some(cast) => *cast.from(),
+            None => *function.dfg.downcast::<&Bitcast>(inst)?.from(),
+        };
+    }
+    value_imm_u32(function, addr)
+}
+
 /// Whether an access of `len` bytes at `addr` may touch the free-pointer slot.
-/// The backend owns the slot and IR reaches it only through immediate
-/// addresses (see [`FREE_PTR_SLOT`]), so a computed address never touches it.
+/// The backend owns the slot and IR reaches it only through literal addresses
+/// (see [`FREE_PTR_SLOT`]), so a computed address never touches it.
 fn memory_access_may_touch_free_ptr_range(
     function: &Function,
     addr: ValueId,
     len: MemoryAccessLen,
 ) -> bool {
-    if len.is_zero(function) || !function.dfg.value_is_imm(addr) {
+    if len.is_zero(function) {
         return false;
     }
-    let Some(addr) = value_imm_u32(function, addr) else {
+    let Some(addr) = literal_addr_u32(function, addr) else {
         return false;
     };
     len.as_u32(function)
