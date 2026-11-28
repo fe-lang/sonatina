@@ -14,12 +14,12 @@ use crate::{
 };
 
 use super::{
-    super::{DynSpInitKind, machine::lazy_frame::FrameSite, opcode::OpCode},
+    super::{DYN_SP_SLOT, machine::lazy_frame::FrameSite, opcode::OpCode},
     EvmMachineFunctionLowering,
     stack::{
         emit_narrow_signed_saturating_binary, emit_narrow_unsigned_saturating_binary,
-        ensure_dyn_sp_init, fold_stack_actions, init_dyn_sp, low_bits_mask, scalar_bit_width,
-        split_at_continuation, swap_op,
+        fold_stack_actions, init_slot, low_bits_mask, scalar_bit_width, split_at_continuation,
+        swap_op,
     },
 };
 
@@ -166,12 +166,8 @@ impl EvmMachineFunctionLowering<'_> {
                 };
                 self.emit_lazy_frame_after_site(ctx, frame_layout, site);
 
-                match self.frontier_init_kind(insn) {
-                    Some(DynSpInitKind::Always) => init_dyn_sp(ctx, self.dyn_base()),
-                    Some(DynSpInitKind::Checked) => {
-                        ensure_dyn_sp_init(ctx, self.dyn_base());
-                    }
-                    None => {}
+                if let Some(kind) = self.frontier_init_kind(insn) {
+                    init_slot(ctx, DYN_SP_SLOT, self.dyn_base(), kind);
                 }
 
                 let p = ctx.push(OpCode::PUSH1);

@@ -11,7 +11,7 @@ object: Contract
 
 functions:
   mem: global_dyn_base=0x60 arena_base=0x60 scratch_peak_words=0 stable_chain_peak_words=0
-  entry: ir_blocks=1 ir_insts=4 vcode_ops=10 fixups=2 imm_bytes=1
+  entry: ir_blocks=1 ir_insts=4 vcode_ops=13 fixups=2 imm_bytes=3
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
   two_mallocs: ir_blocks=4 ir_insts=12 vcode_ops=27 fixups=1 imm_bytes=8
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
@@ -35,6 +35,9 @@ evm:
 // func public %entry()
 entry:
   block0:
+    PUSH1 0x60 (96)
+    PUSH1 0x40 (64)
+    MSTORE
     PUSH1 `pc + (3)`  // (v0.i256, v1.i256) = call %two_mallocs;
     PUSH1 FuncRef(1)
     JUMP

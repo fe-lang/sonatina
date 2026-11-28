@@ -68,7 +68,11 @@ pub(crate) fn compute_free_ptr_write_summaries(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CallFreePtrEffect {
     /// Leaves it where it was: the callee restores it, or neither advances
-    /// nor writes it.
+    /// nor writes it. A dynamic frame in a section that shares the free
+    /// pointer advances it on entry, but its exit moves it back to the
+    /// frame's start when nothing was allocated, and the start is the free
+    /// pointer at entry, which the section entry initialized at or above the
+    /// frame stack pointer (`emit/stack.rs`).
     Keeps,
     /// Only advances it, through compiler-managed allocations.
     Advances,

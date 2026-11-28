@@ -36,7 +36,7 @@ use super::machine::final_spills::FinalSpillReplanCtx;
 use super::{
     EvmBackend, LateCleanupProfile,
     address_observation::observes_allocation_address,
-    dyn_sp::{FuncDynSpPlan, compute_machine_dyn_sp_plan},
+    dyn_sp::{DynSpInitKind, FuncDynSpPlan, compute_machine_dyn_sp_plan},
     emit::{
         FinalAlloc, LateBlockAliasPlan, block_action_sites, compute_function_entry_jump_targets,
         compute_late_block_alias_plan, evm_emission_block_order, immediate_u32,
@@ -95,6 +95,7 @@ pub(crate) struct PreparedLowering {
     pub(crate) source_blocks: FxHashMap<FuncRef, FxHashMap<BlockId, Vec<BlockId>>>,
     pub(crate) mallocs: FxHashMap<FuncRef, Vec<(ValueId, MallocLowering)>>,
     pub(crate) entry_free_ptr: Option<u32>,
+    pub(crate) entry_free_ptr_checked: bool,
     pub(crate) machine_steps: MachineSteps,
 }
 
@@ -150,6 +151,8 @@ impl PreparedLowering {
             source_blocks,
             mallocs,
             entry_free_ptr: placement.section_entry_free_ptr,
+            entry_free_ptr_checked: placement.section_entry_free_ptr.is_some()
+                && placement.section_entry_reentered,
             machine_steps,
         }
     }
@@ -211,8 +214,9 @@ pub(crate) struct EvmFunctionPlan {
     pub(crate) frame_summary: FrameSummary,
     pub(crate) dyn_sp_plan: FuncDynSpPlan,
     /// The free pointer this function stores on entry (the section entry
-    /// only), which lets heap mallocs skip their minimum-base clamps.
-    pub(crate) entry_free_ptr: Option<u32>,
+    /// only), which lets heap mallocs skip their minimum-base clamps, and
+    /// whether it stores it always or only while the slot holds zero.
+    pub(crate) entry_free_ptr: Option<(u32, DynSpInitKind)>,
     pub(crate) function_entry_jumpdest: bool,
     pub(crate) stackify_trace: Option<String>,
 }
@@ -1332,10 +1336,15 @@ fn prepare_machine_section_after_pipeline(
                 .dyn_sp_plan = dyn_sp_plan;
         }
         if let Some(free_ptr) = placement.section_entry_free_ptr {
+            let kind = if placement.section_entry_reentered {
+                DynSpInitKind::Checked
+            } else {
+                DynSpInitKind::Always
+            };
             function_plans
                 .get_mut(&machine.work.entry())
                 .expect("missing section entry function plan")
-                .entry_free_ptr = Some(free_ptr);
+                .entry_free_ptr = Some((free_ptr, kind));
         }
 
         let reserve_peak = backend_spills

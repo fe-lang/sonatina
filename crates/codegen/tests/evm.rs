@@ -3829,6 +3829,70 @@ fn test_evm_fixed_region(fixture: Fixture<&str>) {
     }
 }
 
+/// Init and runtime code run separately, so each section that shares the free
+/// pointer starts it itself: each reads a heap start, not zero, first thing.
+#[test]
+fn evm_each_section_sharing_the_free_pointer_initializes_it() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+
+func public %init() {
+    block0:
+        v0.i256 = evm_mload 64.i256;
+        evm_mstore 0.i256 v0;
+        evm_return 0.i256 32.i256;
+}
+
+func public %entry() {
+    block0:
+        v0.i256 = evm_mload 64.i256;
+        evm_mstore 0.i256 v0;
+        evm_return 0.i256 32.i256;
+}
+
+object @Contract {
+  section init {
+    entry %init;
+  }
+  section runtime {
+    entry %entry;
+  }
+}
+"#;
+    let opts = CompileOptions {
+        fixup_policy: PushWidthPolicy::MinimalRelax,
+        emit_symtab: false,
+        emit_observability: false,
+        emit_lowering: false,
+        verifier_cfg: VerifierConfig::for_level(VerificationLevel::Fast),
+    };
+    for opt_pipeline in [EvmOptPipeline::O0, EvmOptPipeline::O1] {
+        let parsed = parse_sona(source);
+        let artifacts =
+            compile_all_objects(&parsed.module, &evm_test_backend(opt_pipeline, 16), &opts)
+                .unwrap_or_else(|errs| panic!("{errs:?}"));
+        for (name, section) in &artifacts[0].sections {
+            let ExecutionResult::Success {
+                output: Output::Call(output),
+                ..
+            } = EvmHarness::from_runtime(&section.bytes).call(&[])
+            else {
+                panic!(
+                    "{}: section {} did not return",
+                    opt_pipeline.as_label(),
+                    name.0
+                );
+            };
+            assert!(
+                IrU256::from_big_endian(output.as_ref()) >= IrU256::from(0x60),
+                "{}: section {} read free pointer {output}",
+                opt_pipeline.as_label(),
+                name.0
+            );
+        }
+    }
+}
+
 fn assert_evm_cases_at_all_optimization_levels(name: &str, source: &str) {
     for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::Os] {
         let parsed = parse_sona(source);

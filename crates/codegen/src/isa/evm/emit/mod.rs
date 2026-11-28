@@ -27,8 +27,8 @@ use sonatina_ir::{BlockId, Function, Module, module::FuncRef};
 
 use self::stack::{enter_frame_initialized, leave_frame};
 use super::{
-    DynSpInitKind, DynamicFrameLayout, EvmBackend, EvmFunctionPlan, EvmSectionPlan,
-    LateCleanupProfile,
+    DYN_SP_SLOT, DynSpInitKind, DynamicFrameLayout, EvmBackend, EvmFunctionPlan, EvmSectionPlan,
+    FREE_PTR_SLOT, LateCleanupProfile,
     late_block_merge::run_late_block_merge,
     machine::{
         lazy_frame::{FrameSite, LazyFramePlan},
@@ -276,13 +276,11 @@ impl<'a> EvmMachineFunctionLowering<'a> {
                 && self.function_plan.dyn_sp_plan.entry_init == Some(DynSpInitKind::Always)),
             "entry with possible live-frame reentry cannot use unconditional dyn-sp init"
         );
-        match self.function_plan.dyn_sp_plan.entry_init {
-            None => {}
-            Some(DynSpInitKind::Always) => stack::init_dyn_sp(ctx, self.dyn_base()),
-            Some(DynSpInitKind::Checked) => stack::ensure_dyn_sp_init(ctx, self.dyn_base()),
+        if let Some(kind) = self.function_plan.dyn_sp_plan.entry_init {
+            stack::init_slot(ctx, DYN_SP_SLOT, self.dyn_base(), kind);
         }
-        if let Some(free_ptr) = self.function_plan.entry_free_ptr {
-            stack::init_free_ptr(ctx, free_ptr);
+        if let Some((free_ptr, kind)) = self.function_plan.entry_free_ptr {
+            stack::init_slot(ctx, FREE_PTR_SLOT, free_ptr, kind);
         }
 
         if self.has_lazy_frame_lowering() {

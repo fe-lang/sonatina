@@ -55,6 +55,9 @@ pub(crate) struct EvmMemoryPlacementPlan {
     /// The free pointer the section entry initializes, above every heap
     /// malloc's minimum base, so no heap malloc needs to clamp it.
     pub(crate) section_entry_free_ptr: Option<u32>,
+    /// The section entry may run again within an invocation, so it stores
+    /// `section_entry_free_ptr` only while the slot holds zero.
+    pub(crate) section_entry_reentered: bool,
     /// Some function accesses the free-pointer slot by a literal address, to
     /// share the free pointer with `evm_malloc` (`docs/memory.md`, E2).
     pub(crate) shares_free_ptr: bool,
@@ -418,10 +421,18 @@ pub(crate) fn compute_semantic_memory_placement(
     // keeps clamping. Code that accesses the slot (MSIZE counts) could
     // observe the store on a path that allocates nothing, so such sections
     // keep clamping too.
-    let section_entry_free_ptr = (has_heap_mallocs
-        && !has_dynamic_frames
-        && !entry_reentered
-        && !free_ptr_slot_may_be_touched)
+    //
+    // A section that shares the free pointer always starts it there, at or
+    // above the global base, before any of its code runs: the module then
+    // never finds it below the backend's memory, and frames, which take the
+    // free pointer, start above the static arena. A re-entered entry stores
+    // it only while the slot still holds zero, which it does only before the
+    // first store, since no store lowers it.
+    let section_entry_free_ptr = (shares_free_ptr
+        || (has_heap_mallocs
+            && !has_dynamic_frames
+            && !entry_reentered
+            && !free_ptr_slot_may_be_touched))
         .then(|| {
             malloc_rules
                 .iter()
@@ -511,6 +522,7 @@ pub(crate) fn compute_semantic_memory_placement(
         stable_chain_peak_words: semantic_plan.stable_chain_peak_words,
         has_heap_mallocs,
         section_entry_free_ptr,
+        section_entry_reentered: entry_reentered,
         shares_free_ptr,
         funcs: func_placements,
     }

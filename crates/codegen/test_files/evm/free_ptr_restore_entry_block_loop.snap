@@ -6,12 +6,12 @@ input_file: test_files/evm/free_ptr_restore_entry_block_loop.sntn
 evm.config: stack_reach=16 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false
 
 object: Contract
-  section runtime: 119 bytes
-  total: 119 bytes
+  section runtime: 113 bytes
+  total: 113 bytes
 
 functions:
   mem: global_dyn_base=0xc0 arena_base=0xa0 scratch_peak_words=0 stable_chain_peak_words=1
-  f: ir_blocks=7 ir_insts=22 vcode_ops=57 fixups=5 imm_bytes=10
+  f: ir_blocks=7 ir_insts=22 vcode_ops=65 fixups=6 imm_bytes=13
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=1 abs_words_end=0
   sink: ir_blocks=4 ir_insts=10 vcode_ops=22 fixups=1 imm_bytes=4
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=1 abs_words_end=0
@@ -19,8 +19,8 @@ functions:
     mem: scratch_words=0 stable_words=1 stable_mode=StableAbs(base=0xa0) entry_abs_words=0 abs_words_end=1
 
 evm:
-  case one_iteration: calldata_len=32 success reason=Return gas_used=21480 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=340
-  case two_iterations: calldata_len=32 success reason=Return gas_used=21707 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=567
+  case one_iteration: calldata_len=32 success reason=Return gas_used=21461 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=321
+  case two_iterations: calldata_len=32 success reason=Return gas_used=21665 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=525
 
 
 --------------- DEBUG ---------------
@@ -28,6 +28,14 @@ evm:
 // func private %f(v0.i256, v1.i256) -> i256
 f:
   block2:
+    JUMPDEST
+    PUSH1 0x40 (64)
+    MLOAD
+    PUSH1 `pc + (5)`
+    JUMPI
+    PUSH1 0xc0 (192)
+    PUSH1 0x40 (64)
+    MSTORE
     JUMPDEST
     PUSH1 0x40 (64)  // v3.i256 = evm_mload v2;
     MLOAD

@@ -12,8 +12,8 @@ use crate::{
 };
 
 use super::super::{
-    DYN_SP_SLOT, DynamicFrameLayout, FREE_PTR_SLOT, FrameLocalWord, ImmediateMaterializationPlan,
-    OpCode, immediate_materialization_plan, u32_to_be, u256_to_be,
+    DYN_SP_SLOT, DynSpInitKind, DynamicFrameLayout, FREE_PTR_SLOT, FrameLocalWord,
+    ImmediateMaterializationPlan, OpCode, immediate_materialization_plan, u32_to_be, u256_to_be,
 };
 
 pub(crate) fn is_push_opcode(op: OpCode) -> bool {
@@ -711,31 +711,25 @@ fn emit_max_top_two(ctx: &mut Lower<OpCode>) {
     ctx.push(OpCode::POP);
 }
 
-pub(crate) fn init_dyn_sp(ctx: &mut Lower<OpCode>, dyn_base: u32) {
-    push_bytes(ctx, &u32_to_be(dyn_base));
-    push_bytes(ctx, &[DYN_SP_SLOT]);
-    ctx.push(OpCode::MSTORE);
-}
+/// Stores `value` to the backend slot at `slot`: always, or only while it
+/// holds zero, for code that may run again after the slot is set.
+pub(crate) fn init_slot(ctx: &mut Lower<OpCode>, slot: u8, value: u32, kind: DynSpInitKind) {
+    let skip_init_push = (kind == DynSpInitKind::Checked).then(|| {
+        push_bytes(ctx, &[slot]);
+        ctx.push(OpCode::MLOAD);
+        let skip_init_push = ctx.push(OpCode::PUSH1);
+        ctx.push(OpCode::JUMPI);
+        skip_init_push
+    });
 
-pub(crate) fn init_free_ptr(ctx: &mut Lower<OpCode>, free_ptr: u32) {
-    push_bytes(ctx, &u32_to_be(free_ptr));
-    push_bytes(ctx, &[FREE_PTR_SLOT]);
-    ctx.push(OpCode::MSTORE);
-}
-
-pub(crate) fn ensure_dyn_sp_init(ctx: &mut Lower<OpCode>, dyn_base: u32) {
-    push_bytes(ctx, &[DYN_SP_SLOT]);
-    ctx.push(OpCode::MLOAD);
-
-    let skip_init_push = ctx.push(OpCode::PUSH1);
-    ctx.push(OpCode::JUMPI);
-
-    push_bytes(ctx, &u32_to_be(dyn_base));
-    push_bytes(ctx, &[DYN_SP_SLOT]);
+    push_bytes(ctx, &u32_to_be(value));
+    push_bytes(ctx, &[slot]);
     ctx.push(OpCode::MSTORE);
 
-    let skip_init = ctx.push(OpCode::JUMPDEST);
-    ctx.add_label_reference(skip_init_push, Label::Insn(skip_init));
+    if let Some(skip_init_push) = skip_init_push {
+        let skip_init = ctx.push(OpCode::JUMPDEST);
+        ctx.add_label_reference(skip_init_push, Label::Insn(skip_init));
+    }
 }
 
 /// Places the frame at `max(sp, free pointer)`. Where the module shares the

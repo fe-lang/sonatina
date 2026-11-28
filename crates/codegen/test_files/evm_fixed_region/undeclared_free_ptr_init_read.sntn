@@ -1,0 +1,44 @@
+#! evm.config: { stack_reach: 2 }
+#! evm.case: ok
+#!   calldata: u256(5) u256(1)
+#!   expect: return u256(7) u256(5)
+
+# The first thing the entry does is read the free pointer: the backend has
+# already stored the start of the heap there, above the static arena (the
+# `alloca`), and `evm_malloc` allocates from it.
+
+target = "evm-ethereum-osaka"
+
+func public %entry() {
+block0:
+    v0.i256 = evm_mload 64.i256;
+    v1.i256 = evm_calldata_load 0.i256;
+    v2.i256 = evm_calldata_load 32.i256;
+    v3.*[i256; 2] = alloca [i256; 2];
+    v4.*i256 = gep v3 0.i256 v2;
+    mstore v4 v1 i256;
+    v5.i256 = ptr_to_int v4 i256;
+    v6.*i8 = evm_malloc 32.i256;
+    v7.i256 = ptr_to_int v6 i256;
+    v8.i1 = is_zero v0;
+    v9.i1 = is_zero v8;
+    v10.i256 = zext v9 i256;
+    v11.i1 = gt v0 v5;
+    v12.i256 = zext v11 i256;
+    v13.i1 = eq v7 v0;
+    v14.i256 = zext v13 i256;
+    v15.i256 = mul v12 2.i256;
+    v16.i256 = mul v14 4.i256;
+    v17.i256 = add v10 v15;
+    v18.i256 = add v17 v16;
+    v19.i256 = mload v4 i256;
+    evm_mstore 0.i256 v18;
+    evm_mstore 32.i256 v19;
+    evm_return 0.i256 64.i256;
+}
+
+object @Contract {
+  section runtime {
+    entry %entry;
+  }
+}
