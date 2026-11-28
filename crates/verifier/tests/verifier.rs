@@ -3932,10 +3932,11 @@ func public %f(v0.*i8, v1.i256) -> i256 {{
 
 #[test]
 fn evm_fixed_memory_limit_rejects_backend_slots_and_out_of_bounds_scratch() {
-    let cfg = VerifierConfig::for_level(VerificationLevel::Full).with_evm_fixed_memory_limit(0x40);
+    let cfg = VerifierConfig::for_level(VerificationLevel::Full);
 
     let ok_scratch = r#"
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
 func public %ok(v0.i256) {
     block0:
         mstore 0.i256 v0 i256;
@@ -3952,6 +3953,7 @@ func public %ok(v0.i256) {
             "free_ptr_slot",
             r#"
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
 func public %bad() -> i256 {
     block0:
         v0.i256 = mload 64.i256 i256;
@@ -3964,6 +3966,7 @@ func public %bad() -> i256 {
             "free_ptr_slot_via_int_to_ptr",
             r#"
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
 func public %bad() -> i256 {
     block0:
         v0.*i256 = int_to_ptr 64.i256 *i256;
@@ -3977,6 +3980,7 @@ func public %bad() -> i256 {
             "dyn_sp_slot",
             r#"
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
 func public %bad(v0.i256) {
     block0:
         mstore 128.i256 v0 i256;
@@ -3989,6 +3993,7 @@ func public %bad(v0.i256) {
             "past_declared_limit",
             r#"
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
 func public %bad() -> i256 {
     block0:
         v0.i256 = mload 96.i256 i256;
@@ -4010,4 +4015,38 @@ func public %bad() -> i256 {
             "{name} expected `{needle}`, got:\n{report}"
         );
     }
+}
+
+#[test]
+fn evm_fixed_memory_limit_is_checked_only_when_declared() {
+    let cfg = VerifierConfig::for_level(VerificationLevel::Full);
+    let source = |header: &str| {
+        format!(
+            r#"
+target = "evm-ethereum-osaka"
+{header}
+func public %f(v0.i256) {{
+    block0:
+        mstore 64.i256 v0 i256;
+        mstore 512.i256 v0 i256;
+        return;
+}}
+"#
+        )
+    };
+    assert!(parse_and_verify_module(&source(""), &cfg).is_ok());
+    let Err(ParseVerifyError::Verify(report)) =
+        parse_and_verify_module(&source("evm_fixed_memory_limit = 0x400"), &cfg)
+    else {
+        panic!("a declared limit rejects the free-pointer slot");
+    };
+    assert_eq!(
+        report
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::EvmFixedMemoryOutOfBounds)
+            .count(),
+        1,
+        "{report}"
+    );
 }
