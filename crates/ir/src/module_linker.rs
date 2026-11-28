@@ -41,6 +41,9 @@ pub enum LinkError {
     /// The input modules have inconsistent target triples.
     InconsistentTargetTriple,
 
+    /// The input modules declare different EVM fixed memory regions.
+    InconsistentEvmFixedMemoryLimit,
+
     InconsistentStructType {
         name: String,
     },
@@ -365,6 +368,11 @@ impl ModuleLinker {
             // 1. Validate the target triple.
             if self.builder.triple() != self.modules[module_ref].ctx.triple {
                 return Err(LinkError::InconsistentTargetTriple);
+            }
+            if self.builder.ctx.evm_fixed_memory_limit
+                != self.modules[module_ref].ctx.evm_fixed_memory_limit
+            {
+                return Err(LinkError::InconsistentEvmFixedMemoryLimit);
             }
 
             // 2. Link compound type reference.
@@ -837,6 +845,24 @@ mod tests {
             matches!(result, Err(LinkError::InconsistentFuncSignature { name }) if name == "open"),
             "Expected InconsistentFuncSignature error for variadic and fixed 'open'"
         );
+    }
+
+    #[test]
+    fn test_linker_evm_fixed_memory_limits_must_agree() {
+        let module = |limit| {
+            let mut builder = test_module_builder();
+            builder.ctx.evm_fixed_memory_limit = limit;
+            builder.build()
+        };
+
+        let (linked, _) = LinkedModule::link(vec![module(Some(0x40)), module(Some(0x40))]).unwrap();
+        assert_eq!(linked.module.ctx.evm_fixed_memory_limit, Some(0x40));
+        for limits in [[Some(0x40), Some(0)], [None, Some(0)]] {
+            assert!(matches!(
+                LinkedModule::link(limits.map(module).into()),
+                Err(LinkError::InconsistentEvmFixedMemoryLimit)
+            ));
+        }
     }
 
     #[test]

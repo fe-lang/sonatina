@@ -282,6 +282,10 @@ pub type RoFuncStore = ReadOnlyView<FuncRef, Function>;
 #[derive(Clone)]
 pub struct ModuleCtx {
     pub triple: TargetTriple,
+    /// The end of the EVM fixed memory region `[0, limit)` the module declares
+    /// (`docs/memory.md`, E2). `None` declares no region; the region is then
+    /// `[0, 0xa0)`. Set it before building functions: they hold clones.
+    pub evm_fixed_memory_limit: Option<u32>,
     pub inst_set: &'static dyn InstSetBase,
     pub type_layout: &'static dyn TypeLayout,
     address_spaces: &'static dyn AddressSpaceInfo,
@@ -303,6 +307,7 @@ impl ModuleCtx {
     pub fn new<T: Isa>(isa: &T) -> Self {
         Self {
             triple: isa.triple(),
+            evm_fixed_memory_limit: None,
             inst_set: isa.inst_set(),
             type_layout: isa.type_layout(),
             address_spaces: isa.address_spaces(),
@@ -334,6 +339,7 @@ impl ModuleCtx {
 
         Self {
             triple: self.triple,
+            evm_fixed_memory_limit: self.evm_fixed_memory_limit,
             inst_set: self.inst_set,
             type_layout: self.type_layout,
             address_spaces: self.address_spaces,
@@ -354,6 +360,7 @@ impl ModuleCtx {
     pub fn fork(&self) -> Self {
         Self {
             triple: self.triple,
+            evm_fixed_memory_limit: self.evm_fixed_memory_limit,
             inst_set: self.inst_set,
             type_layout: self.type_layout,
             address_spaces: self.address_spaces,
