@@ -733,11 +733,12 @@ pub(crate) fn init_slot(ctx: &mut Lower<OpCode>, slot: u8, value: u32, kind: Dyn
 }
 
 /// Places the frame at `max(sp, free pointer)`. Where the module shares the
-/// free pointer, the frame is also allocated from it: storing the frame's top
+/// free pointer, the frame is allocated from it: storing the frame's top
 /// there keeps every live frame below the free pointer, so the module's
-/// allocations and scratch, which lie at or above it, never reach one. The
-/// `max` with SP still matters there, since the backend leaves the slot
-/// uninitialized and it may hold zero at the first entry.
+/// allocations and scratch, which lie at or above it, never reach one. There
+/// the free pointer is never below SP, so the frame starts at it: the section
+/// entry starts it above the dynamic base, every SP is a frame top it was
+/// raised to or the dynamic base, and nothing lowers it below a live frame.
 pub(crate) fn enter_frame_initialized(
     ctx: &mut Lower<OpCode>,
     frame_layout: DynamicFrameLayout,
@@ -745,10 +746,14 @@ pub(crate) fn enter_frame_initialized(
 ) {
     push_bytes(ctx, &[DYN_SP_SLOT]);
     ctx.push(OpCode::MLOAD);
-    ctx.push(OpCode::DUP1);
+    if !shares_free_ptr {
+        ctx.push(OpCode::DUP1);
+    }
     push_bytes(ctx, &[FREE_PTR_SLOT]);
     ctx.push(OpCode::MLOAD);
-    emit_max_top_two(ctx);
+    if !shares_free_ptr {
+        emit_max_top_two(ctx);
+    }
     push_bytes(ctx, &u32_to_be(frame_layout.frame_bytes()));
     ctx.push(OpCode::ADD);
 
@@ -777,10 +782,9 @@ pub(crate) fn enter_frame_initialized(
 /// the callee cannot skew the caller's visible frame base on return. Where the
 /// module shares the free pointer and it still holds the frame's end, nothing
 /// was allocated above the frame, so the free pointer goes back to the
-/// frame's base: `fp - (fp == sp) * frame_bytes`. The base is the larger of
-/// the caller's SP and the free pointer at entry, so this keeps every live
-/// frame below the free pointer and never lowers it below its value before
-/// the call.
+/// frame's base: `fp - (fp == sp) * frame_bytes`. The base is the free
+/// pointer at entry, so this keeps every live frame below the free pointer
+/// and returns it to its value before the call.
 pub(crate) fn leave_frame(
     ctx: &mut Lower<OpCode>,
     frame_layout: DynamicFrameLayout,
