@@ -779,15 +779,39 @@ pub(crate) fn enter_frame_initialized(
     ctx.push(OpCode::MSTORE);
 }
 
-pub(crate) fn leave_frame(ctx: &mut Lower<OpCode>, frame_layout: DynamicFrameLayout) {
-    // Restore the caller SP from the hidden link slot so heap clamps inside the callee
-    // cannot skew the caller's visible frame base on return.
+/// Restores the caller's SP from the hidden link slot, so heap clamps inside
+/// the callee cannot skew the caller's visible frame base on return. Where the
+/// module shares the free pointer and it still holds the frame's end, nothing
+/// was allocated above the frame, so the free pointer goes back to the
+/// frame's base: `fp - (fp == sp) * frame_bytes`. The base is the larger of
+/// the caller's SP and the free pointer at entry, so this keeps every live
+/// frame below the free pointer and never lowers it below its value before
+/// the call.
+pub(crate) fn leave_frame(
+    ctx: &mut Lower<OpCode>,
+    frame_layout: DynamicFrameLayout,
+    shares_free_ptr: bool,
+) {
     push_bytes(
         ctx,
         &u32_to_be(frame_layout.caller_link_sp_relative_bytes()),
     );
     push_bytes(ctx, &[DYN_SP_SLOT]);
     ctx.push(OpCode::MLOAD);
+    if shares_free_ptr {
+        // [link_bytes, sp]
+        push_bytes(ctx, &[FREE_PTR_SLOT]);
+        ctx.push(OpCode::MLOAD);
+        ctx.push(OpCode::DUP2);
+        ctx.push(OpCode::DUP2);
+        ctx.push(OpCode::EQ);
+        push_bytes(ctx, &u32_to_be(frame_layout.frame_bytes()));
+        ctx.push(OpCode::MUL);
+        ctx.push(OpCode::SWAP1);
+        ctx.push(OpCode::SUB);
+        push_bytes(ctx, &[FREE_PTR_SLOT]);
+        ctx.push(OpCode::MSTORE);
+    }
     ctx.push(OpCode::SUB);
     ctx.push(OpCode::MLOAD);
     push_bytes(ctx, &[DYN_SP_SLOT]);

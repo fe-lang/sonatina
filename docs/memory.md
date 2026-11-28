@@ -112,7 +112,12 @@ frontend contract.
     In a section that accesses the slot, entering such a function allocates
     its frame from the free pointer: the frame starts at the larger of the
     free pointer and the backend's frame stack pointer, and the slot then
-    holds the frame's end. Leaving the frame leaves the slot as it is. The
+    holds the frame's end. When the function returns and the slot still holds
+    that end, so nothing was allocated since the entry, the slot goes back to
+    the frame's start, which is at least its value before the call: a call
+    that allocates nothing returns with the free pointer where it was, or,
+    if the slot held less than the backend's frame stack pointer, at that
+    pointer. Otherwise leaving the frame leaves the slot as it is. The
     frame is entered on entry to the function and left at its returns, never
     in between, so outside its calls a function sees the slot change only
     through its own stores and `evm_malloc`, and a call returns with the slot

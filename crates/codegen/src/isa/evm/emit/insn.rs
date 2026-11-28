@@ -189,7 +189,7 @@ impl EvmMachineFunctionLowering<'_> {
                 if !self.has_lazy_frame_lowering()
                     && let Some(frame_layout) = frame_layout
                 {
-                    super::stack::leave_frame(ctx, frame_layout);
+                    self.emit_frame_leave(ctx, frame_layout);
                 }
 
                 for depth in 1..=args.len() {

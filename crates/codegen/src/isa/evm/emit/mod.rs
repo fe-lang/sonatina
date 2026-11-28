@@ -68,6 +68,10 @@ impl<'a> EvmMachineFunctionLowering<'a> {
         enter_frame_initialized(ctx, frame_layout, self.section_plan.shares_free_ptr);
     }
 
+    fn emit_frame_leave(&self, ctx: &mut Lower<OpCode>, frame_layout: DynamicFrameLayout) {
+        leave_frame(ctx, frame_layout, self.section_plan.shares_free_ptr);
+    }
+
     fn canonical_block_target(&self, block: BlockId) -> BlockId {
         self.function_plan
             .block_aliases
@@ -126,7 +130,7 @@ impl<'a> EvmMachineFunctionLowering<'a> {
             self.emit_frame_enter(ctx, frame_layout);
         }
         if self.lazy_frame_plan_matches(|plan| plan.exit_before_site(site)) {
-            leave_frame(ctx, frame_layout);
+            self.emit_frame_leave(ctx, frame_layout);
         }
     }
 
@@ -139,7 +143,7 @@ impl<'a> EvmMachineFunctionLowering<'a> {
         if self.lazy_frame_plan_matches(|plan| plan.exit_after_site(site))
             && let Some(frame_layout) = frame_layout
         {
-            leave_frame(ctx, frame_layout);
+            self.emit_frame_leave(ctx, frame_layout);
         }
     }
 
@@ -166,7 +170,7 @@ impl<'a> EvmMachineFunctionLowering<'a> {
             if self.lazy_frame_plan_matches(|plan| plan.exit_after_action(site, index))
                 && let Some(frame_layout) = frame_layout
             {
-                leave_frame(ctx, frame_layout);
+                self.emit_frame_leave(ctx, frame_layout);
             }
         }
     }
