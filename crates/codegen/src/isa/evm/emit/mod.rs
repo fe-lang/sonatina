@@ -65,7 +65,7 @@ impl<'a> EvmMachineFunctionLowering<'a> {
     }
 
     fn emit_frame_enter(&self, ctx: &mut Lower<OpCode>, frame_layout: DynamicFrameLayout) {
-        enter_frame_initialized(ctx, frame_layout);
+        enter_frame_initialized(ctx, frame_layout, self.section_plan.shares_free_ptr);
     }
 
     fn canonical_block_target(&self, block: BlockId) -> BlockId {

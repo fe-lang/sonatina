@@ -738,7 +738,17 @@ pub(crate) fn ensure_dyn_sp_init(ctx: &mut Lower<OpCode>, dyn_base: u32) {
     ctx.add_label_reference(skip_init_push, Label::Insn(skip_init));
 }
 
-pub(crate) fn enter_frame_initialized(ctx: &mut Lower<OpCode>, frame_layout: DynamicFrameLayout) {
+/// Places the frame at `max(sp, free pointer)`. Where the module shares the
+/// free pointer, the frame is also allocated from it: storing the frame's top
+/// there keeps every live frame below the free pointer, so the module's
+/// allocations and scratch, which lie at or above it, never reach one. The
+/// `max` with SP still matters there, since the backend leaves the slot
+/// uninitialized and it may hold zero at the first entry.
+pub(crate) fn enter_frame_initialized(
+    ctx: &mut Lower<OpCode>,
+    frame_layout: DynamicFrameLayout,
+    shares_free_ptr: bool,
+) {
     push_bytes(ctx, &[DYN_SP_SLOT]);
     ctx.push(OpCode::MLOAD);
     ctx.push(OpCode::DUP1);
@@ -752,6 +762,11 @@ pub(crate) fn enter_frame_initialized(ctx: &mut Lower<OpCode>, frame_layout: Dyn
     ctx.push(OpCode::DUP1);
     push_bytes(ctx, &[DYN_SP_SLOT]);
     ctx.push(OpCode::MSTORE);
+    if shares_free_ptr {
+        ctx.push(OpCode::DUP1);
+        push_bytes(ctx, &[FREE_PTR_SLOT]);
+        ctx.push(OpCode::MSTORE);
+    }
 
     // Save the caller's SP in a hidden link slot at the top of the dynamic frame so
     // nested heap clamping cannot permanently shift the caller's local frame base.

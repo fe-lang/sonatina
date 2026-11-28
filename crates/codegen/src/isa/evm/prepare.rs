@@ -196,6 +196,9 @@ pub(crate) struct EvmSectionPlan {
     pub(crate) dyn_base: u32,
     pub(crate) scratch_peak_words: u32,
     pub(crate) stable_chain_peak_words: u32,
+    /// Dynamic frames advance the free pointer and are entered and left only
+    /// at function entry and return (`EvmMemoryPlacementPlan::shares_free_ptr`).
+    pub(crate) shares_free_ptr: bool,
 }
 
 #[derive(Clone)]
@@ -298,6 +301,9 @@ pub(crate) fn memory_access_may_touch_free_ptr_slot(
 pub(crate) struct FreePtrSlotFacts {
     pub(crate) touches: bool,
     pub(crate) writes: bool,
+    /// Some access names the slot by a literal address, the only form E2
+    /// allows a module that shares the free pointer.
+    pub(crate) literal: bool,
 }
 
 pub(crate) fn function_free_ptr_slot_facts(
@@ -335,7 +341,9 @@ pub(crate) fn function_free_ptr_slot_facts(
                 if memory_access_may_touch_free_ptr_slot(function, access) {
                     facts.touches = true;
                     facts.writes |= access.kind == AccessKind::Write && returning.contains(&block);
-                    if facts.writes {
+                    facts.literal |=
+                        !matches!(access.loc, AccessLoc::WholeSpace | AccessLoc::Unknown);
+                    if facts.writes && facts.literal {
                         return facts;
                     }
                 }
@@ -1141,6 +1149,7 @@ fn prepare_machine_section_after_pipeline(
             dyn_base: placement.global_dyn_base,
             scratch_peak_words: placement.scratch_peak_words,
             stable_chain_peak_words: placement.stable_chain_peak_words,
+            shares_free_ptr: placement.shares_free_ptr,
         };
 
         let mut actual_spill_reserves: FxHashMap<FuncRef, BackendSpillReserve> =
@@ -1217,6 +1226,7 @@ fn prepare_machine_section_after_pipeline(
                                 &final_alloc,
                                 &final_spills.mem_plan,
                                 &frame_roots,
+                                placement.shares_free_ptr,
                             ),
                             bounds,
                         )

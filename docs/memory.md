@@ -91,20 +91,33 @@ frontend contract.
   - *Shared free pointer.* A module that declares no limit may load and store
     the word at `0x40` through the literal address `0x40`, to share the free
     pointer with `evm_malloc` (solcore-rs), but never through a computed
-    address, and never store a value below the one the free pointer holds. The
-    backend does not initialize the slot for a section that accesses it: until
-    the module stores it or an `evm_malloc` runs, it holds whatever the
-    invocation began with (zero). The bytes from the free pointer's old value
-    up to a value the module stores are the module's, as if allocated; bytes at
-    or above the current free pointer may be used as scratch until the next
-    `evm_malloc` or call. The backend treats a literal store to `0x40` as
-    moving the free pointer (it ends heap-base exactness and local malloc
-    promotion), and a literal load from it as an allocation outside
-    `evm_malloc`, so no transient malloc buffer live across the load sits at
-    the frontier it reads. Restriction: this holds only in a section with no
-    dynamic frame. A dynamic frame is placed at the free pointer without
-    advancing it, so scratch at or above the free pointer, or an advance of
-    it, overwrites a live frame (a known backend bug).
+    address. Every value it stores there is a memory address at or above the
+    one the slot holds, so a store derives from a load of the slot made since
+    the last `evm_malloc` or call, and the slot holds nothing else while an
+    `evm_malloc` or call runs. The backend does not initialize the slot for a
+    section that accesses it: until the module stores it, an `evm_malloc`
+    runs, or a dynamic frame is entered, it holds whatever the invocation
+    began with (zero). The bytes from the free pointer's old value up to a
+    value the module stores are the module's, as if allocated; bytes at or
+    above the current free pointer may be used as scratch until the next
+    `evm_malloc` or call, so a buffer written there before a call and
+    allocated only after it returns is not the module's during the call. The
+    backend treats a literal store to `0x40` as moving the free pointer (it
+    ends heap-base exactness and local malloc promotion), and a literal load
+    from it as an allocation outside `evm_malloc`, so no transient malloc
+    buffer live across the load sits at the frontier it reads. A function has
+    a dynamic frame when it lies on a cycle of the section's call graph (it is
+    recursive, directly or through other functions) and keeps something in
+    memory across a call: an alloca or object, or a value the backend spills.
+    In a section that accesses the slot, entering such a function allocates
+    its frame from the free pointer: the frame starts at the larger of the
+    free pointer and the backend's frame stack pointer, and the slot then
+    holds the frame's end. Leaving the frame leaves the slot as it is. The
+    frame is entered on entry to the function and left at its returns, never
+    in between, so outside its calls a function sees the slot change only
+    through its own stores and `evm_malloc`, and a call returns with the slot
+    at or above its value before the call. Every live frame lies below the free
+    pointer, out of reach of the module's allocations and scratch.
   - *Fixed address, dynamic length.* In a module that declares a limit, the
     verifier rejects an access at a literal address with a non-constant
     length, terminal payloads included, since nothing bounds it by the limit.
