@@ -16,6 +16,7 @@ use sonatina_ir::{
     object::{Directive, EmbedSymbol, SectionRef},
     types::CompoundType,
 };
+use sonatina_triple::Architecture;
 
 use crate::{
     VerifierConfig,
@@ -32,6 +33,26 @@ pub(super) fn collect_module_invariants(
     cfg: &VerifierConfig,
     report: &mut VerificationReport,
 ) {
+    if let Some(limit) = module.ctx.evm_fixed_memory_limit() {
+        let message = if module.ctx.triple.architecture != Architecture::Evm {
+            Some("EVM fixed memory limit declared for a non-EVM target")
+        } else if limit.checked_next_multiple_of(32).is_none() {
+            Some("EVM fixed memory limit does not end within a 32-bit word")
+        } else {
+            None
+        };
+        if let Some(message) = message {
+            report.push(
+                Diagnostic::error(
+                    DiagnosticCode::EvmFixedMemoryOutOfBounds,
+                    message,
+                    Location::Module,
+                ),
+                cfg.max_diagnostics,
+            );
+        }
+    }
+
     let mut declared_refs: Vec<_> = module
         .ctx
         .declared_funcs
@@ -75,10 +96,7 @@ pub(super) fn collect_module_invariants(
             let ty = Type::Compound(cmpd_ref);
             let location = Location::Type { func: None, ty };
             if matches!(cmpd, CompoundType::Struct(s) if s.packed)
-                && matches!(
-                    module.ctx.triple.architecture,
-                    sonatina_triple::Architecture::Evm
-                )
+                && matches!(module.ctx.triple.architecture, Architecture::Evm)
             {
                 report.push(
                     Diagnostic::error(

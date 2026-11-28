@@ -369,8 +369,8 @@ impl ModuleLinker {
             if self.builder.triple() != self.modules[module_ref].ctx.triple {
                 return Err(LinkError::InconsistentTargetTriple);
             }
-            if self.builder.ctx.evm_fixed_memory_limit
-                != self.modules[module_ref].ctx.evm_fixed_memory_limit
+            if self.builder.ctx.evm_fixed_memory_limit()
+                != self.modules[module_ref].ctx.evm_fixed_memory_limit()
             {
                 return Err(LinkError::InconsistentEvmFixedMemoryLimit);
             }
@@ -723,7 +723,9 @@ impl ModuleLinker {
 mod tests {
     use super::*;
     use crate::{
-        Linkage, Object, ObjectName, Signature, builder::test_util::test_module_builder,
+        Linkage, Object, ObjectName, Signature,
+        builder::test_util::{test_isa, test_module_builder},
+        module::ModuleCtx,
         types::Type,
     };
 
@@ -849,14 +851,17 @@ mod tests {
 
     #[test]
     fn test_linker_evm_fixed_memory_limits_must_agree() {
-        let module = |limit| {
-            let mut builder = test_module_builder();
-            builder.ctx.evm_fixed_memory_limit = limit;
-            builder.build()
+        let module = |limit: Option<u32>| {
+            let ctx = ModuleCtx::new(&test_isa());
+            let ctx = match limit {
+                Some(limit) => ctx.with_evm_fixed_memory_limit(limit),
+                None => ctx,
+            };
+            ModuleBuilder::new(ctx).build()
         };
 
         let (linked, _) = LinkedModule::link(vec![module(Some(0x40)), module(Some(0x40))]).unwrap();
-        assert_eq!(linked.module.ctx.evm_fixed_memory_limit, Some(0x40));
+        assert_eq!(linked.module.ctx.evm_fixed_memory_limit(), Some(0x40));
         for limits in [[Some(0x40), Some(0)], [None, Some(0)]] {
             assert!(matches!(
                 LinkedModule::link(limits.map(module).into()),

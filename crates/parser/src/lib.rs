@@ -49,8 +49,11 @@ pub fn parse_module(input: &str) -> Result<ParsedModule, Vec<Error>> {
         ast::parse(input)?
     };
 
-    let mut module_ctx = module_ctx_from_triple(ast.target.unwrap());
-    module_ctx.evm_fixed_memory_limit = ast.evm_fixed_memory_limit;
+    let module_ctx = module_ctx_from_triple(ast.target.unwrap());
+    let module_ctx = match ast.evm_fixed_memory_limit {
+        Some(limit) => module_ctx.with_evm_fixed_memory_limit(limit),
+        None => module_ctx,
+    };
     let mut builder = ModuleBuilder::new(module_ctx);
 
     let mut ctx = BuildCtx::default();
@@ -774,19 +777,22 @@ func public %f(v0.i32) -> i32 {
     fn evm_fixed_memory_limit_round_trips() {
         let source = "target = \"evm-ethereum-osaka\"\nevm_fixed_memory_limit = 0x24\n";
         let parsed = parse_module(source).unwrap();
-        assert_eq!(parsed.module.ctx.evm_fixed_memory_limit, Some(0x24));
+        assert_eq!(parsed.module.ctx.evm_fixed_memory_limit(), Some(0x24));
         let written = ModuleWriter::new(&parsed.module).dump_string();
         assert!(
             written.contains("evm_fixed_memory_limit = 0x24\n"),
             "{written}"
         );
         let reparsed = parse_module(&written).unwrap();
-        assert_eq!(reparsed.module.ctx.evm_fixed_memory_limit, Some(0x24));
+        assert_eq!(reparsed.module.ctx.evm_fixed_memory_limit(), Some(0x24));
 
         let decimal = parse_module("target = \"evm-ethereum-osaka\"\nevm_fixed_memory_limit = 0\n");
-        assert_eq!(decimal.unwrap().module.ctx.evm_fixed_memory_limit, Some(0));
+        assert_eq!(
+            decimal.unwrap().module.ctx.evm_fixed_memory_limit(),
+            Some(0)
+        );
         let undeclared = parse_module("target = \"evm-ethereum-osaka\"\n").unwrap();
-        assert_eq!(undeclared.module.ctx.evm_fixed_memory_limit, None);
+        assert_eq!(undeclared.module.ctx.evm_fixed_memory_limit(), None);
         assert!(
             !ModuleWriter::new(&undeclared.module)
                 .dump_string()
@@ -811,7 +817,7 @@ func public %f(v0.i32) -> i32 {
                 .unwrap()
                 .module
                 .ctx
-                .evm_fixed_memory_limit,
+                .evm_fixed_memory_limit(),
             Some(0xffff_ffe0)
         );
     }

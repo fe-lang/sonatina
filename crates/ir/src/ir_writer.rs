@@ -26,7 +26,7 @@ impl<'a> ModuleWriter<'a> {
     pub fn write(&mut self, w: &mut impl io::Write) -> io::Result<()> {
         // Write target.
         writeln!(w, "target = \"{}\"", self.module.ctx.triple)?;
-        if let Some(limit) = self.module.ctx.evm_fixed_memory_limit {
+        if let Some(limit) = self.module.ctx.evm_fixed_memory_limit() {
             writeln!(w, "evm_fixed_memory_limit = {limit:#x}")?;
         }
         writeln!(w)?;

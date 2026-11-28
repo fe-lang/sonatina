@@ -282,10 +282,9 @@ pub type RoFuncStore = ReadOnlyView<FuncRef, Function>;
 #[derive(Clone)]
 pub struct ModuleCtx {
     pub triple: TargetTriple,
-    /// The end of the EVM fixed memory region `[0, limit)` the module declares
-    /// (`docs/memory.md`, E2). `None` declares no region; the region is then
-    /// `[0, 0xa0)`. Set it before building functions: they hold clones.
-    pub evm_fixed_memory_limit: Option<u32>,
+    /// See [`Self::evm_fixed_memory_limit`]. Only [`Self::with_evm_fixed_memory_limit`]
+    /// sets it, before the context is shared with any function.
+    evm_fixed_memory_limit: Option<u32>,
     pub inst_set: &'static dyn InstSetBase,
     pub type_layout: &'static dyn TypeLayout,
     address_spaces: &'static dyn AddressSpaceInfo,
@@ -317,6 +316,20 @@ impl ModuleCtx {
             func_hints: Arc::new(RwLock::new(FxHashMap::default())),
             gv_store: Arc::new(RwLock::new(GlobalVariableStore::default())),
         }
+    }
+
+    /// Declares the EVM fixed memory region `[0, limit)` (`docs/memory.md`,
+    /// E2). It consumes the context, so the functions built from it all see
+    /// the declaration.
+    pub fn with_evm_fixed_memory_limit(mut self, limit: u32) -> Self {
+        self.evm_fixed_memory_limit = Some(limit);
+        self
+    }
+
+    /// The end of the EVM fixed memory region the module declares, or `None`
+    /// when it declares none (the region is then `[0, 0xa0)`).
+    pub fn evm_fixed_memory_limit(&self) -> Option<u32> {
+        self.evm_fixed_memory_limit
     }
 
     pub fn deep_clone(&self) -> Self {

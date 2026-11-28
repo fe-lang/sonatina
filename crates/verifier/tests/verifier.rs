@@ -3,7 +3,7 @@ use sonatina_ir::{
     builder::ModuleBuilder,
     inst::{arith::Add, control_flow::BrTable, data::Gep},
     ir_writer::ModuleWriter,
-    isa::evm::Evm,
+    isa::{evm::Evm, wasm32::Wasm32},
     module::{FuncRef, ModuleCtx},
     types::CompoundTypeRef,
 };
@@ -4049,4 +4049,69 @@ func public %f(v0.i256) {{
         1,
         "{report}"
     );
+}
+
+#[test]
+fn evm_fixed_memory_limit_zero_rejects_every_fixed_access_but_memory_free_terminals() {
+    let cfg = VerifierConfig::for_level(VerificationLevel::Full);
+    let module = |body: &str| {
+        format!(
+            "target = \"evm-ethereum-osaka\"\nevm_fixed_memory_limit = 0\nfunc public %f(v0.i256) {{\n    block0:\n        {body}\n}}\n"
+        )
+    };
+    for body in [
+        "evm_revert 0.i256 0.i256;",
+        "evm_return 0.i256 0.i256;",
+        "evm_return_code 0.i256 v0;",
+    ] {
+        let result = parse_and_verify_module(&module(body), &cfg);
+        assert!(result.is_ok(), "{body}: {:?}", result.err());
+    }
+    for body in [
+        "mstore 0.i256 v0 i256;\n        return;",
+        // A dynamic-length payload at a literal address is not bounded by the
+        // region, even right before its `evm_return`.
+        "evm_code_copy 0.i256 0.i256 v0;\n        evm_return 0.i256 v0;",
+    ] {
+        let Err(ParseVerifyError::Verify(report)) = parse_and_verify_module(&module(body), &cfg)
+        else {
+            panic!("{body}: a declared empty region rejects it");
+        };
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagnosticCode::EvmFixedMemoryOutOfBounds),
+            "{body}: {report}"
+        );
+    }
+}
+
+#[test]
+fn evm_fixed_memory_limit_must_fit_its_target() {
+    let cfg = VerifierConfig::for_level(VerificationLevel::Full);
+    let evm = Evm::new(TargetTriple::parse("evm-ethereum-osaka").unwrap());
+    let wasm = Wasm32::new(TargetTriple::parse("wasm32-unknown-native").unwrap());
+    for (ctx, needle) in [
+        (
+            ModuleCtx::new(&evm).with_evm_fixed_memory_limit(u32::MAX),
+            "does not end within a 32-bit word",
+        ),
+        (
+            ModuleCtx::new(&wasm).with_evm_fixed_memory_limit(0),
+            "non-EVM target",
+        ),
+    ] {
+        let report = verify_module(&ModuleBuilder::new(ctx).build(), &cfg);
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|d| d.code == DiagnosticCode::EvmFixedMemoryOutOfBounds
+                    && d.message.contains(needle)),
+            "{needle}: {report}"
+        );
+    }
+    let ctx = ModuleCtx::new(&evm).with_evm_fixed_memory_limit(0xffff_ffe0);
+    assert!(verify_module(&ModuleBuilder::new(ctx).build(), &cfg).is_ok());
 }
