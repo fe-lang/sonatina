@@ -92,18 +92,27 @@ frontend contract.
     the word at `0x40` through the literal address `0x40`, to share the free
     pointer with `evm_malloc` (solcore-rs), but never through a computed
     address, and never store a value below the one the free pointer holds. The
-    bytes from the free pointer's old value up to a value it stores are the
-    module's, as if allocated; bytes at or above the current free pointer may
-    be used as scratch until the next `evm_malloc` or call. The backend treats
-    a literal store to `0x40` as moving the free pointer (it ends heap-base
-    exactness and local malloc promotion), and a literal load from it as an
-    allocation outside `evm_malloc`, so no transient malloc buffer live across
-    the load sits at the frontier it reads.
-  - *Fixed address, dynamic length.* An access at a literal address with a
-    non-constant length is a compile error unless it writes the payload of the
-    `evm_return`/`evm_revert` that follows it. Whether the address is literal
-    depends on folding, so inside a declared region
-    `v = add 0 0; evm_keccak256 v n` compiles at `-O0` and is rejected at `-O1`.
+    backend does not initialize the slot for a section that accesses it: until
+    the module stores it or an `evm_malloc` runs, it holds whatever the
+    invocation began with (zero). The bytes from the free pointer's old value
+    up to a value the module stores are the module's, as if allocated; bytes at
+    or above the current free pointer may be used as scratch until the next
+    `evm_malloc` or call. The backend treats a literal store to `0x40` as
+    moving the free pointer (it ends heap-base exactness and local malloc
+    promotion), and a literal load from it as an allocation outside
+    `evm_malloc`, so no transient malloc buffer live across the load sits at
+    the frontier it reads. Restriction: this holds only in a section with no
+    dynamic frame. A dynamic frame is placed at the free pointer without
+    advancing it, so scratch at or above the free pointer, or an advance of
+    it, overwrites a live frame (a known backend bug).
+  - *Fixed address, dynamic length.* In a module that declares a limit, the
+    verifier rejects an access at a literal address with a non-constant
+    length, terminal payloads included, since nothing bounds it by the limit.
+    In a module that declares none, the backend rejects it unless it writes the
+    payload of the `evm_return`/`evm_revert` that follows it; that exemption
+    only lets the backend leave the payload unreserved. Whether the address is literal depends on folding, so
+    `v = add 0 0; evm_keccak256 v n` compiles at `-O0` and is rejected at
+    `-O1`.
 - **E3.** A pointer written to linear memory and read back preserves its
   allocation origin. A pointer written to storage, transient storage, logs, or
   returndata and read back loses its allocation origin and falls under E2.
