@@ -2941,11 +2941,9 @@ block0:
             .values()
             .copied()
             .collect();
-        // The module shares the free pointer, so with no store before the
-        // malloc the floor is what the section entry starts it at.
-        let expected = expected.or(placement
-            .section_entry_free_ptr
-            .filter(|_| body == "block0:"));
+        // The module shares the free pointer, which never drops below what
+        // the section entry starts it at.
+        let expected = expected.max(placement.section_entry_free_ptr);
         assert_eq!(floors, [expected], "{body}");
     }
 }

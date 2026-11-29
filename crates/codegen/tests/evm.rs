@@ -3317,7 +3317,7 @@ block1:
 }
 func public %entry() {
 block0:
-    evm_mstore 64.i256 0.i256;
+    PRELUDE
     v0.i256 = evm_calldata_load 0.i256;
     v1.i1 = trunc v0 i1;
     v2.i256 = call %allocate v1;
@@ -3344,15 +3344,21 @@ object @Contract { section runtime { entry %entry; } }
                     "    return v2;\nblock2:\n    jump block0;",
                 );
             }
-            for (level, initial_free_ptr) in
-                [OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::Os]
-                    .into_iter()
-                    .flat_map(|level| [0, 64, 512].map(|initial| (level, initial)))
+            // `evm_msize` keeps the entry from starting the free pointer. With
+            // the first prelude the first invocation of `%allocate` finds it
+            // at zero and its floor unknown; with the second, a persistent
+            // malloc has moved it, and the floor there is known.
+            for (level, prelude) in [OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::Os]
+                .into_iter()
+                .flat_map(|level| {
+                    [
+                        "v8.i256 = evm_msize;\n    evm_sstore 0.i256 v8;",
+                        "v8.i256 = evm_msize;\n    evm_sstore 0.i256 v8;\n    v9.*i8 = evm_malloc 448.i256;\n    v10.i256 = ptr_to_int v9 i256;\n    evm_mstore 0.i256 v10;",
+                    ]
+                    .map(|prelude| (level, prelude))
+                })
             {
-                let source = source.replace(
-                    "evm_mstore 64.i256 0.i256;",
-                    &format!("evm_mstore 64.i256 {initial_free_ptr}.i256;"),
-                );
+                let source = source.replace("PRELUDE", prelude);
                 let module = parse_sona(&source).module;
                 verify_module_or_panic(&module, &config);
                 let mut compiler =

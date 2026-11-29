@@ -21,23 +21,23 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
   evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor__Credit_h1b40c7da4bcceeac__9489dcd0a297a0c: ir_blocks=3 ir_insts=33 vcode_ops=102 fixups=9 imm_bytes=14
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
-  decode_returndata__u256__3271ca15373d4483: ir_blocks=8 ir_insts=32 vcode_ops=81 fixups=5 imm_bytes=10
+  decode_returndata__u256__3271ca15373d4483: ir_blocks=5 ir_insts=27 vcode_ops=73 fixups=4 imm_bytes=8
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
-  soldecoder_i__ha12a03fcb5ba844b_new__MemoryBytes_h1e381015a9b0111b__59e0d528d54cca1b: ir_blocks=4 ir_insts=27 vcode_ops=65 fixups=1 imm_bytes=14
+  soldecoder_i__ha12a03fcb5ba844b_new__MemoryBytes_h1e381015a9b0111b__59e0d528d54cca1b: ir_blocks=1 ir_insts=22 vcode_ops=57 fixups=0 imm_bytes=12
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
-  solencoder_h1b9228b90dad6928_abiencoder_hffd58d20d4321024_reserve_head: ir_blocks=7 ir_insts=22 vcode_ops=50 fixups=3 imm_bytes=8
+  solencoder_h1b9228b90dad6928_abiencoder_hffd58d20d4321024_reserve_head: ir_blocks=4 ir_insts=17 vcode_ops=42 fixups=2 imm_bytes=6
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
-  solencoder_h1b9228b90dad6928_abiencoder_hffd58d20d4321024_finish: ir_blocks=4 ir_insts=16 vcode_ops=34 fixups=1 imm_bytes=7
+  solencoder_h1b9228b90dad6928_abiencoder_hffd58d20d4321024_finish: ir_blocks=1 ir_insts=11 vcode_ops=26 fixups=0 imm_bytes=5
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
-  solencoder_h1b9228b90dad6928_new: ir_blocks=4 ir_insts=14 vcode_ops=33 fixups=1 imm_bytes=7
+  solencoder_h1b9228b90dad6928_new: ir_blocks=1 ir_insts=9 vcode_ops=25 fixups=0 imm_bytes=5
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
   evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor__Transfer_hbe7d801e15d910f6__66cc42efa72ff9b1: ir_blocks=3 ir_insts=33 vcode_ops=102 fixups=9 imm_bytes=14
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
   evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor__BalanceOf_h891837b06b5610d4__9cd8cdf578aad9be: ir_blocks=3 ir_insts=26 vcode_ops=88 fixups=9 imm_bytes=12
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
-  __Coin_init: ir_blocks=6 ir_insts=31 vcode_ops=79 fixups=6 imm_bytes=14
+  __Coin_init: ir_blocks=3 ir_insts=26 vcode_ops=71 fixups=5 imm_bytes=12
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
-  __Coin_runtime: ir_blocks=27 ir_insts=106 vcode_ops=275 fixups=30 imm_bytes=42
+  __Coin_runtime: ir_blocks=24 ir_insts=101 vcode_ops=267 fixups=29 imm_bytes=40
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
   return_value__Evm_hef0af3106e109414_Sol_hfd482bb803ad8c5f_u256__c4b26908c66ef75f: ir_blocks=1 ir_insts=12 vcode_ops=40 fixups=6 imm_bytes=4
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
@@ -47,13 +47,13 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
   alloc: ir_blocks=7 ir_insts=14 vcode_ops=24 fixups=2 imm_bytes=4
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
-  cursor_i__h140a998c67d6d59c_new__MemoryBytes_h1e381015a9b0111b__59e0d528d54cca1b: ir_blocks=4 ir_insts=17 vcode_ops=35 fixups=1 imm_bytes=8
+  cursor_i__h140a998c67d6d59c_new__MemoryBytes_h1e381015a9b0111b__59e0d528d54cca1b: ir_blocks=1 ir_insts=12 vcode_ops=27 fixups=0 imm_bytes=6
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
-  soldecoder_i__ha12a03fcb5ba844b_with_base__CallData_hf71d505b6ff5dc81__e6d5f05c3478f563: ir_blocks=10 ir_insts=32 vcode_ops=69 fixups=3 imm_bytes=15
+  soldecoder_i__ha12a03fcb5ba844b_with_base__CallData_hf71d505b6ff5dc81__e6d5f05c3478f563: ir_blocks=1 ir_insts=17 vcode_ops=45 fixups=0 imm_bytes=9
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
-  cursor_i__h140a998c67d6d59c_new__CallData_hf71d505b6ff5dc81__e6d5f05c3478f563: ir_blocks=4 ir_insts=12 vcode_ops=26 fixups=1 imm_bytes=6
+  cursor_i__h140a998c67d6d59c_new__CallData_hf71d505b6ff5dc81__e6d5f05c3478f563: ir_blocks=1 ir_insts=7 vcode_ops=18 fixups=0 imm_bytes=4
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
-  cursor_i__h140a998c67d6d59c_fork__CallData_hf71d505b6ff5dc81__e6d5f05c3478f563: ir_blocks=4 ir_insts=13 vcode_ops=28 fixups=1 imm_bytes=6
+  cursor_i__h140a998c67d6d59c_fork__CallData_hf71d505b6ff5dc81__e6d5f05c3478f563: ir_blocks=1 ir_insts=8 vcode_ops=20 fixups=0 imm_bytes=4
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
 
 evm:
@@ -585,117 +585,97 @@ evm:
     - stack=[v0, v1, <RET>]
       pre: [PUSH(64)]
       evm_mload [64] -> v7
-    // v10.i256 = gt v7 159.i256;
+    // v8.i256 = add v7 64.i256;
     - stack=[v7, v0, v1, <RET>]
-      pre: [PUSH(159), DUP2]
-      gt [v7, 159] -> v10
-    // br v10 block8 block6;
-    - stack=[v10, v7, v0, v1, <RET>]
-      br [v10] -> [block8, block6]
-  block6 P=[] T=[v0, v1]
-    inherited from block2: [v7x, v0, v1, <RET>]
-    // jump block7;
-    - stack=[v7x, v0, v1, <RET>]
-      cleanup: [POP]
-      exit(block7): [PUSH(160)]
-      jump -> block7
-  block8 P=[] T=[v7, v0, v1]
-    inherited from block2: [v7, v0, v1, <RET>]
-    // jump block7;
-    - stack=[v7, v0, v1, <RET>]
-      jump -> block7
-  block7 P=[v11] T=[v0, v1]
-    // v12.i256 = add v11 64.i256;
-    - stack=[v11, v0, v1, <RET>]
       pre: [PUSH(64), DUP2]
-      add [v11, 64] -> v12
-    // evm_mstore 64.i256 v12;
-    - stack=[v12, v11, v0, v1, <RET>], last_use=[v12]
+      add [v7, 64] -> v8
+    // evm_mstore 64.i256 v8;
+    - stack=[v8, v7, v0, v1, <RET>], last_use=[v8]
       pre: [PUSH(64)]
-      evm_mstore [64, v12]
-    // evm_mstore v11 v0;
-    - stack=[v11, v0, v1, <RET>], last_use=[v0]
+      evm_mstore [64, v8]
+    // evm_mstore v7 v0;
+    - stack=[v7, v0, v1, <RET>], last_use=[v0]
       pre: [SWAP1, DUP2]
-      evm_mstore [v11, v0]
-    // v13.i256 = add v11 32.i256;
-    - stack=[v11, v1, <RET>]
+      evm_mstore [v7, v0]
+    // v9.i256 = add v7 32.i256;
+    - stack=[v7, v1, <RET>]
       pre: [PUSH(32), DUP2]
-      add [v11, 32] -> v13
-    // evm_mstore v13 v1;
-    - stack=[v13, v11, v1, <RET>], last_use=[v1, v13]
+      add [v7, 32] -> v9
+    // evm_mstore v9 v1;
+    - stack=[v9, v7, v1, <RET>], last_use=[v1, v9]
       pre: [SWAP1, SWAP2, SWAP1]
-      evm_mstore [v13, v1]
-    // v14.i256 = call %soldecoder_i__ha12a03fcb5ba844b_new__MemoryBytes_h1e381015a9b0111b__59e0d528d54cca1b v11;
-    - stack=[v11, <RET>], last_use=[v11]
+      evm_mstore [v9, v1]
+    // v10.i256 = call %soldecoder_i__ha12a03fcb5ba844b_new__MemoryBytes_h1e381015a9b0111b__59e0d528d54cca1b v7;
+    - stack=[v7, <RET>], last_use=[v7]
       pre: [PUSH_CONT, SWAP1]
-      call [v11] -> v14
-    // v15.i256 = add v14 32.i256;
-    - stack=[v14, <RET>]
+      call [v7] -> v10
+    // v11.i256 = add v10 32.i256;
+    - stack=[v10, <RET>]
       pre: [PUSH(32), DUP2]
-      add [v14, 32] -> v15
-    // v16.i256 = evm_mload v15;
-    - stack=[v15, v14, <RET>], last_use=[v15]
-      evm_mload [v15] -> v16
-    // v17.i256 = add v14 64.i256;
-    - stack=[v16, v14, <RET>]
+      add [v10, 32] -> v11
+    // v12.i256 = evm_mload v11;
+    - stack=[v11, v10, <RET>], last_use=[v11]
+      evm_mload [v11] -> v12
+    // v13.i256 = add v10 64.i256;
+    - stack=[v12, v10, <RET>]
       pre: [PUSH(64), DUP3]
-      add [v14, 64] -> v17
-    // v18.i256 = evm_mload v17;
-    - stack=[v17, v16, v14, <RET>]
+      add [v10, 64] -> v13
+    // v14.i256 = evm_mload v13;
+    - stack=[v13, v12, v10, <RET>]
       pre: [DUP1]
-      evm_mload [v17] -> v18
-    // v19.i256 = add v18 32.i256;
-    - stack=[v18, v17, v16, v14, <RET>], last_use=[v18]
+      evm_mload [v13] -> v14
+    // v15.i256 = add v14 32.i256;
+    - stack=[v14, v13, v12, v10, <RET>], last_use=[v14]
       pre: [PUSH(32)]
-      add [32, v18] -> v19
-    // v20.i256 = evm_mload v17;
-    - stack=[v19, v17, v16, v14, <RET>]
+      add [32, v14] -> v15
+    // v16.i256 = evm_mload v13;
+    - stack=[v15, v13, v12, v10, <RET>]
       pre: [DUP2]
-      evm_mload [v17] -> v20
-    // v21.i256 = lt v19 v20;
-    - stack=[v20, v19, v17, v16, v14, <RET>], last_use=[v20]
+      evm_mload [v13] -> v16
+    // v17.i256 = lt v15 v16;
+    - stack=[v16, v15, v13, v12, v10, <RET>], last_use=[v16]
       pre: [DUP2]
-      lt [v19, v20] -> v21
-    // v22.i256 = gt v19 v16;
-    - stack=[v21, v19, v17, v16, v14, <RET>], last_use=[v16]
+      lt [v15, v16] -> v17
+    // v18.i256 = gt v15 v12;
+    - stack=[v17, v15, v13, v12, v10, <RET>], last_use=[v12]
       pre: [SWAP3, DUP2]
-      gt [v19, v16] -> v22
-    // v23.i256 = or v21 v22;
-    - stack=[v22, v19, v17, v21, v14, <RET>], last_use=[v21, v22]
+      gt [v15, v12] -> v18
+    // v19.i256 = or v17 v18;
+    - stack=[v18, v15, v13, v17, v10, <RET>], last_use=[v17, v18]
       pre: [SWAP1, SWAP3]
-      or [v21, v22] -> v23
-    // br v23 block3 block4;
-    - stack=[v23, v17, v19, v14, <RET>]
-      br [v23] -> [block3, block4]
+      or [v17, v18] -> v19
+    // br v19 block3 block4;
+    - stack=[v19, v13, v15, v10, <RET>]
+      br [v19] -> [block3, block4]
   block3 P=[] T=[]
     // evm_revert 0.i256 0.i256;
     - stack=[<RET>]
       pre: [PUSH(0), PUSH(0)]
       evm_revert [0, 0]
-  block4 P=[] T=[v17, v19, v14]
-    inherited from block7: [v17, v19, v14, <RET>]
-    // v25.i256 = evm_mload v17;
-    - stack=[v17, v19, v14, <RET>]
+  block4 P=[] T=[v13, v15, v10]
+    inherited from block2: [v13, v15, v10, <RET>]
+    // v21.i256 = evm_mload v13;
+    - stack=[v13, v15, v10, <RET>]
       pre: [DUP1]
-      evm_mload [v17] -> v25
-    // v26.i256 = evm_mload v14;
-    - stack=[v25, v17, v19, v14, <RET>], last_use=[v14]
+      evm_mload [v13] -> v21
+    // v22.i256 = evm_mload v10;
+    - stack=[v21, v13, v15, v10, <RET>], last_use=[v10]
       pre: [SWAP3]
-      evm_mload [v14] -> v26
-    // v27.i256 = add v26 v25;
-    - stack=[v26, v17, v19, v25, <RET>], last_use=[v25, v26]
+      evm_mload [v10] -> v22
+    // v23.i256 = add v22 v21;
+    - stack=[v22, v13, v15, v21, <RET>], last_use=[v21, v22]
       pre: [SWAP1, SWAP3]
-      add [v25, v26] -> v27
-    // v28.i256 = evm_mload v27;
-    - stack=[v27, v19, v17, <RET>], last_use=[v27]
-      evm_mload [v27] -> v28
-    // evm_mstore v17 v19;
-    - stack=[v28, v19, v17, <RET>], last_use=[v17, v19]
+      add [v21, v22] -> v23
+    // v24.i256 = evm_mload v23;
+    - stack=[v23, v15, v13, <RET>], last_use=[v23]
+      evm_mload [v23] -> v24
+    // evm_mstore v13 v15;
+    - stack=[v24, v15, v13, <RET>], last_use=[v13, v15]
       pre: [SWAP2]
-      evm_mstore [v17, v19]
-    // return v28;
-    - stack=[v28, <RET>]
-      return [v28]
+      evm_mstore [v13, v15]
+    // return v24;
+    - stack=[v24, <RET>]
+      return [v24]
 
 // func public %soldecoder_i__ha12a03fcb5ba844b_new__MemoryBytes_h1e381015a9b0111b__59e0d528d54cca1b(v0.i256) -> i256
   block0 P=[v0] T=[]
@@ -703,107 +683,87 @@ evm:
     - stack=[v0, <RET>]
       pre: [PUSH(64)]
       evm_mload [64] -> v2
-    // v5.i256 = gt v2 159.i256;
+    // v4.i256 = add v2 96.i256;
     - stack=[v2, v0, <RET>]
-      pre: [PUSH(159), DUP2]
-      gt [v2, 159] -> v5
-    // br v5 block4 block2;
-    - stack=[v5, v2, v0, <RET>]
-      br [v5] -> [block4, block2]
-  block2 P=[] T=[v0]
-    inherited from block0: [v2x, v0, <RET>]
-    // jump block3;
-    - stack=[v2x, v0, <RET>]
-      cleanup: [POP]
-      exit(block3): [PUSH(160)]
-      jump -> block3
-  block4 P=[] T=[v2, v0]
-    inherited from block0: [v2, v0, <RET>]
-    // jump block3;
-    - stack=[v2, v0, <RET>]
-      jump -> block3
-  block3 P=[v6] T=[v0]
-    // v8.i256 = add v6 96.i256;
-    - stack=[v6, v0, <RET>]
       pre: [PUSH(96), DUP2]
-      add [v6, 96] -> v8
-    // evm_mstore 64.i256 v8;
-    - stack=[v8, v6, v0, <RET>], last_use=[v8]
+      add [v2, 96] -> v4
+    // evm_mstore 64.i256 v4;
+    - stack=[v4, v2, v0, <RET>], last_use=[v4]
       pre: [PUSH(64)]
-      evm_mstore [64, v8]
-    // v9.i256 = evm_mload v0;
-    - stack=[v6, v0, <RET>]
+      evm_mstore [64, v4]
+    // v5.i256 = evm_mload v0;
+    - stack=[v2, v0, <RET>]
       pre: [DUP2]
-      evm_mload [v0] -> v9
-    // evm_mstore v6 v9;
-    - stack=[v9, v6, v0, <RET>]
+      evm_mload [v0] -> v5
+    // evm_mstore v2 v5;
+    - stack=[v5, v2, v0, <RET>]
       pre: [DUP1, DUP3]
-      evm_mstore [v6, v9]
-    // v11.i256 = add v0 32.i256;
-    - stack=[v9, v6, v0, <RET>], last_use=[v0]
+      evm_mstore [v2, v5]
+    // v7.i256 = add v0 32.i256;
+    - stack=[v5, v2, v0, <RET>], last_use=[v0]
       pre: [SWAP2, PUSH(32)]
-      add [32, v0] -> v11
-    // v12.i256 = evm_mload v11;
-    - stack=[v11, v6, v9, <RET>], last_use=[v11]
-      evm_mload [v11] -> v12
-    // v13.i256 = add v6 32.i256;
-    - stack=[v12, v6, v9, <RET>]
+      add [32, v0] -> v7
+    // v8.i256 = evm_mload v7;
+    - stack=[v7, v2, v5, <RET>], last_use=[v7]
+      evm_mload [v7] -> v8
+    // v9.i256 = add v2 32.i256;
+    - stack=[v8, v2, v5, <RET>]
       pre: [PUSH(32), DUP3]
-      add [v6, 32] -> v13
-    // evm_mstore v13 v12;
-    - stack=[v13, v12, v6, v9, <RET>], last_use=[v13]
+      add [v2, 32] -> v9
+    // evm_mstore v9 v8;
+    - stack=[v9, v8, v2, v5, <RET>], last_use=[v9]
       pre: [DUP2, SWAP1]
-      evm_mstore [v13, v12]
-    // v14.i256 = add v6 64.i256;
-    - stack=[v12, v6, v9, <RET>], last_use=[v6]
+      evm_mstore [v9, v8]
+    // v10.i256 = add v2 64.i256;
+    - stack=[v8, v2, v5, <RET>], last_use=[v2]
       pre: [SWAP1, PUSH(64)]
-      add [64, v6] -> v14
-    // evm_mstore v14 0.i256;
-    - stack=[v14, v12, v9, <RET>], last_use=[v14]
+      add [64, v2] -> v10
+    // evm_mstore v10 0.i256;
+    - stack=[v10, v8, v5, <RET>], last_use=[v10]
       pre: [PUSH(0), SWAP1]
-      evm_mstore [v14, 0]
-    // v16.i256 = evm_mload 64.i256;
-    - stack=[v12, v9, <RET>]
+      evm_mstore [v10, 0]
+    // v12.i256 = evm_mload 64.i256;
+    - stack=[v8, v5, <RET>]
       pre: [PUSH(64)]
-      evm_mload [64] -> v16
-    // v18.i256 = add v16 128.i256;
-    - stack=[v16, v12, v9, <RET>]
+      evm_mload [64] -> v12
+    // v14.i256 = add v12 128.i256;
+    - stack=[v12, v8, v5, <RET>]
       pre: [PUSH(128), DUP2]
-      add [v16, 128] -> v18
-    // evm_mstore 64.i256 v18;
-    - stack=[v18, v16, v12, v9, <RET>], last_use=[v18]
+      add [v12, 128] -> v14
+    // evm_mstore 64.i256 v14;
+    - stack=[v14, v12, v8, v5, <RET>], last_use=[v14]
       pre: [PUSH(64)]
-      evm_mstore [64, v18]
-    // evm_mstore v16 v9;
-    - stack=[v16, v12, v9, <RET>], last_use=[v9]
+      evm_mstore [64, v14]
+    // evm_mstore v12 v5;
+    - stack=[v12, v8, v5, <RET>], last_use=[v5]
       pre: [SWAP2, DUP3]
-      evm_mstore [v16, v9]
-    // v19.i256 = add v16 32.i256;
-    - stack=[v12, v16, <RET>]
+      evm_mstore [v12, v5]
+    // v15.i256 = add v12 32.i256;
+    - stack=[v8, v12, <RET>]
       pre: [PUSH(32), DUP3]
-      add [v16, 32] -> v19
-    // evm_mstore v19 v12;
-    - stack=[v19, v12, v16, <RET>], last_use=[v12, v19]
-      evm_mstore [v19, v12]
-    // v20.i256 = add v16 64.i256;
-    - stack=[v16, <RET>]
+      add [v12, 32] -> v15
+    // evm_mstore v15 v8;
+    - stack=[v15, v8, v12, <RET>], last_use=[v8, v15]
+      evm_mstore [v15, v8]
+    // v16.i256 = add v12 64.i256;
+    - stack=[v12, <RET>]
       pre: [PUSH(64), DUP2]
-      add [v16, 64] -> v20
-    // evm_mstore v20 0.i256;
-    - stack=[v20, v16, <RET>], last_use=[v20]
+      add [v12, 64] -> v16
+    // evm_mstore v16 0.i256;
+    - stack=[v16, v12, <RET>], last_use=[v16]
       pre: [PUSH(0), SWAP1]
-      evm_mstore [v20, 0]
-    // v21.i256 = add v16 96.i256;
-    - stack=[v16, <RET>]
+      evm_mstore [v16, 0]
+    // v17.i256 = add v12 96.i256;
+    - stack=[v12, <RET>]
       pre: [PUSH(96), DUP2]
-      add [v16, 96] -> v21
-    // evm_mstore v21 0.i256;
-    - stack=[v21, v16, <RET>], last_use=[v21]
+      add [v12, 96] -> v17
+    // evm_mstore v17 0.i256;
+    - stack=[v17, v12, <RET>], last_use=[v17]
       pre: [PUSH(0), SWAP1]
-      evm_mstore [v21, 0]
-    // return v16;
-    - stack=[v16, <RET>]
-      return [v16]
+      evm_mstore [v17, 0]
+    // return v12;
+    - stack=[v12, <RET>]
+      return [v12]
 
 // func private %solencoder_h1b9228b90dad6928_abiencoder_hffd58d20d4321024_reserve_head(v0.i256, v1.i256) -> i256
   block0 P=[v0, v1] T=[]
@@ -811,90 +771,70 @@ evm:
     - stack=[v0, v1, <RET>]
       pre: [DUP1]
       evm_mload [v0] -> v2
-    // br v2 block7 block1;
+    // br v2 block4 block1;
     - stack=[v2, v0, v1, <RET>]
-      br [v2] -> [block7, block1]
+      br [v2] -> [block4, block1]
   block1 P=[] T=[v0, v1]
     inherited from block0: [v0, v1, <RET>]
     // v6.i256 = evm_mload 64.i256;
     - stack=[v0, v1, <RET>]
       pre: [PUSH(64)]
       evm_mload [64] -> v6
-    // v9.i256 = gt v6 159.i256;
+    // v8.i256 = add v1 31.i256;
     - stack=[v6, v0, v1, <RET>]
-      pre: [PUSH(159), DUP2]
-      gt [v6, 159] -> v9
-    // br v9 block8 block5;
-    - stack=[v9, v6, v0, v1, <RET>]
-      br [v9] -> [block8, block5]
-  block5 P=[] T=[v0, v1]
-    inherited from block1: [v6x, v0, v1, <RET>]
-    // jump block6;
-    - stack=[v6x, v0, v1, <RET>]
-      cleanup: [POP]
-      exit(block6): [PUSH(160)]
-      jump -> block6
-  block8 P=[] T=[v6, v0, v1]
-    inherited from block1: [v6, v0, v1, <RET>]
-    // jump block6;
-    - stack=[v6, v0, v1, <RET>]
-      jump -> block6
-  block6 P=[v10] T=[v0, v1]
-    // v12.i256 = add v1 31.i256;
-    - stack=[v10, v0, v1, <RET>]
       pre: [PUSH(31), DUP4]
-      add [v1, 31] -> v12
-    // v14.i256 = and v12 -32.i256;
-    - stack=[v12, v10, v0, v1, <RET>], last_use=[v12]
+      add [v1, 31] -> v8
+    // v10.i256 = and v8 -32.i256;
+    - stack=[v8, v6, v0, v1, <RET>], last_use=[v8]
       pre: [PUSH(-32)]
-      and [-32, v12] -> v14
-    // v15.i256 = add v10 v14;
-    - stack=[v14, v10, v0, v1, <RET>], last_use=[v14]
+      and [-32, v8] -> v10
+    // v11.i256 = add v6 v10;
+    - stack=[v10, v6, v0, v1, <RET>], last_use=[v10]
       pre: [DUP2]
-      add [v10, v14] -> v15
-    // evm_mstore 64.i256 v15;
-    - stack=[v15, v10, v0, v1, <RET>], last_use=[v15]
+      add [v6, v10] -> v11
+    // evm_mstore 64.i256 v11;
+    - stack=[v11, v6, v0, v1, <RET>], last_use=[v11]
       pre: [PUSH(64)]
-      evm_mstore [64, v15]
-    // evm_mstore v0 v10;
-    - stack=[v10, v0, v1, <RET>]
+      evm_mstore [64, v11]
+    // evm_mstore v0 v6;
+    - stack=[v6, v0, v1, <RET>]
       pre: [DUP1, DUP3]
-      evm_mstore [v0, v10]
-    // v17.i256 = add v0 32.i256;
-    - stack=[v10, v0, v1, <RET>]
+      evm_mstore [v0, v6]
+    // v13.i256 = add v0 32.i256;
+    - stack=[v6, v0, v1, <RET>]
       pre: [PUSH(32), DUP3]
-      add [v0, 32] -> v17
-    // evm_mstore v17 v10;
-    - stack=[v17, v10, v0, v1, <RET>], last_use=[v17]
+      add [v0, 32] -> v13
+    // evm_mstore v13 v6;
+    - stack=[v13, v6, v0, v1, <RET>], last_use=[v13]
       pre: [DUP2, SWAP1]
-      evm_mstore [v17, v10]
-    // v18.i256 = add v10 v1;
-    - stack=[v10, v0, v1, <RET>], last_use=[v1, v10]
+      evm_mstore [v13, v6]
+    // v14.i256 = add v6 v1;
+    - stack=[v6, v0, v1, <RET>], last_use=[v1, v6]
       pre: [SWAP1, SWAP2]
-      add [v1, v10] -> v18
-    // v19.i256 = add v0 64.i256;
-    - stack=[v18, v0, <RET>]
+      add [v1, v6] -> v14
+    // v15.i256 = add v0 64.i256;
+    - stack=[v14, v0, <RET>]
       pre: [PUSH(64), DUP3]
-      add [v0, 64] -> v19
-    // evm_mstore v19 v18;
-    - stack=[v19, v18, v0, <RET>], last_use=[v18, v19]
-      evm_mstore [v19, v18]
+      add [v0, 64] -> v15
+    // evm_mstore v15 v14;
+    - stack=[v15, v14, v0, <RET>], last_use=[v14, v15]
+      evm_mstore [v15, v14]
     // jump block3;
     - stack=[v0, <RET>]
       jump -> block3
-  block7 P=[] T=[v0]
+  block4 P=[] T=[v0]
     inherited from block0: [v0, v1x, <RET>]
     // jump block3;
     - stack=[v0, v1x, <RET>]
       cleanup: [SWAP1, POP]
       jump -> block3
   block3 P=[] T=[v0]
-    // v20.i256 = evm_mload v0;
+    // v16.i256 = evm_mload v0;
     - stack=[v0, <RET>], last_use=[v0]
-      evm_mload [v0] -> v20
-    // return v20;
-    - stack=[v20, <RET>]
-      return [v20]
+      evm_mload [v0] -> v16
+    // return v16;
+    - stack=[v16, <RET>]
+      return [v16]
 
 // func private %solencoder_h1b9228b90dad6928_abiencoder_hffd58d20d4321024_finish(v0.i256) -> i256
   block0 P=[v0] T=[]
@@ -913,52 +853,32 @@ evm:
     - stack=[v4, v1, <RET>]
       pre: [PUSH(64)]
       evm_mload [64] -> v5
-    // v8.i256 = gt v5 159.i256;
+    // v6.i256 = add v5 64.i256;
     - stack=[v5, v4, v1, <RET>]
-      pre: [PUSH(159), DUP2]
-      gt [v5, 159] -> v8
-    // br v8 block4 block2;
-    - stack=[v8, v5, v4, v1, <RET>]
-      br [v8] -> [block4, block2]
-  block2 P=[] T=[v4, v1]
-    inherited from block0: [v5x, v4, v1, <RET>]
-    // jump block3;
-    - stack=[v5x, v4, v1, <RET>]
-      cleanup: [POP]
-      exit(block3): [PUSH(160)]
-      jump -> block3
-  block4 P=[] T=[v5, v4, v1]
-    inherited from block0: [v5, v4, v1, <RET>]
-    // jump block3;
-    - stack=[v5, v4, v1, <RET>]
-      jump -> block3
-  block3 P=[v9] T=[v4, v1]
-    // v10.i256 = add v9 64.i256;
-    - stack=[v9, v4, v1, <RET>]
       pre: [PUSH(64), DUP2]
-      add [v9, 64] -> v10
-    // evm_mstore 64.i256 v10;
-    - stack=[v10, v9, v4, v1, <RET>], last_use=[v10]
+      add [v5, 64] -> v6
+    // evm_mstore 64.i256 v6;
+    - stack=[v6, v5, v4, v1, <RET>], last_use=[v6]
       pre: [PUSH(64)]
-      evm_mstore [64, v10]
-    // evm_mstore v9 v1;
-    - stack=[v9, v4, v1, <RET>]
+      evm_mstore [64, v6]
+    // evm_mstore v5 v1;
+    - stack=[v5, v4, v1, <RET>]
       pre: [DUP3, DUP2]
-      evm_mstore [v9, v1]
-    // v11.i256 = sub v4 v1;
-    - stack=[v9, v4, v1, <RET>], last_use=[v1, v4]
+      evm_mstore [v5, v1]
+    // v7.i256 = sub v4 v1;
+    - stack=[v5, v4, v1, <RET>], last_use=[v1, v4]
       pre: [SWAP2, SWAP1]
-      sub [v4, v1] -> v11
-    // v13.i256 = add v9 32.i256;
-    - stack=[v11, v9, <RET>]
+      sub [v4, v1] -> v7
+    // v9.i256 = add v5 32.i256;
+    - stack=[v7, v5, <RET>]
       pre: [PUSH(32), DUP3]
-      add [v9, 32] -> v13
-    // evm_mstore v13 v11;
-    - stack=[v13, v11, v9, <RET>], last_use=[v11, v13]
-      evm_mstore [v13, v11]
-    // return v9;
-    - stack=[v9, <RET>]
-      return [v9]
+      add [v5, 32] -> v9
+    // evm_mstore v9 v7;
+    - stack=[v9, v7, v5, <RET>], last_use=[v7, v9]
+      evm_mstore [v9, v7]
+    // return v5;
+    - stack=[v5, <RET>]
+      return [v5]
 
 // func public %solencoder_h1b9228b90dad6928_new() -> i256
   block0 P=[] T=[]
@@ -966,57 +886,37 @@ evm:
     - stack=[<RET>]
       pre: [PUSH(64)]
       evm_mload [64] -> v1
-    // v4.i256 = gt v1 159.i256;
+    // v3.i256 = add v1 96.i256;
     - stack=[v1, <RET>]
-      pre: [PUSH(159), DUP2]
-      gt [v1, 159] -> v4
-    // br v4 block4 block2;
-    - stack=[v4, v1, <RET>]
-      br [v4] -> [block4, block2]
-  block2 P=[] T=[]
-    inherited from block0: [v1x, <RET>]
-    // jump block3;
-    - stack=[v1x, <RET>]
-      cleanup: [POP]
-      exit(block3): [PUSH(160)]
-      jump -> block3
-  block4 P=[] T=[v1]
-    inherited from block0: [v1, <RET>]
-    // jump block3;
-    - stack=[v1, <RET>]
-      jump -> block3
-  block3 P=[v5] T=[]
-    // v7.i256 = add v5 96.i256;
-    - stack=[v5, <RET>]
       pre: [PUSH(96), DUP2]
-      add [v5, 96] -> v7
-    // evm_mstore 64.i256 v7;
-    - stack=[v7, v5, <RET>], last_use=[v7]
+      add [v1, 96] -> v3
+    // evm_mstore 64.i256 v3;
+    - stack=[v3, v1, <RET>], last_use=[v3]
       pre: [PUSH(64)]
-      evm_mstore [64, v7]
-    // evm_mstore v5 0.i256;
-    - stack=[v5, <RET>]
+      evm_mstore [64, v3]
+    // evm_mstore v1 0.i256;
+    - stack=[v1, <RET>]
       pre: [PUSH(0), DUP2]
-      evm_mstore [v5, 0]
-    // v10.i256 = add v5 32.i256;
-    - stack=[v5, <RET>]
+      evm_mstore [v1, 0]
+    // v6.i256 = add v1 32.i256;
+    - stack=[v1, <RET>]
       pre: [PUSH(32), DUP2]
-      add [v5, 32] -> v10
-    // evm_mstore v10 0.i256;
-    - stack=[v10, v5, <RET>], last_use=[v10]
+      add [v1, 32] -> v6
+    // evm_mstore v6 0.i256;
+    - stack=[v6, v1, <RET>], last_use=[v6]
       pre: [PUSH(0), SWAP1]
-      evm_mstore [v10, 0]
-    // v11.i256 = add v5 64.i256;
-    - stack=[v5, <RET>]
+      evm_mstore [v6, 0]
+    // v7.i256 = add v1 64.i256;
+    - stack=[v1, <RET>]
       pre: [PUSH(64), DUP2]
-      add [v5, 64] -> v11
-    // evm_mstore v11 0.i256;
-    - stack=[v11, v5, <RET>], last_use=[v11]
+      add [v1, 64] -> v7
+    // evm_mstore v7 0.i256;
+    - stack=[v7, v1, <RET>], last_use=[v7]
       pre: [PUSH(0), SWAP1]
-      evm_mstore [v11, 0]
-    // return v5;
-    - stack=[v5, <RET>]
-      return [v5]
+      evm_mstore [v7, 0]
+    // return v1;
+    - stack=[v1, <RET>]
+      return [v1]
 
 // func private %evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor__Transfer_hbe7d801e15d910f6__66cc42efa72ff9b1(v0.i256, v1.i256, v2.i256, v3.i256) -> i256
   block0 P=[v0, v1, v2, v3] T=[]
@@ -1300,75 +1200,55 @@ evm:
     - stack=[v7, v3, v1, v0]
       pre: [PUSH(64)]
       evm_mload [64] -> v9
-    // v12.i256 = gt v9 159.i256;
+    // v11.i256 = add v7 31.i256;
     - stack=[v9, v7, v3, v1, v0]
-      pre: [PUSH(159), DUP2]
-      gt [v9, 159] -> v12
-    // br v12 block6 block4;
-    - stack=[v12, v9, v7, v3, v1, v0]
-      br [v12] -> [block6, block4]
-  block4 P=[] T=[v7, v3, v1, v0]
-    inherited from block2: [v9x, v7, v3, v1, v0]
-    // jump block5;
-    - stack=[v9x, v7, v3, v1, v0]
-      cleanup: [POP]
-      exit(block5): [PUSH(160)]
-      jump -> block5
-  block6 P=[] T=[v9, v7, v3, v1, v0]
-    inherited from block2: [v9, v7, v3, v1, v0]
-    // jump block5;
-    - stack=[v9, v7, v3, v1, v0]
-      jump -> block5
-  block5 P=[v13] T=[v7, v3, v1, v0]
-    // v15.i256 = add v7 31.i256;
-    - stack=[v13, v7, v3, v1, v0]
       pre: [PUSH(31), DUP3]
-      add [v7, 31] -> v15
-    // v17.i256 = and v15 -32.i256;
-    - stack=[v15, v13, v7, v3, v1, v0], last_use=[v15]
+      add [v7, 31] -> v11
+    // v13.i256 = and v11 -32.i256;
+    - stack=[v11, v9, v7, v3, v1, v0], last_use=[v11]
       pre: [PUSH(-32)]
-      and [-32, v15] -> v17
-    // v18.i256 = add v13 v17;
-    - stack=[v17, v13, v7, v3, v1, v0], last_use=[v17]
+      and [-32, v11] -> v13
+    // v14.i256 = add v9 v13;
+    - stack=[v13, v9, v7, v3, v1, v0], last_use=[v13]
       pre: [DUP2]
-      add [v13, v17] -> v18
-    // evm_mstore 64.i256 v18;
-    - stack=[v18, v13, v7, v3, v1, v0], last_use=[v18]
+      add [v9, v13] -> v14
+    // evm_mstore 64.i256 v14;
+    - stack=[v14, v9, v7, v3, v1, v0], last_use=[v14]
       pre: [PUSH(64)]
-      evm_mstore [64, v18]
-    // evm_code_copy v13 v3 v7;
-    - stack=[v13, v7, v3, v1, v0], last_use=[v3]
+      evm_mstore [64, v14]
+    // evm_code_copy v9 v3 v7;
+    - stack=[v9, v7, v3, v1, v0], last_use=[v3]
       pre: [DUP1, SWAP3, DUP3, SWAP2]
-      evm_code_copy [v13, v3, v7]
-    // v19.i256 = evm_mload 64.i256;
-    - stack=[v7, v13, v1, v0]
+      evm_code_copy [v9, v3, v7]
+    // v15.i256 = evm_mload 64.i256;
+    - stack=[v7, v9, v1, v0]
       pre: [PUSH(64)]
-      evm_mload [64] -> v19
-    // v20.i256 = add v19 64.i256;
-    - stack=[v19, v7, v13, v1, v0]
+      evm_mload [64] -> v15
+    // v16.i256 = add v15 64.i256;
+    - stack=[v15, v7, v9, v1, v0]
       pre: [PUSH(64), DUP2]
-      add [v19, 64] -> v20
-    // evm_mstore 64.i256 v20;
-    - stack=[v20, v19, v7, v13, v1, v0], last_use=[v20]
+      add [v15, 64] -> v16
+    // evm_mstore 64.i256 v16;
+    - stack=[v16, v15, v7, v9, v1, v0], last_use=[v16]
       pre: [PUSH(64)]
-      evm_mstore [64, v20]
-    // evm_mstore v19 v13;
-    - stack=[v19, v7, v13, v1, v0], last_use=[v13]
+      evm_mstore [64, v16]
+    // evm_mstore v15 v9;
+    - stack=[v15, v7, v9, v1, v0], last_use=[v9]
       pre: [SWAP2, DUP3]
-      evm_mstore [v19, v13]
-    // v22.i256 = add v19 32.i256;
-    - stack=[v7, v19, v1, v0]
+      evm_mstore [v15, v9]
+    // v18.i256 = add v15 32.i256;
+    - stack=[v7, v15, v1, v0]
       pre: [PUSH(32), DUP3]
-      add [v19, 32] -> v22
-    // evm_mstore v22 v7;
-    - stack=[v22, v7, v19, v1, v0], last_use=[v7, v22]
-      evm_mstore [v22, v7]
-    // v23.i256 = call %soldecoder_i__ha12a03fcb5ba844b_new__MemoryBytes_h1e381015a9b0111b__59e0d528d54cca1b v19;
-    - stack=[v19, v1, v0], last_use=[v19]
+      add [v15, 32] -> v18
+    // evm_mstore v18 v7;
+    - stack=[v18, v7, v15, v1, v0], last_use=[v7, v18]
+      evm_mstore [v18, v7]
+    // v19.i256 = call %soldecoder_i__ha12a03fcb5ba844b_new__MemoryBytes_h1e381015a9b0111b__59e0d528d54cca1b v15;
+    - stack=[v15, v1, v0], last_use=[v15]
       pre: [PUSH_CONT, SWAP1]
-      call [v19] -> v23
+      call [v15] -> v19
     // evm_sstore 0.i256 0.i256;
-    - stack=[v23x, v1, v0]
+    - stack=[v19x, v1, v0]
       cleanup: [POP]
       pre: [PUSH(0), PUSH(0)]
       evm_sstore [0, 0]
@@ -1420,26 +1300,30 @@ evm:
     - stack=[v10]
       pre: [PUSH(64)]
       evm_mload [64] -> v12
-    // v15.i256 = gt v12 159.i256;
+    // v13.i256 = add v12 64.i256;
     - stack=[v12, v10]
-      pre: [PUSH(159), DUP2]
-      gt [v12, 159] -> v15
-    // br v15 block27 block25;
-    - stack=[v15, v12, v10]
-      br [v15] -> [block27, block25]
-  block25 P=[] T=[v10]
-    inherited from block2: [v12x, v10]
-    // jump block26;
-    - stack=[v12x, v10]
-      cleanup: [POP]
-      exit(block26): [PUSH(160)]
-      jump -> block26
-  block27 P=[] T=[v12, v10]
-    inherited from block2: [v12, v10]
-    // jump block26;
+      pre: [PUSH(64), DUP2]
+      add [v12, 64] -> v13
+    // evm_mstore 64.i256 v13;
+    - stack=[v13, v12, v10], last_use=[v13]
+      pre: [PUSH(64)]
+      evm_mstore [64, v13]
+    // evm_mstore v12 0.i256;
     - stack=[v12, v10]
-      jump -> block26
-  block26 P=[v16] T=[v10]
+      pre: [PUSH(0), DUP2]
+      evm_mstore [v12, 0]
+    // v15.i256 = add v12 32.i256;
+    - stack=[v12, v10], last_use=[v12]
+      pre: [PUSH(32)]
+      add [32, v12] -> v15
+    // evm_mstore v15 0.i256;
+    - stack=[v15, v10], last_use=[v15]
+      pre: [PUSH(0), SWAP1]
+      evm_mstore [v15, 0]
+    // v16.i256 = evm_mload 64.i256;
+    - stack=[v10]
+      pre: [PUSH(64)]
+      evm_mload [64] -> v16
     // v17.i256 = add v16 64.i256;
     - stack=[v16, v10]
       pre: [PUSH(64), DUP2]
@@ -1452,165 +1336,141 @@ evm:
     - stack=[v16, v10]
       pre: [PUSH(0), DUP2]
       evm_mstore [v16, 0]
-    // v19.i256 = add v16 32.i256;
+    // v18.i256 = add v16 32.i256;
     - stack=[v16, v10], last_use=[v16]
       pre: [PUSH(32)]
-      add [32, v16] -> v19
-    // evm_mstore v19 0.i256;
-    - stack=[v19, v10], last_use=[v19]
-      pre: [PUSH(0), SWAP1]
-      evm_mstore [v19, 0]
-    // v20.i256 = evm_mload 64.i256;
+      add [32, v16] -> v18
+    // evm_mstore v18 4.i256;
+    - stack=[v18, v10], last_use=[v18]
+      pre: [PUSH(4), SWAP1]
+      evm_mstore [v18, 4]
+    // v19.i256 = evm_mload 64.i256;
     - stack=[v10]
       pre: [PUSH(64)]
-      evm_mload [64] -> v20
-    // v21.i256 = add v20 64.i256;
-    - stack=[v20, v10]
-      pre: [PUSH(64), DUP2]
-      add [v20, 64] -> v21
+      evm_mload [64] -> v19
+    // v21.i256 = add v19 96.i256;
+    - stack=[v19, v10]
+      pre: [PUSH(96), DUP2]
+      add [v19, 96] -> v21
     // evm_mstore 64.i256 v21;
-    - stack=[v21, v20, v10], last_use=[v21]
+    - stack=[v21, v19, v10], last_use=[v21]
       pre: [PUSH(64)]
       evm_mstore [64, v21]
-    // evm_mstore v20 0.i256;
-    - stack=[v20, v10]
+    // evm_mstore v19 0.i256;
+    - stack=[v19, v10]
       pre: [PUSH(0), DUP2]
-      evm_mstore [v20, 0]
-    // v22.i256 = add v20 32.i256;
-    - stack=[v20, v10], last_use=[v20]
-      pre: [PUSH(32)]
-      add [32, v20] -> v22
+      evm_mstore [v19, 0]
+    // v22.i256 = add v19 32.i256;
+    - stack=[v19, v10]
+      pre: [PUSH(32), DUP2]
+      add [v19, 32] -> v22
     // evm_mstore v22 4.i256;
-    - stack=[v22, v10], last_use=[v22]
+    - stack=[v22, v19, v10], last_use=[v22]
       pre: [PUSH(4), SWAP1]
       evm_mstore [v22, 4]
-    // v23.i256 = evm_mload 64.i256;
-    - stack=[v10]
-      pre: [PUSH(64)]
-      evm_mload [64] -> v23
-    // v25.i256 = add v23 96.i256;
-    - stack=[v23, v10]
-      pre: [PUSH(96), DUP2]
-      add [v23, 96] -> v25
-    // evm_mstore 64.i256 v25;
-    - stack=[v25, v23, v10], last_use=[v25]
-      pre: [PUSH(64)]
-      evm_mstore [64, v25]
-    // evm_mstore v23 0.i256;
-    - stack=[v23, v10]
-      pre: [PUSH(0), DUP2]
-      evm_mstore [v23, 0]
-    // v26.i256 = add v23 32.i256;
-    - stack=[v23, v10]
-      pre: [PUSH(32), DUP2]
-      add [v23, 32] -> v26
-    // evm_mstore v26 4.i256;
-    - stack=[v26, v23, v10], last_use=[v26]
-      pre: [PUSH(4), SWAP1]
-      evm_mstore [v26, 4]
-    // v27.i256 = add v23 64.i256;
-    - stack=[v23, v10]
+    // v23.i256 = add v19 64.i256;
+    - stack=[v19, v10]
       pre: [PUSH(64), DUP2]
-      add [v23, 64] -> v27
-    // evm_mstore v27 4.i256;
-    - stack=[v27, v23, v10], last_use=[v27]
+      add [v19, 64] -> v23
+    // evm_mstore v23 4.i256;
+    - stack=[v23, v19, v10], last_use=[v23]
       pre: [PUSH(4), SWAP1]
-      evm_mstore [v27, 4]
-    // v29.i256 = eq v10 2877082652.i256;
-    - stack=[v23, v10]
+      evm_mstore [v23, 4]
+    // v25.i256 = eq v10 2877082652.i256;
+    - stack=[v19, v10]
       pre: [PUSH(2877082652), DUP3]
-      eq [v10, 2877082652] -> v29
-    // br v29 block4 block21;
-    - stack=[v29, v23, v10]
-      br [v29] -> [block4, block21]
-  block4 P=[] T=[v23]
-    inherited from block26: [v23, v10x]
-    // v30.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v23;
-    - stack=[v23, v10x]
+      eq [v10, 2877082652] -> v25
+    // br v25 block4 block21;
+    - stack=[v25, v19, v10]
+      br [v25] -> [block4, block21]
+  block4 P=[] T=[v19]
+    inherited from block2: [v19, v10x]
+    // v26.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v19;
+    - stack=[v19, v10x]
       cleanup: [SWAP1, POP]
       pre: [DUP1, PUSH_CONT, SWAP1]
-      call [v23] -> v30
-    // v31.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v23;
-    - stack=[v30, v23], last_use=[v23]
+      call [v19] -> v26
+    // v27.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v19;
+    - stack=[v26, v19], last_use=[v19]
       pre: [SWAP1, PUSH_CONT, SWAP1]
-      call [v23] -> v31
-    // v32.i256 = evm_mload 64.i256;
-    - stack=[v31, v30]
+      call [v19] -> v27
+    // v28.i256 = evm_mload 64.i256;
+    - stack=[v27, v26]
       pre: [PUSH(64)]
-      evm_mload [64] -> v32
-    // evm_mstore v32 v30;
-    - stack=[v32, v31, v30]
+      evm_mload [64] -> v28
+    // evm_mstore v28 v26;
+    - stack=[v28, v27, v26]
       pre: [DUP3, DUP2]
-      evm_mstore [v32, v30]
-    // v33.i256 = add v32 32.i256;
-    - stack=[v32, v31, v30], last_use=[v32]
+      evm_mstore [v28, v26]
+    // v29.i256 = add v28 32.i256;
+    - stack=[v28, v27, v26], last_use=[v28]
       pre: [PUSH(32)]
-      add [32, v32] -> v33
-    // evm_mstore v33 v31;
-    - stack=[v33, v31, v30], last_use=[v33]
+      add [32, v28] -> v29
+    // evm_mstore v29 v27;
+    - stack=[v29, v27, v26], last_use=[v29]
       pre: [DUP2, SWAP1]
-      evm_mstore [v33, v31]
-    // br v30 block6 block5;
-    - stack=[v31, v30]
+      evm_mstore [v29, v27]
+    // br v26 block6 block5;
+    - stack=[v27, v26]
       pre: [SWAP1]
-      br [v30] -> [block6, block5]
-  block5 P=[] T=[v31]
-    inherited from block4: [v31]
-    // v35.i256 = evm_sload 0.i256;
-    - stack=[v31]
+      br [v26] -> [block6, block5]
+  block5 P=[] T=[v27]
+    inherited from block4: [v27]
+    // v31.i256 = evm_sload 0.i256;
+    - stack=[v27]
       pre: [PUSH(0)]
-      evm_sload [0] -> v35
-    // v36.i256 = add v35 v31;
-    - stack=[v35, v31], last_use=[v35]
+      evm_sload [0] -> v31
+    // v32.i256 = add v31 v27;
+    - stack=[v31, v27], last_use=[v31]
       pre: [DUP2]
-      add [v31, v35] -> v36
-    // evm_sstore 0.i256 v36;
-    - stack=[v36, v31]
+      add [v27, v31] -> v32
+    // evm_sstore 0.i256 v32;
+    - stack=[v32, v27]
       pre: [DUP1, PUSH(0)]
-      evm_sstore [0, v36]
-    // v38.i256 = evm_sload 2.i256;
-    - stack=[v36, v31]
+      evm_sstore [0, v32]
+    // v34.i256 = evm_sload 2.i256;
+    - stack=[v32, v27]
       pre: [PUSH(2)]
-      evm_sload [2] -> v38
-    // v39.i256 = add v38 v31;
-    - stack=[v38, v36, v31], last_use=[v31, v38]
+      evm_sload [2] -> v34
+    // v35.i256 = add v34 v27;
+    - stack=[v34, v32, v27], last_use=[v27, v34]
       pre: [SWAP1, SWAP2]
-      add [v31, v38] -> v39
-    // evm_sstore 2.i256 v39;
-    - stack=[v39, v36], last_use=[v39]
+      add [v27, v34] -> v35
+    // evm_sstore 2.i256 v35;
+    - stack=[v35, v32], last_use=[v35]
       pre: [PUSH(2)]
-      evm_sstore [2, v39]
+      evm_sstore [2, v35]
     // jump block7;
-    - stack=[v36]
+    - stack=[v32]
       jump -> block7
-  block6 P=[] T=[v31]
-    inherited from block4: [v31]
-    // v41.i256 = evm_sload 1.i256;
-    - stack=[v31]
+  block6 P=[] T=[v27]
+    inherited from block4: [v27]
+    // v37.i256 = evm_sload 1.i256;
+    - stack=[v27]
       pre: [PUSH(1)]
-      evm_sload [1] -> v41
-    // v42.i256 = add v41 v31;
-    - stack=[v41, v31], last_use=[v41]
+      evm_sload [1] -> v37
+    // v38.i256 = add v37 v27;
+    - stack=[v37, v27], last_use=[v37]
       pre: [DUP2]
-      add [v31, v41] -> v42
-    // evm_sstore 1.i256 v42;
-    - stack=[v42, v31]
+      add [v27, v37] -> v38
+    // evm_sstore 1.i256 v38;
+    - stack=[v38, v27]
       pre: [DUP1, PUSH(1)]
-      evm_sstore [1, v42]
-    // v43.i256 = evm_sload 2.i256;
-    - stack=[v42, v31]
+      evm_sstore [1, v38]
+    // v39.i256 = evm_sload 2.i256;
+    - stack=[v38, v27]
       pre: [PUSH(2)]
-      evm_sload [2] -> v43
-    // v44.i256 = add v43 v31;
-    - stack=[v43, v42, v31], last_use=[v31, v43]
+      evm_sload [2] -> v39
+    // v40.i256 = add v39 v27;
+    - stack=[v39, v38, v27], last_use=[v27, v39]
       pre: [SWAP1, SWAP2]
-      add [v31, v43] -> v44
-    // evm_sstore 2.i256 v44;
-    - stack=[v44, v42], last_use=[v44]
+      add [v27, v39] -> v40
+    // evm_sstore 2.i256 v40;
+    - stack=[v40, v38], last_use=[v40]
       pre: [PUSH(2)]
-      evm_sstore [2, v44]
+      evm_sstore [2, v40]
     // jump block7;
-    - stack=[v42]
+    - stack=[v38]
       jump -> block7
   block7 P=[v0] T=[]
     // call %return_value__Evm_hef0af3106e109414_Sol_hfd482bb803ad8c5f_u256__c4b26908c66ef75f v0;
@@ -1619,133 +1479,133 @@ evm:
     // unreachable;
     - stack=[]
       unreachable []
-  block21 P=[] T=[v23, v10]
-    inherited from block26: [v23, v10]
-    // v46.i256 = eq v10 217554442.i256;
-    - stack=[v23, v10]
+  block21 P=[] T=[v19, v10]
+    inherited from block2: [v19, v10]
+    // v42.i256 = eq v10 217554442.i256;
+    - stack=[v19, v10]
       pre: [PUSH(217554442), DUP3]
-      eq [v10, 217554442] -> v46
-    // br v46 block8 block22;
-    - stack=[v46, v23, v10]
-      br [v46] -> [block8, block22]
-  block8 P=[] T=[v23]
-    inherited from block21: [v23, v10x]
-    // v47.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v23;
-    - stack=[v23, v10x]
+      eq [v10, 217554442] -> v42
+    // br v42 block8 block22;
+    - stack=[v42, v19, v10]
+      br [v42] -> [block8, block22]
+  block8 P=[] T=[v19]
+    inherited from block21: [v19, v10x]
+    // v43.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v19;
+    - stack=[v19, v10x]
       cleanup: [SWAP1, POP]
       pre: [DUP1, PUSH_CONT, SWAP1]
-      call [v23] -> v47
-    // v48.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v23;
-    - stack=[v47, v23], last_use=[v23]
+      call [v19] -> v43
+    // v44.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v19;
+    - stack=[v43, v19], last_use=[v19]
       pre: [SWAP1, PUSH_CONT, SWAP1]
-      call [v23] -> v48
-    // v49.i256 = evm_mload 64.i256;
-    - stack=[v48, v47]
+      call [v19] -> v44
+    // v45.i256 = evm_mload 64.i256;
+    - stack=[v44, v43]
       pre: [PUSH(64)]
-      evm_mload [64] -> v49
-    // evm_mstore v49 v47;
-    - stack=[v49, v48, v47]
+      evm_mload [64] -> v45
+    // evm_mstore v45 v43;
+    - stack=[v45, v44, v43]
       pre: [DUP3, DUP2]
-      evm_mstore [v49, v47]
-    // v50.i256 = add v49 32.i256;
-    - stack=[v49, v48, v47], last_use=[v49]
+      evm_mstore [v45, v43]
+    // v46.i256 = add v45 32.i256;
+    - stack=[v45, v44, v43], last_use=[v45]
       pre: [PUSH(32)]
-      add [32, v49] -> v50
-    // evm_mstore v50 v48;
-    - stack=[v50, v48, v47], last_use=[v50]
+      add [32, v45] -> v46
+    // evm_mstore v46 v44;
+    - stack=[v46, v44, v43], last_use=[v46]
       pre: [DUP2, SWAP1]
-      evm_mstore [v50, v48]
-    // br v47 block12 block9;
-    - stack=[v48, v47]
+      evm_mstore [v46, v44]
+    // br v43 block12 block9;
+    - stack=[v44, v43]
       pre: [SWAP1]
-      br [v47] -> [block12, block9]
-  block9 P=[] T=[v48]
-    inherited from block8: [v48]
-    // v52.i256 = evm_sload 0.i256;
-    - stack=[v48]
+      br [v43] -> [block12, block9]
+  block9 P=[] T=[v44]
+    inherited from block8: [v44]
+    // v48.i256 = evm_sload 0.i256;
+    - stack=[v44]
       pre: [PUSH(0)]
-      evm_sload [0] -> v52
-    // v53.i256 = lt v52 v48;
-    - stack=[v52, v48]
+      evm_sload [0] -> v48
+    // v49.i256 = lt v48 v44;
+    - stack=[v48, v44]
       pre: [DUP2, DUP2]
-      lt [v52, v48] -> v53
-    // br v53 block28 block10;
-    - stack=[v53, v52, v48]
-      br [v53] -> [block28, block10]
-  block10 P=[] T=[v52, v48]
-    inherited from block9: [v52, v48]
-    // v55.i256 = sub v52 v48;
-    - stack=[v52, v48], last_use=[v52]
+      lt [v48, v44] -> v49
+    // br v49 block24 block10;
+    - stack=[v49, v48, v44]
+      br [v49] -> [block24, block10]
+  block10 P=[] T=[v48, v44]
+    inherited from block9: [v48, v44]
+    // v51.i256 = sub v48 v44;
+    - stack=[v48, v44], last_use=[v48]
       pre: [DUP2, SWAP1]
-      sub [v52, v48] -> v55
-    // evm_sstore 0.i256 v55;
-    - stack=[v55, v48], last_use=[v55]
+      sub [v48, v44] -> v51
+    // evm_sstore 0.i256 v51;
+    - stack=[v51, v44], last_use=[v51]
       pre: [PUSH(0)]
-      evm_sstore [0, v55]
-    // v56.i256 = evm_sload 1.i256;
-    - stack=[v48]
+      evm_sstore [0, v51]
+    // v52.i256 = evm_sload 1.i256;
+    - stack=[v44]
       pre: [PUSH(1)]
-      evm_sload [1] -> v56
-    // v57.i256 = add v56 v48;
-    - stack=[v56, v48], last_use=[v48, v56]
-      add [v56, v48] -> v57
-    // evm_sstore 1.i256 v57;
-    - stack=[v57], last_use=[v57]
+      evm_sload [1] -> v52
+    // v53.i256 = add v52 v44;
+    - stack=[v52, v44], last_use=[v44, v52]
+      add [v52, v44] -> v53
+    // evm_sstore 1.i256 v53;
+    - stack=[v53], last_use=[v53]
       pre: [PUSH(1)]
-      evm_sstore [1, v57]
+      evm_sstore [1, v53]
     // jump block15;
     - stack=[]
       exit(block15): [PUSH(0)]
       jump -> block15
-  block28 P=[] T=[]
-    inherited from block9: [v52x, v48x]
+  block24 P=[] T=[]
+    inherited from block9: [v48x, v44x]
     // jump block15;
-    - stack=[v52x, v48x]
+    - stack=[v48x, v44x]
       cleanup: [POP, POP]
       exit(block15): [PUSH(1)]
       jump -> block15
-  block12 P=[] T=[v48]
-    inherited from block8: [v48]
-    // v58.i256 = evm_sload 1.i256;
-    - stack=[v48]
+  block12 P=[] T=[v44]
+    inherited from block8: [v44]
+    // v54.i256 = evm_sload 1.i256;
+    - stack=[v44]
       pre: [PUSH(1)]
-      evm_sload [1] -> v58
-    // v59.i256 = lt v58 v48;
-    - stack=[v58, v48]
+      evm_sload [1] -> v54
+    // v55.i256 = lt v54 v44;
+    - stack=[v54, v44]
       pre: [DUP2, DUP2]
-      lt [v58, v48] -> v59
-    // br v59 block29 block11;
-    - stack=[v59, v58, v48]
-      br [v59] -> [block29, block11]
-  block11 P=[] T=[v58, v48]
-    inherited from block12: [v58, v48]
-    // v61.i256 = sub v58 v48;
-    - stack=[v58, v48], last_use=[v58]
+      lt [v54, v44] -> v55
+    // br v55 block25 block11;
+    - stack=[v55, v54, v44]
+      br [v55] -> [block25, block11]
+  block11 P=[] T=[v54, v44]
+    inherited from block12: [v54, v44]
+    // v57.i256 = sub v54 v44;
+    - stack=[v54, v44], last_use=[v54]
       pre: [DUP2, SWAP1]
-      sub [v58, v48] -> v61
-    // evm_sstore 1.i256 v61;
-    - stack=[v61, v48], last_use=[v61]
+      sub [v54, v44] -> v57
+    // evm_sstore 1.i256 v57;
+    - stack=[v57, v44], last_use=[v57]
       pre: [PUSH(1)]
-      evm_sstore [1, v61]
-    // v62.i256 = evm_sload 0.i256;
-    - stack=[v48]
+      evm_sstore [1, v57]
+    // v58.i256 = evm_sload 0.i256;
+    - stack=[v44]
       pre: [PUSH(0)]
-      evm_sload [0] -> v62
-    // v63.i256 = add v62 v48;
-    - stack=[v62, v48], last_use=[v48, v62]
-      add [v62, v48] -> v63
-    // evm_sstore 0.i256 v63;
-    - stack=[v63], last_use=[v63]
+      evm_sload [0] -> v58
+    // v59.i256 = add v58 v44;
+    - stack=[v58, v44], last_use=[v44, v58]
+      add [v58, v44] -> v59
+    // evm_sstore 0.i256 v59;
+    - stack=[v59], last_use=[v59]
       pre: [PUSH(0)]
-      evm_sstore [0, v63]
+      evm_sstore [0, v59]
     // jump block15;
     - stack=[]
       exit(block15): [PUSH(0)]
       jump -> block15
-  block29 P=[] T=[]
-    inherited from block12: [v58x, v48x]
+  block25 P=[] T=[]
+    inherited from block12: [v54x, v44x]
     // jump block15;
-    - stack=[v58x, v48x]
+    - stack=[v54x, v44x]
       cleanup: [POP, POP]
       exit(block15): [PUSH(1)]
       jump -> block15
@@ -1756,42 +1616,42 @@ evm:
     // unreachable;
     - stack=[]
       unreachable []
-  block22 P=[] T=[v23, v10]
-    inherited from block21: [v23, v10]
-    // v65.i256 = eq v10 1818602213.i256;
-    - stack=[v23, v10]
+  block22 P=[] T=[v19, v10]
+    inherited from block21: [v19, v10]
+    // v61.i256 = eq v10 1818602213.i256;
+    - stack=[v19, v10]
       pre: [PUSH(1818602213), DUP3]
-      eq [v10, 1818602213] -> v65
-    // br v65 block16 block23;
-    - stack=[v65, v23, v10]
-      br [v65] -> [block16, block23]
-  block16 P=[] T=[v23]
-    inherited from block22: [v23, v10x]
-    // v66.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v23;
-    - stack=[v23, v10x], last_use=[v23]
+      eq [v10, 1818602213] -> v61
+    // br v61 block16 block23;
+    - stack=[v61, v19, v10]
+      br [v61] -> [block16, block23]
+  block16 P=[] T=[v19]
+    inherited from block22: [v19, v10x]
+    // v62.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v19;
+    - stack=[v19, v10x], last_use=[v19]
       cleanup: [SWAP1, POP]
       pre: [PUSH_CONT, SWAP1]
-      call [v23] -> v66
-    // br v66 block18 block17;
-    - stack=[v66]
-      br [v66] -> [block18, block17]
+      call [v19] -> v62
+    // br v62 block18 block17;
+    - stack=[v62]
+      br [v62] -> [block18, block17]
   block17 P=[] T=[]
     inherited from block16: []
-    // v68.i256 = evm_sload 0.i256;
+    // v64.i256 = evm_sload 0.i256;
     - stack=[]
       pre: [PUSH(0)]
-      evm_sload [0] -> v68
+      evm_sload [0] -> v64
     // jump block19;
-    - stack=[v68]
+    - stack=[v64]
       jump -> block19
   block18 P=[] T=[]
     inherited from block16: []
-    // v69.i256 = evm_sload 1.i256;
+    // v65.i256 = evm_sload 1.i256;
     - stack=[]
       pre: [PUSH(1)]
-      evm_sload [1] -> v69
+      evm_sload [1] -> v65
     // jump block19;
-    - stack=[v69]
+    - stack=[v65]
       jump -> block19
   block19 P=[v2] T=[]
     // call %return_value__Evm_hef0af3106e109414_Sol_hfd482bb803ad8c5f_u256__c4b26908c66ef75f v2;
@@ -1801,28 +1661,28 @@ evm:
     - stack=[]
       unreachable []
   block23 P=[] T=[v10]
-    inherited from block22: [v23x, v10]
-    // v71.i256 = eq v10 960555502.i256;
-    - stack=[v23x, v10], last_use=[v10]
+    inherited from block22: [v19x, v10]
+    // v67.i256 = eq v10 960555502.i256;
+    - stack=[v19x, v10], last_use=[v10]
       cleanup: [POP]
       pre: [PUSH(960555502)]
-      eq [960555502, v10] -> v71
-    // br v71 block20 block3;
-    - stack=[v71]
-      br [v71] -> [block20, block3]
+      eq [960555502, v10] -> v67
+    // br v67 block20 block3;
+    - stack=[v67]
+      br [v67] -> [block20, block3]
   block3 P=[] T=[]
     // evm_revert 0.i256 0.i256;
     - stack=[]
       pre: [PUSH(0), PUSH(0)]
       evm_revert [0, 0]
   block20 P=[] T=[]
-    // v72.i256 = evm_sload 2.i256;
+    // v68.i256 = evm_sload 2.i256;
     - stack=[]
       pre: [PUSH(2)]
-      evm_sload [2] -> v72
-    // call %return_value__Evm_hef0af3106e109414_Sol_hfd482bb803ad8c5f_u256__c4b26908c66ef75f v72;
-    - stack=[v72], last_use=[v72]
-      call [v72]
+      evm_sload [2] -> v68
+    // call %return_value__Evm_hef0af3106e109414_Sol_hfd482bb803ad8c5f_u256__c4b26908c66ef75f v68;
+    - stack=[v68], last_use=[v68]
+      call [v68]
     // unreachable;
     - stack=[]
       unreachable []
@@ -2019,67 +1879,47 @@ evm:
     - stack=[v0, <RET>]
       pre: [PUSH(64)]
       evm_mload [64] -> v2
-    // v5.i256 = gt v2 159.i256;
+    // v4.i256 = add v2 96.i256;
     - stack=[v2, v0, <RET>]
-      pre: [PUSH(159), DUP2]
-      gt [v2, 159] -> v5
-    // br v5 block4 block2;
-    - stack=[v5, v2, v0, <RET>]
-      br [v5] -> [block4, block2]
-  block2 P=[] T=[v0]
-    inherited from block0: [v2x, v0, <RET>]
-    // jump block3;
-    - stack=[v2x, v0, <RET>]
-      cleanup: [POP]
-      exit(block3): [PUSH(160)]
-      jump -> block3
-  block4 P=[] T=[v2, v0]
-    inherited from block0: [v2, v0, <RET>]
-    // jump block3;
-    - stack=[v2, v0, <RET>]
-      jump -> block3
-  block3 P=[v6] T=[v0]
-    // v8.i256 = add v6 96.i256;
-    - stack=[v6, v0, <RET>]
       pre: [PUSH(96), DUP2]
-      add [v6, 96] -> v8
-    // evm_mstore 64.i256 v8;
-    - stack=[v8, v6, v0, <RET>], last_use=[v8]
+      add [v2, 96] -> v4
+    // evm_mstore 64.i256 v4;
+    - stack=[v4, v2, v0, <RET>], last_use=[v4]
       pre: [PUSH(64)]
-      evm_mstore [64, v8]
-    // v9.i256 = evm_mload v0;
-    - stack=[v6, v0, <RET>]
+      evm_mstore [64, v4]
+    // v5.i256 = evm_mload v0;
+    - stack=[v2, v0, <RET>]
       pre: [DUP2]
-      evm_mload [v0] -> v9
-    // evm_mstore v6 v9;
-    - stack=[v9, v6, v0, <RET>], last_use=[v9]
+      evm_mload [v0] -> v5
+    // evm_mstore v2 v5;
+    - stack=[v5, v2, v0, <RET>], last_use=[v5]
       pre: [DUP2]
-      evm_mstore [v6, v9]
-    // v11.i256 = add v0 32.i256;
-    - stack=[v6, v0, <RET>], last_use=[v0]
+      evm_mstore [v2, v5]
+    // v7.i256 = add v0 32.i256;
+    - stack=[v2, v0, <RET>], last_use=[v0]
       pre: [SWAP1, PUSH(32)]
-      add [32, v0] -> v11
-    // v12.i256 = evm_mload v11;
-    - stack=[v11, v6, <RET>], last_use=[v11]
-      evm_mload [v11] -> v12
-    // v13.i256 = add v6 32.i256;
-    - stack=[v12, v6, <RET>]
+      add [32, v0] -> v7
+    // v8.i256 = evm_mload v7;
+    - stack=[v7, v2, <RET>], last_use=[v7]
+      evm_mload [v7] -> v8
+    // v9.i256 = add v2 32.i256;
+    - stack=[v8, v2, <RET>]
       pre: [PUSH(32), DUP3]
-      add [v6, 32] -> v13
-    // evm_mstore v13 v12;
-    - stack=[v13, v12, v6, <RET>], last_use=[v12, v13]
-      evm_mstore [v13, v12]
-    // v14.i256 = add v6 64.i256;
-    - stack=[v6, <RET>]
+      add [v2, 32] -> v9
+    // evm_mstore v9 v8;
+    - stack=[v9, v8, v2, <RET>], last_use=[v8, v9]
+      evm_mstore [v9, v8]
+    // v10.i256 = add v2 64.i256;
+    - stack=[v2, <RET>]
       pre: [PUSH(64), DUP2]
-      add [v6, 64] -> v14
-    // evm_mstore v14 0.i256;
-    - stack=[v14, v6, <RET>], last_use=[v14]
+      add [v2, 64] -> v10
+    // evm_mstore v10 0.i256;
+    - stack=[v10, v2, <RET>], last_use=[v10]
       pre: [PUSH(0), SWAP1]
-      evm_mstore [v14, 0]
-    // return v6;
-    - stack=[v6, <RET>]
-      return [v6]
+      evm_mstore [v10, 0]
+    // return v2;
+    - stack=[v2, <RET>]
+      return [v2]
 
 // func public %soldecoder_i__ha12a03fcb5ba844b_with_base__CallData_hf71d505b6ff5dc81__e6d5f05c3478f563(v0.i256, v1.i256) -> i256
   block0 P=[v0, v1] T=[]
@@ -2087,129 +1927,69 @@ evm:
     - stack=[v0, v1, <RET>]
       pre: [PUSH(64)]
       evm_mload [64] -> v3
-    // v6.i256 = gt v3 159.i256;
+    // evm_mstore v3 v0;
     - stack=[v3, v0, v1, <RET>]
-      pre: [PUSH(159), DUP2]
-      gt [v3, 159] -> v6
-    // br v6 block10 block2;
-    - stack=[v6, v3, v0, v1, <RET>]
-      br [v6] -> [block10, block2]
-  block2 P=[] T=[v0, v1]
-    inherited from block0: [v3x, v0, v1, <RET>]
-    // jump block3;
-    - stack=[v3x, v0, v1, <RET>]
-      cleanup: [POP]
-      exit(block3): [PUSH(160)]
-      jump -> block3
-  block10 P=[] T=[v3, v0, v1]
-    inherited from block0: [v3, v0, v1, <RET>]
-    // jump block3;
-    - stack=[v3, v0, v1, <RET>]
-      jump -> block3
-  block3 P=[v7] T=[v0, v1]
+      pre: [DUP2, DUP2]
+      evm_mstore [v3, v0]
+    // v5.i256 = add v3 32.i256;
+    - stack=[v3, v0, v1, <RET>], last_use=[v3]
+      pre: [PUSH(32)]
+      add [32, v3] -> v5
+    // evm_mstore v5 0.i256;
+    - stack=[v5, v0, v1, <RET>], last_use=[v5]
+      pre: [PUSH(0), SWAP1]
+      evm_mstore [v5, 0]
+    // v7.i256 = evm_mload 64.i256;
+    - stack=[v0, v1, <RET>]
+      pre: [PUSH(64)]
+      evm_mload [64] -> v7
     // evm_mstore v7 v0;
     - stack=[v7, v0, v1, <RET>]
       pre: [DUP2, DUP2]
       evm_mstore [v7, v0]
-    // v9.i256 = add v7 32.i256;
+    // v8.i256 = add v7 32.i256;
     - stack=[v7, v0, v1, <RET>], last_use=[v7]
       pre: [PUSH(32)]
-      add [32, v7] -> v9
-    // evm_mstore v9 0.i256;
-    - stack=[v9, v0, v1, <RET>], last_use=[v9]
-      pre: [PUSH(0), SWAP1]
-      evm_mstore [v9, 0]
-    // v11.i256 = evm_mload 64.i256;
-    - stack=[v0, v1, <RET>]
-      pre: [PUSH(64)]
-      evm_mload [64] -> v11
-    // v12.i256 = gt v11 159.i256;
-    - stack=[v11, v0, v1, <RET>]
-      pre: [PUSH(159), DUP2]
-      gt [v11, 159] -> v12
-    // br v12 block11 block5;
-    - stack=[v12, v11, v0, v1, <RET>]
-      br [v12] -> [block11, block5]
-  block5 P=[] T=[v0, v1]
-    inherited from block3: [v11x, v0, v1, <RET>]
-    // jump block6;
-    - stack=[v11x, v0, v1, <RET>]
-      cleanup: [POP]
-      exit(block6): [PUSH(160)]
-      jump -> block6
-  block11 P=[] T=[v11, v0, v1]
-    inherited from block3: [v11, v0, v1, <RET>]
-    // jump block6;
-    - stack=[v11, v0, v1, <RET>]
-      jump -> block6
-  block6 P=[v13] T=[v0, v1]
-    // evm_mstore v13 v0;
-    - stack=[v13, v0, v1, <RET>]
-      pre: [DUP2, DUP2]
-      evm_mstore [v13, v0]
-    // v14.i256 = add v13 32.i256;
-    - stack=[v13, v0, v1, <RET>], last_use=[v13]
-      pre: [PUSH(32)]
-      add [32, v13] -> v14
-    // evm_mstore v14 v1;
-    - stack=[v14, v0, v1, <RET>], last_use=[v14]
+      add [32, v7] -> v8
+    // evm_mstore v8 v1;
+    - stack=[v8, v0, v1, <RET>], last_use=[v8]
       pre: [DUP3, SWAP1]
-      evm_mstore [v14, v1]
-    // v15.i256 = evm_mload 64.i256;
+      evm_mstore [v8, v1]
+    // v9.i256 = evm_mload 64.i256;
     - stack=[v0, v1, <RET>]
       pre: [PUSH(64)]
-      evm_mload [64] -> v15
-    // v16.i256 = gt v15 159.i256;
-    - stack=[v15, v0, v1, <RET>]
-      pre: [PUSH(159), DUP2]
-      gt [v15, 159] -> v16
-    // br v16 block12 block8;
-    - stack=[v16, v15, v0, v1, <RET>]
-      br [v16] -> [block12, block8]
-  block8 P=[] T=[v0, v1]
-    inherited from block6: [v15x, v0, v1, <RET>]
-    // jump block9;
-    - stack=[v15x, v0, v1, <RET>]
-      cleanup: [POP]
-      exit(block9): [PUSH(160)]
-      jump -> block9
-  block12 P=[] T=[v15, v0, v1]
-    inherited from block6: [v15, v0, v1, <RET>]
-    // jump block9;
-    - stack=[v15, v0, v1, <RET>]
-      jump -> block9
-  block9 P=[v17] T=[v0, v1]
-    // v19.i256 = add v17 96.i256;
-    - stack=[v17, v0, v1, <RET>]
+      evm_mload [64] -> v9
+    // v11.i256 = add v9 96.i256;
+    - stack=[v9, v0, v1, <RET>]
       pre: [PUSH(96), DUP2]
-      add [v17, 96] -> v19
-    // evm_mstore 64.i256 v19;
-    - stack=[v19, v17, v0, v1, <RET>], last_use=[v19]
+      add [v9, 96] -> v11
+    // evm_mstore 64.i256 v11;
+    - stack=[v11, v9, v0, v1, <RET>], last_use=[v11]
       pre: [PUSH(64)]
-      evm_mstore [64, v19]
-    // evm_mstore v17 v0;
-    - stack=[v17, v0, v1, <RET>], last_use=[v0]
+      evm_mstore [64, v11]
+    // evm_mstore v9 v0;
+    - stack=[v9, v0, v1, <RET>], last_use=[v0]
       pre: [SWAP1, DUP2]
-      evm_mstore [v17, v0]
-    // v20.i256 = add v17 32.i256;
-    - stack=[v17, v1, <RET>]
+      evm_mstore [v9, v0]
+    // v12.i256 = add v9 32.i256;
+    - stack=[v9, v1, <RET>]
       pre: [PUSH(32), DUP2]
-      add [v17, 32] -> v20
-    // evm_mstore v20 v1;
-    - stack=[v20, v17, v1, <RET>], last_use=[v20]
+      add [v9, 32] -> v12
+    // evm_mstore v12 v1;
+    - stack=[v12, v9, v1, <RET>], last_use=[v12]
       pre: [DUP3, SWAP1]
-      evm_mstore [v20, v1]
-    // v21.i256 = add v17 64.i256;
-    - stack=[v17, v1, <RET>]
+      evm_mstore [v12, v1]
+    // v13.i256 = add v9 64.i256;
+    - stack=[v9, v1, <RET>]
       pre: [PUSH(64), DUP2]
-      add [v17, 64] -> v21
-    // evm_mstore v21 v1;
-    - stack=[v21, v17, v1, <RET>], last_use=[v1, v21]
+      add [v9, 64] -> v13
+    // evm_mstore v13 v1;
+    - stack=[v13, v9, v1, <RET>], last_use=[v1, v13]
       pre: [SWAP1, SWAP2, SWAP1]
-      evm_mstore [v21, v1]
-    // return v17;
-    - stack=[v17, <RET>]
-      return [v17]
+      evm_mstore [v13, v1]
+    // return v9;
+    - stack=[v9, <RET>]
+      return [v9]
 
 // func public %cursor_i__h140a998c67d6d59c_new__CallData_hf71d505b6ff5dc81__e6d5f05c3478f563(v0.i256) -> i256
   block0 P=[v0] T=[]
@@ -2217,49 +1997,29 @@ evm:
     - stack=[v0, <RET>]
       pre: [PUSH(64)]
       evm_mload [64] -> v2
-    // v5.i256 = gt v2 159.i256;
+    // v3.i256 = add v2 64.i256;
     - stack=[v2, v0, <RET>]
-      pre: [PUSH(159), DUP2]
-      gt [v2, 159] -> v5
-    // br v5 block4 block2;
-    - stack=[v5, v2, v0, <RET>]
-      br [v5] -> [block4, block2]
-  block2 P=[] T=[v0]
-    inherited from block0: [v2x, v0, <RET>]
-    // jump block3;
-    - stack=[v2x, v0, <RET>]
-      cleanup: [POP]
-      exit(block3): [PUSH(160)]
-      jump -> block3
-  block4 P=[] T=[v2, v0]
-    inherited from block0: [v2, v0, <RET>]
-    // jump block3;
-    - stack=[v2, v0, <RET>]
-      jump -> block3
-  block3 P=[v6] T=[v0]
-    // v7.i256 = add v6 64.i256;
-    - stack=[v6, v0, <RET>]
       pre: [PUSH(64), DUP2]
-      add [v6, 64] -> v7
-    // evm_mstore 64.i256 v7;
-    - stack=[v7, v6, v0, <RET>], last_use=[v7]
+      add [v2, 64] -> v3
+    // evm_mstore 64.i256 v3;
+    - stack=[v3, v2, v0, <RET>], last_use=[v3]
       pre: [PUSH(64)]
-      evm_mstore [64, v7]
-    // evm_mstore v6 v0;
-    - stack=[v6, v0, <RET>], last_use=[v0]
+      evm_mstore [64, v3]
+    // evm_mstore v2 v0;
+    - stack=[v2, v0, <RET>], last_use=[v0]
       pre: [SWAP1, DUP2]
-      evm_mstore [v6, v0]
-    // v9.i256 = add v6 32.i256;
-    - stack=[v6, <RET>]
+      evm_mstore [v2, v0]
+    // v5.i256 = add v2 32.i256;
+    - stack=[v2, <RET>]
       pre: [PUSH(32), DUP2]
-      add [v6, 32] -> v9
-    // evm_mstore v9 0.i256;
-    - stack=[v9, v6, <RET>], last_use=[v9]
+      add [v2, 32] -> v5
+    // evm_mstore v5 0.i256;
+    - stack=[v5, v2, <RET>], last_use=[v5]
       pre: [PUSH(0), SWAP1]
-      evm_mstore [v9, 0]
-    // return v6;
-    - stack=[v6, <RET>]
-      return [v6]
+      evm_mstore [v5, 0]
+    // return v2;
+    - stack=[v2, <RET>]
+      return [v2]
 
 // func public %cursor_i__h140a998c67d6d59c_fork__CallData_hf71d505b6ff5dc81__e6d5f05c3478f563(v0.i256, v1.i256) -> i256
   block0 P=[v0, v1] T=[]
@@ -2270,49 +2030,29 @@ evm:
     - stack=[v2, v1, <RET>]
       pre: [PUSH(64)]
       evm_mload [64] -> v4
-    // v7.i256 = gt v4 159.i256;
+    // v5.i256 = add v4 64.i256;
     - stack=[v4, v2, v1, <RET>]
-      pre: [PUSH(159), DUP2]
-      gt [v4, 159] -> v7
-    // br v7 block4 block2;
-    - stack=[v7, v4, v2, v1, <RET>]
-      br [v7] -> [block4, block2]
-  block2 P=[] T=[v2, v1]
-    inherited from block0: [v4x, v2, v1, <RET>]
-    // jump block3;
-    - stack=[v4x, v2, v1, <RET>]
-      cleanup: [POP]
-      exit(block3): [PUSH(160)]
-      jump -> block3
-  block4 P=[] T=[v4, v2, v1]
-    inherited from block0: [v4, v2, v1, <RET>]
-    // jump block3;
-    - stack=[v4, v2, v1, <RET>]
-      jump -> block3
-  block3 P=[v8] T=[v2, v1]
-    // v9.i256 = add v8 64.i256;
-    - stack=[v8, v2, v1, <RET>]
       pre: [PUSH(64), DUP2]
-      add [v8, 64] -> v9
-    // evm_mstore 64.i256 v9;
-    - stack=[v9, v8, v2, v1, <RET>], last_use=[v9]
+      add [v4, 64] -> v5
+    // evm_mstore 64.i256 v5;
+    - stack=[v5, v4, v2, v1, <RET>], last_use=[v5]
       pre: [PUSH(64)]
-      evm_mstore [64, v9]
-    // evm_mstore v8 v2;
-    - stack=[v8, v2, v1, <RET>], last_use=[v2]
+      evm_mstore [64, v5]
+    // evm_mstore v4 v2;
+    - stack=[v4, v2, v1, <RET>], last_use=[v2]
       pre: [SWAP1, DUP2]
-      evm_mstore [v8, v2]
-    // v11.i256 = add v8 32.i256;
-    - stack=[v8, v1, <RET>]
+      evm_mstore [v4, v2]
+    // v7.i256 = add v4 32.i256;
+    - stack=[v4, v1, <RET>]
       pre: [PUSH(32), DUP2]
-      add [v8, 32] -> v11
-    // evm_mstore v11 v1;
-    - stack=[v11, v8, v1, <RET>], last_use=[v1, v11]
+      add [v4, 32] -> v7
+    // evm_mstore v7 v1;
+    - stack=[v7, v4, v1, <RET>], last_use=[v1, v7]
       pre: [SWAP1, SWAP2, SWAP1]
-      evm_mstore [v11, v1]
-    // return v8;
-    - stack=[v8, <RET>]
-      return [v8]
+      evm_mstore [v7, v1]
+    // return v4;
+    - stack=[v4, <RET>]
+      return [v4]
 
 // func private %__Contract_runtime_entry()
 __Contract_runtime_entry:
@@ -2713,71 +2453,61 @@ decode_returndata__u256__3271ca15373d4483:
     JUMPDEST
     PUSH1 0x40 (64)  // v11.i256 = evm_mload v9;
     MLOAD
-    PUSH1 0x9f (159)  // v16.i256 = gt v11 v14;
-    DUP2
-    GT
-    PUSH1 block7  // br v16 block8 block6;
-    JUMPI
-  block6:
-    POP  // jump block7;
-    PUSH1 0xa0 (160)
-  block7:
-    JUMPDEST
-    PUSH1 0x40 (64)  // v18.i256 = add v17 v9;
+    PUSH1 0x40 (64)  // v12.i256 = add v11 v9;
     DUP2
     ADD
-    PUSH1 0x40 (64)  // evm_mstore v9 v18;
+    PUSH1 0x40 (64)  // evm_mstore v9 v12;
     MSTORE
-    SWAP1  // evm_mstore v17 v0;
+    SWAP1  // evm_mstore v11 v0;
     DUP2
     MSTORE
-    PUSH1 0x20 (32)  // v13.i256 = add v17 v4;
+    PUSH1 0x20 (32)  // v14.i256 = add v11 v4;
     DUP2
     ADD
-    SWAP1  // evm_mstore v13 v1;
+    SWAP1  // evm_mstore v14 v1;
     SWAP2
     SWAP1
     MSTORE
-    PUSH1 `pc + (4)`  // v30.i256 = call %soldecoder_i__ha12a03fcb5ba844b_new__MemoryBytes_h1e381015a9b0111b__59e0d528d54cca1b v17;
+    PUSH1 `pc + (4)`  // v16.i256 = call %soldecoder_i__ha12a03fcb5ba844b_new__MemoryBytes_h1e381015a9b0111b__59e0d528d54cca1b v11;
     SWAP1
     PUSH1 FuncRef(36)
     JUMP
     JUMPDEST
-    PUSH1 0x20 (32)  // v15.i256 = add v30 v4;
+    PUSH1 0x20 (32)  // v17.i256 = add v16 v4;
     DUP2
     ADD
-    MLOAD  // v31.i256 = evm_mload v15;
-    PUSH1 0x40 (64)  // v32.i256 = add v30 v9;
+    MLOAD  // v18.i256 = evm_mload v17;
+    PUSH1 0x40 (64)  // v13.i256 = add v16 v9;
     DUP3
     ADD
-    DUP1  // v33.i256 = evm_mload v32;
+    DUP1  // v26.i256 = evm_mload v13;
     MLOAD
-    PUSH1 0x20 (32)  // v19.i256 = add v33 v4;
+    PUSH1 0x20 (32)  // v15.i256 = add v26 v4;
     ADD
-    DUP2  // v20.i256 = evm_mload v32;
+    DUP2  // v27.i256 = evm_mload v13;
     MLOAD
-    DUP2  // v21.i256 = lt v19 v20;
+    DUP2  // v28.i256 = lt v15 v27;
     LT
-    SWAP3  // v22.i256 = gt v19 v31;
+    SWAP3  // v29.i256 = gt v15 v18;
     DUP2
     GT
-    SWAP1  // v23.i256 = or v21 v22;
+    SWAP1  // v19.i256 = or v28 v29;
     SWAP3
     OR
-    PUSH1 __evm_shared_tail_0  // br v23 block3 block4;
+    PUSH1 __evm_shared_tail_0  // br v19 block3 block4;
     JUMPI
   block4:
-    DUP1  // v25.i256 = evm_mload v32;
+    DUP1  // v21.i256 = evm_mload v13;
     MLOAD
-    SWAP3  // v26.i256 = evm_mload v30;
+    SWAP3  // v22.i256 = evm_mload v16;
     MLOAD
-    SWAP1  // v27.i256 = add v26 v25;
+    SWAP1  // v23.i256 = add v22 v21;
     SWAP3
     ADD
-    MLOAD  // v28.i256 = evm_mload v27;
-    SWAP2  // evm_mstore v32 v19;
+    MLOAD  // v24.i256 = evm_mload v23;
+    SWAP2  // evm_mstore v13 v15;
     MSTORE
-    SWAP1  // return v28;
+    SWAP1  // return v24;
     JUMP
 
 // func public %soldecoder_i__ha12a03fcb5ba844b_new__MemoryBytes_h1e381015a9b0111b__59e0d528d54cca1b(v0.i256) -> i256
@@ -2786,69 +2516,59 @@ soldecoder_i__ha12a03fcb5ba844b_new__MemoryBytes_h1e381015a9b0111b__59e0d528d54c
     JUMPDEST
     PUSH1 0x40 (64)  // v4.i256 = evm_mload v2;
     MLOAD
-    PUSH1 0x9f (159)  // v7.i256 = gt v4 v6;
-    DUP2
-    GT
-    PUSH1 block3  // br v7 block4 block2;
-    JUMPI
-  block2:
-    POP  // jump block3;
-    PUSH1 0xa0 (160)
-  block3:
-    JUMPDEST
-    PUSH1 0x60 (96)  // v10.i256 = add v8 v9;
+    PUSH1 0x60 (96)  // v6.i256 = add v4 v5;
     DUP2
     ADD
-    PUSH1 0x40 (64)  // evm_mstore v2 v10;
+    PUSH1 0x40 (64)  // evm_mstore v2 v6;
     MSTORE
-    DUP2  // v11.i256 = evm_mload v0;
+    DUP2  // v7.i256 = evm_mload v0;
     MLOAD
-    DUP1  // evm_mstore v8 v11;
+    DUP1  // evm_mstore v4 v7;
     DUP3
     MSTORE
-    SWAP2  // v14.i256 = add v0 v13;
+    SWAP2  // v9.i256 = add v0 v8;
     PUSH1 0x20 (32)
     ADD
-    MLOAD  // v15.i256 = evm_mload v14;
-    PUSH1 0x20 (32)  // v16.i256 = add v8 v13;
+    MLOAD  // v10.i256 = evm_mload v9;
+    PUSH1 0x20 (32)  // v11.i256 = add v4 v8;
     DUP3
     ADD
-    DUP2  // evm_mstore v16 v15;
+    DUP2  // evm_mstore v11 v10;
     SWAP1
     MSTORE
-    SWAP1  // v17.i256 = add v8 v2;
+    SWAP1  // v13.i256 = add v4 v2;
     PUSH1 0x40 (64)
     ADD
-    PUSH0  // evm_mstore v17 v18;
+    PUSH0  // evm_mstore v13 v14;
     SWAP1
     MSTORE
-    PUSH1 0x40 (64)  // v19.i256 = evm_mload v2;
+    PUSH1 0x40 (64)  // v15.i256 = evm_mload v2;
     MLOAD
-    PUSH1 0x80 (128)  // v21.i256 = add v19 v20;
+    PUSH1 0x80 (128)  // v17.i256 = add v15 v16;
     DUP2
     ADD
-    PUSH1 0x40 (64)  // evm_mstore v2 v21;
+    PUSH1 0x40 (64)  // evm_mstore v2 v17;
     MSTORE
-    SWAP2  // evm_mstore v19 v11;
+    SWAP2  // evm_mstore v15 v7;
     DUP3
     MSTORE
-    PUSH1 0x20 (32)  // v22.i256 = add v19 v13;
+    PUSH1 0x20 (32)  // v18.i256 = add v15 v8;
     DUP3
     ADD
-    MSTORE  // evm_mstore v22 v15;
-    PUSH1 0x40 (64)  // v23.i256 = add v19 v2;
+    MSTORE  // evm_mstore v18 v10;
+    PUSH1 0x40 (64)  // v19.i256 = add v15 v2;
     DUP2
     ADD
-    PUSH0  // evm_mstore v23 v18;
+    PUSH0  // evm_mstore v19 v14;
     SWAP1
     MSTORE
-    PUSH1 0x60 (96)  // v24.i256 = add v19 v9;
+    PUSH1 0x60 (96)  // v20.i256 = add v15 v5;
     DUP2
     ADD
-    PUSH0  // evm_mstore v24 v18;
+    PUSH0  // evm_mstore v20 v14;
     SWAP1
     MSTORE
-    SWAP1  // return v19;
+    SWAP1  // return v15;
     JUMP
 
 // func private %solencoder_h1b9228b90dad6928_abiencoder_hffd58d20d4321024_reserve_head(v0.i256, v1.i256) -> i256
@@ -2857,57 +2577,47 @@ solencoder_h1b9228b90dad6928_abiencoder_hffd58d20d4321024_reserve_head:
     JUMPDEST
     DUP1  // v3.i256 = evm_mload v0;
     MLOAD
-    PUSH1 block7  // br v3 block7 block1;
+    PUSH1 block4  // br v3 block4 block1;
     JUMPI
   block1:
     PUSH1 0x40 (64)  // v7.i256 = evm_mload v6;
     MLOAD
-    PUSH1 0x9f (159)  // v11.i256 = gt v7 v10;
-    DUP2
-    GT
-    PUSH1 block6  // br v11 block8 block5;
-    JUMPI
-  block5:
-    POP  // jump block6;
-    PUSH1 0xa0 (160)
-  block6:
-    JUMPDEST
-    PUSH1 0x1f (31)  // v15.i256 = add v1 v14;
+    PUSH1 0x1f (31)  // v10.i256 = add v1 v8;
     DUP4
     ADD
-    PUSH1 0x1f (31)  // v18.i256 = and v15 v17;
+    PUSH1 0x1f (31)  // v13.i256 = and v10 v11;
     NOT
     AND
-    DUP2  // v19.i256 = add v13 v18;
+    DUP2  // v14.i256 = add v7 v13;
     ADD
-    PUSH1 0x40 (64)  // evm_mstore v6 v19;
+    PUSH1 0x40 (64)  // evm_mstore v6 v14;
     MSTORE
-    DUP1  // evm_mstore v0 v13;
+    DUP1  // evm_mstore v0 v7;
     DUP3
     MSTORE
-    PUSH1 0x20 (32)  // v23.i256 = add v0 v21;
+    PUSH1 0x20 (32)  // v17.i256 = add v0 v15;
     DUP3
     ADD
-    DUP2  // evm_mstore v23 v13;
+    DUP2  // evm_mstore v17 v7;
     SWAP1
     MSTORE
-    SWAP1  // v24.i256 = add v13 v1;
+    SWAP1  // v18.i256 = add v7 v1;
     SWAP2
     ADD
-    PUSH1 0x40 (64)  // v25.i256 = add v0 v6;
+    PUSH1 0x40 (64)  // v19.i256 = add v0 v6;
     DUP3
     ADD
-    MSTORE  // evm_mstore v25 v24;
+    MSTORE  // evm_mstore v19 v18;
     PUSH1 block3  // jump block3;
     JUMP
-  block7:
+  block4:
     JUMPDEST
     SWAP1  // jump block3;
     POP
   block3:
     JUMPDEST
-    MLOAD  // v20.i256 = evm_mload v0;
-    SWAP1  // return v20;
+    MLOAD  // v21.i256 = evm_mload v0;
+    SWAP1  // return v21;
     JUMP
 
 // func private %solencoder_h1b9228b90dad6928_abiencoder_hffd58d20d4321024_finish(v0.i256) -> i256
@@ -2922,32 +2632,22 @@ solencoder_h1b9228b90dad6928_abiencoder_hffd58d20d4321024_finish:
     MLOAD  // v5.i256 = evm_mload v4;
     PUSH1 0x40 (64)  // v7.i256 = evm_mload v3;
     MLOAD
-    PUSH1 0x9f (159)  // v11.i256 = gt v7 v10;
-    DUP2
-    GT
-    PUSH1 block3  // br v11 block4 block2;
-    JUMPI
-  block2:
-    POP  // jump block3;
-    PUSH1 0xa0 (160)
-  block3:
-    JUMPDEST
-    PUSH1 0x40 (64)  // v13.i256 = add v12 v3;
+    PUSH1 0x40 (64)  // v8.i256 = add v7 v3;
     DUP2
     ADD
-    PUSH1 0x40 (64)  // evm_mstore v3 v13;
+    PUSH1 0x40 (64)  // evm_mstore v3 v8;
     MSTORE
-    DUP3  // evm_mstore v12 v2;
+    DUP3  // evm_mstore v7 v2;
     DUP2
     MSTORE
-    SWAP2  // v14.i256 = sub v5 v2;
+    SWAP2  // v10.i256 = sub v5 v2;
     SWAP1
     SUB
-    PUSH1 0x20 (32)  // v17.i256 = add v12 v15;
+    PUSH1 0x20 (32)  // v12.i256 = add v7 v11;
     DUP3
     ADD
-    MSTORE  // evm_mstore v17 v14;
-    SWAP1  // return v12;
+    MSTORE  // evm_mstore v12 v10;
+    SWAP1  // return v7;
     JUMP
 
 // func public %solencoder_h1b9228b90dad6928_new() -> i256
@@ -2956,37 +2656,27 @@ solencoder_h1b9228b90dad6928_new:
     JUMPDEST
     PUSH1 0x40 (64)  // v3.i256 = evm_mload v2;
     MLOAD
-    PUSH1 0x9f (159)  // v6.i256 = gt v3 v5;
-    DUP2
-    GT
-    PUSH1 block3  // br v6 block4 block2;
-    JUMPI
-  block2:
-    POP  // jump block3;
-    PUSH1 0xa0 (160)
-  block3:
-    JUMPDEST
-    PUSH1 0x60 (96)  // v11.i256 = add v8 v9;
+    PUSH1 0x60 (96)  // v5.i256 = add v3 v4;
     DUP2
     ADD
-    PUSH1 0x40 (64)  // evm_mstore v2 v11;
+    PUSH1 0x40 (64)  // evm_mstore v2 v5;
     MSTORE
-    PUSH0  // evm_mstore v8 0.i256;
+    PUSH0  // evm_mstore v3 v6;
     DUP2
     MSTORE
-    PUSH1 0x20 (32)  // v10.i256 = add v8 32.i256;
+    PUSH1 0x20 (32)  // v9.i256 = add v3 v8;
     DUP2
     ADD
-    PUSH0  // evm_mstore v10 0.i256;
+    PUSH0  // evm_mstore v9 v6;
     SWAP1
     MSTORE
-    PUSH1 0x40 (64)  // v13.i256 = add v8 v2;
+    PUSH1 0x40 (64)  // v11.i256 = add v3 v2;
     DUP2
     ADD
-    PUSH0  // evm_mstore v13 0.i256;
+    PUSH0  // evm_mstore v11 v6;
     SWAP1
     MSTORE
-    SWAP1  // return v8;
+    SWAP1  // return v3;
     JUMP
 
 // func private %evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor__Transfer_hbe7d801e15d910f6__66cc42efa72ff9b1(v0.i256, v1.i256, v2.i256, v3.i256) -> i256
@@ -3212,46 +2902,36 @@ __Coin_init:
     SUB
     PUSH1 0x40 (64)  // v12.i256 = evm_mload v9;
     MLOAD
-    PUSH1 0x9f (159)  // v16.i256 = gt v12 v15;
-    DUP2
-    GT
-    PUSH1 block5  // br v16 block6 block4;
-    JUMPI
-  block4:
-    POP  // jump block5;
-    PUSH1 0xa0 (160)
-  block5:
-    JUMPDEST
-    PUSH1 0x1f (31)  // v19.i256 = add v8 v18;
+    PUSH1 0x1f (31)  // v15.i256 = add v8 v14;
     DUP3
     ADD
-    PUSH1 0x1f (31)  // v21.i256 = and v19 v20;
+    PUSH1 0x1f (31)  // v17.i256 = and v15 v16;
     NOT
     AND
-    DUP2  // v22.i256 = add v17 v21;
+    DUP2  // v18.i256 = add v12 v17;
     ADD
-    PUSH1 0x40 (64)  // evm_mstore v9 v22;
+    PUSH1 0x40 (64)  // evm_mstore v9 v18;
     MSTORE
-    DUP1  // evm_code_copy v17 v4 v8;
+    DUP1  // evm_code_copy v12 v4 v8;
     SWAP3
     DUP3
     SWAP2
     CODECOPY
-    PUSH1 0x40 (64)  // v24.i256 = evm_mload v9;
+    PUSH1 0x40 (64)  // v19.i256 = evm_mload v9;
     MLOAD
-    PUSH1 0x40 (64)  // v25.i256 = add v24 v9;
+    PUSH1 0x40 (64)  // v20.i256 = add v19 v9;
     DUP2
     ADD
-    PUSH1 0x40 (64)  // evm_mstore v9 v25;
+    PUSH1 0x40 (64)  // evm_mstore v9 v20;
     MSTORE
-    SWAP2  // evm_mstore v24 v17;
+    SWAP2  // evm_mstore v19 v12;
     DUP3
     MSTORE
-    PUSH1 0x20 (32)  // v27.i256 = add v24 v26;
+    PUSH1 0x20 (32)  // v22.i256 = add v19 v21;
     DUP3
     ADD
-    MSTORE  // evm_mstore v27 v8;
-    PUSH1 `pc + (4)`  // v28.i256 = call %soldecoder_i__ha12a03fcb5ba844b_new__MemoryBytes_h1e381015a9b0111b__59e0d528d54cca1b v24;
+    MSTORE  // evm_mstore v22 v8;
+    PUSH1 `pc + (4)`  // v24.i256 = call %soldecoder_i__ha12a03fcb5ba844b_new__MemoryBytes_h1e381015a9b0111b__59e0d528d54cca1b v19;
     SWAP1
     PUSH1 FuncRef(36)
     JUMP
@@ -3260,10 +2940,10 @@ __Coin_init:
     PUSH0
     PUSH0
     SSTORE
-    PUSH0  // evm_sstore v29 v7;
+    PUSH0  // evm_sstore v25 v7;
     PUSH1 0x1 (1)
     SSTORE
-    PUSH0  // evm_sstore v30 v7;
+    PUSH0  // evm_sstore v26 v7;
     PUSH1 0x2 (2)
     SSTORE
     DUP1  // evm_code_copy v7 v1 v2;
@@ -3289,16 +2969,21 @@ __Coin_runtime:
     SHR
     PUSH1 0x40 (64)  // v10.i256 = evm_mload v9;
     MLOAD
-    PUSH1 0x9f (159)  // v73.i256 = gt v10 159.i256;
+    PUSH1 0x40 (64)  // v11.i256 = add v10 v9;
     DUP2
-    GT
-    PUSH1 block26  // br v73 block27 block25;
-    JUMPI
-  block25:
-    POP  // jump block26;
-    PUSH1 0xa0 (160)
-  block26:
-    JUMPDEST
+    ADD
+    PUSH1 0x40 (64)  // evm_mstore v9 v11;
+    MSTORE
+    PUSH0  // evm_mstore v10 v19;
+    DUP2
+    MSTORE
+    PUSH1 0x20 (32)  // v69.i256 = add v10 32.i256;
+    ADD
+    PUSH0  // evm_mstore v69 v19;
+    SWAP1
+    MSTORE
+    PUSH1 0x40 (64)  // v16.i256 = evm_mload v9;
+    MLOAD
     PUSH1 0x40 (64)  // v17.i256 = add v16 v9;
     DUP2
     ADD
@@ -3307,56 +2992,41 @@ __Coin_runtime:
     PUSH0  // evm_mstore v16 v19;
     DUP2
     MSTORE
-    PUSH1 0x20 (32)  // v74.i256 = add v16 32.i256;
+    PUSH1 0x20 (32)  // v18.i256 = add v16 32.i256;
     ADD
-    PUSH0  // evm_mstore v74 v19;
+    PUSH1 0x4 (4)  // evm_mstore v18 v13;
     SWAP1
     MSTORE
-    PUSH1 0x40 (64)  // v20.i256 = evm_mload v9;
+    PUSH1 0x40 (64)  // v70.i256 = evm_mload v9;
     MLOAD
-    PUSH1 0x40 (64)  // v75.i256 = add v20 v9;
+    PUSH1 0x60 (96)  // v71.i256 = add v70 96.i256;
     DUP2
     ADD
-    PUSH1 0x40 (64)  // evm_mstore v9 v75;
+    PUSH1 0x40 (64)  // evm_mstore v9 v71;
     MSTORE
-    PUSH0  // evm_mstore v20 v19;
+    PUSH0  // evm_mstore v70 v19;
     DUP2
     MSTORE
-    PUSH1 0x20 (32)  // v22.i256 = add v20 32.i256;
+    PUSH1 0x20 (32)  // v22.i256 = add v70 32.i256;
+    DUP2
     ADD
     PUSH1 0x4 (4)  // evm_mstore v22 v13;
     SWAP1
     MSTORE
-    PUSH1 0x40 (64)  // v76.i256 = evm_mload v9;
-    MLOAD
-    PUSH1 0x60 (96)  // v25.i256 = add v76 96.i256;
+    PUSH1 0x40 (64)  // v72.i256 = add v70 v9;
     DUP2
     ADD
-    PUSH1 0x40 (64)  // evm_mstore v9 v25;
-    MSTORE
-    PUSH0  // evm_mstore v76 v19;
-    DUP2
-    MSTORE
-    PUSH1 0x20 (32)  // v77.i256 = add v76 32.i256;
-    DUP2
-    ADD
-    PUSH1 0x4 (4)  // evm_mstore v77 v13;
+    PUSH1 0x4 (4)  // evm_mstore v72 v13;
     SWAP1
     MSTORE
-    PUSH1 0x40 (64)  // v27.i256 = add v76 v9;
-    DUP2
-    ADD
-    PUSH1 0x4 (4)  // evm_mstore v27 v13;
-    SWAP1
-    MSTORE
-    PUSH4 0xab7ccc1c (2877082652)  // v29.i256 = eq v26 2877082652.i256;
+    PUSH4 0xab7ccc1c (2877082652)  // v25.i256 = eq v26 2877082652.i256;
     DUP3
     EQ
-    ISZERO  // br v29 block4 block21;
+    ISZERO  // br v25 block4 block21;
     PUSH1 block21
     JUMPI
   block4:
-    SWAP1  // v30.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v76;
+    SWAP1  // v73.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v70;
     POP
     DUP1
     PUSH1 `pc + (4)`
@@ -3364,57 +3034,57 @@ __Coin_runtime:
     PUSH1 FuncRef(43)
     JUMP
     JUMPDEST
-    SWAP1  // v31.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v76;
+    SWAP1  // v27.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v70;
     PUSH1 `pc + (4)`
     SWAP1
     PUSH1 FuncRef(43)
     JUMP
     JUMPDEST
-    PUSH1 0x40 (64)  // v32.i256 = evm_mload v9;
+    PUSH1 0x40 (64)  // v28.i256 = evm_mload v9;
     MLOAD
-    DUP3  // evm_mstore v32 v30;
+    DUP3  // evm_mstore v28 v73;
     DUP2
     MSTORE
-    PUSH1 0x20 (32)  // v33.i256 = add v32 32.i256;
+    PUSH1 0x20 (32)  // v29.i256 = add v28 32.i256;
     ADD
-    DUP2  // evm_mstore v33 v31;
+    DUP2  // evm_mstore v29 v27;
     SWAP1
     MSTORE
-    SWAP1  // br v30 block6 block5;
+    SWAP1  // br v73 block6 block5;
     PUSH1 block6
     JUMPI
   block5:
-    PUSH0  // v35.i256 = evm_sload v19;
+    PUSH0  // v31.i256 = evm_sload v19;
     SLOAD
-    DUP2  // v36.i256 = add v35 v31;
+    DUP2  // v32.i256 = add v31 v27;
     ADD
-    DUP1  // evm_sstore v19 v36;
+    DUP1  // evm_sstore v19 v32;
     PUSH0
     SSTORE
-    PUSH1 0x2 (2)  // v38.i256 = evm_sload 2.i256;
+    PUSH1 0x2 (2)  // v34.i256 = evm_sload 2.i256;
     SLOAD
-    SWAP1  // v39.i256 = add v38 v31;
+    SWAP1  // v35.i256 = add v34 v27;
     SWAP2
     ADD
-    PUSH1 0x2 (2)  // evm_sstore 2.i256 v39;
+    PUSH1 0x2 (2)  // evm_sstore 2.i256 v35;
     SSTORE
     PUSH1 block7  // jump block7;
     JUMP
   block6:
     JUMPDEST
-    PUSH1 0x1 (1)  // v41.i256 = evm_sload 1.i256;
+    PUSH1 0x1 (1)  // v37.i256 = evm_sload 1.i256;
     SLOAD
-    DUP2  // v42.i256 = add v41 v31;
+    DUP2  // v38.i256 = add v37 v27;
     ADD
-    DUP1  // evm_sstore 1.i256 v42;
+    DUP1  // evm_sstore 1.i256 v38;
     PUSH1 0x1 (1)
     SSTORE
-    PUSH1 0x2 (2)  // v43.i256 = evm_sload 2.i256;
+    PUSH1 0x2 (2)  // v39.i256 = evm_sload 2.i256;
     SLOAD
-    SWAP1  // v44.i256 = add v43 v31;
+    SWAP1  // v40.i256 = add v39 v27;
     SWAP2
     ADD
-    PUSH1 0x2 (2)  // evm_sstore 2.i256 v44;
+    PUSH1 0x2 (2)  // evm_sstore 2.i256 v40;
     SSTORE
   block7:
     JUMPDEST
@@ -3423,14 +3093,14 @@ __Coin_runtime:
     INVALID  // unreachable;
   block21:
     JUMPDEST
-    PUSH4 0xcf79e0a (217554442)  // v46.i256 = eq v26 217554442.i256;
+    PUSH4 0xcf79e0a (217554442)  // v42.i256 = eq v26 217554442.i256;
     DUP3
     EQ
-    ISZERO  // br v46 block8 block22;
+    ISZERO  // br v42 block8 block22;
     PUSH1 block22
     JUMPI
   block8:
-    SWAP1  // v47.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v76;
+    SWAP1  // v43.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v70;
     POP
     DUP1
     PUSH1 `pc + (4)`
@@ -3438,48 +3108,48 @@ __Coin_runtime:
     PUSH1 FuncRef(43)
     JUMP
     JUMPDEST
-    SWAP1  // v48.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v76;
+    SWAP1  // v44.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v70;
     PUSH1 `pc + (4)`
     SWAP1
     PUSH1 FuncRef(43)
     JUMP
     JUMPDEST
-    PUSH1 0x40 (64)  // v49.i256 = evm_mload v9;
+    PUSH1 0x40 (64)  // v45.i256 = evm_mload v9;
     MLOAD
-    DUP3  // evm_mstore v49 v47;
+    DUP3  // evm_mstore v45 v43;
     DUP2
     MSTORE
-    PUSH1 0x20 (32)  // v50.i256 = add v49 32.i256;
+    PUSH1 0x20 (32)  // v46.i256 = add v45 32.i256;
     ADD
-    DUP2  // evm_mstore v50 v48;
+    DUP2  // evm_mstore v46 v44;
     SWAP1
     MSTORE
-    SWAP1  // br v47 block12 block9;
+    SWAP1  // br v43 block12 block9;
     PUSH1 block12
     JUMPI
   block9:
-    PUSH0  // v52.i256 = evm_sload v19;
+    PUSH0  // v48.i256 = evm_sload v19;
     SLOAD
-    DUP2  // v53.i256 = lt v52 v48;
+    DUP2  // v49.i256 = lt v48 v44;
     DUP2
     LT
-    PUSH1 block28  // br v53 block28 block10;
+    PUSH1 block24  // br v49 block24 block10;
     JUMPI
   block10:
-    DUP2  // v55.i256 = sub v52 v48;
+    DUP2  // v51.i256 = sub v48 v44;
     SWAP1
     SUB
-    PUSH0  // evm_sstore v19 v55;
+    PUSH0  // evm_sstore v19 v51;
     SSTORE
-    PUSH1 0x1 (1)  // v56.i256 = evm_sload 1.i256;
+    PUSH1 0x1 (1)  // v52.i256 = evm_sload 1.i256;
     SLOAD
-    ADD  // v57.i256 = add v56 v48;
-    PUSH1 0x1 (1)  // evm_sstore 1.i256 v57;
+    ADD  // v53.i256 = add v52 v44;
+    PUSH1 0x1 (1)  // evm_sstore 1.i256 v53;
     SSTORE
     PUSH0  // jump block15;
     PUSH1 block15
     JUMP
-  block28:
+  block24:
     JUMPDEST
     POP  // jump block15;
     POP
@@ -3488,28 +3158,28 @@ __Coin_runtime:
     JUMP
   block12:
     JUMPDEST
-    PUSH1 0x1 (1)  // v58.i256 = evm_sload 1.i256;
+    PUSH1 0x1 (1)  // v54.i256 = evm_sload 1.i256;
     SLOAD
-    DUP2  // v59.i256 = lt v58 v48;
+    DUP2  // v55.i256 = lt v54 v44;
     DUP2
     LT
-    PUSH1 block29  // br v59 block29 block11;
+    PUSH1 block25  // br v55 block25 block11;
     JUMPI
   block11:
-    DUP2  // v61.i256 = sub v58 v48;
+    DUP2  // v57.i256 = sub v54 v44;
     SWAP1
     SUB
-    PUSH1 0x1 (1)  // evm_sstore 1.i256 v61;
+    PUSH1 0x1 (1)  // evm_sstore 1.i256 v57;
     SSTORE
-    PUSH0  // v62.i256 = evm_sload v19;
+    PUSH0  // v58.i256 = evm_sload v19;
     SLOAD
-    ADD  // v63.i256 = add v62 v48;
-    PUSH0  // evm_sstore v19 v63;
+    ADD  // v59.i256 = add v58 v44;
+    PUSH0  // evm_sstore v19 v59;
     SSTORE
     PUSH0  // jump block15;
     PUSH1 block15
     JUMP
-  block29:
+  block25:
     JUMPDEST
     POP  // jump block15;
     POP
@@ -3521,30 +3191,30 @@ __Coin_runtime:
     INVALID  // unreachable;
   block22:
     JUMPDEST
-    PUSH4 0x6c65aae5 (1818602213)  // v65.i256 = eq v26 1818602213.i256;
+    PUSH4 0x6c65aae5 (1818602213)  // v61.i256 = eq v26 1818602213.i256;
     DUP3
     EQ
-    ISZERO  // br v65 block16 block23;
+    ISZERO  // br v61 block16 block23;
     PUSH1 block23
     JUMPI
   block16:
-    SWAP1  // v66.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v76;
+    SWAP1  // v62.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v70;
     POP
     PUSH1 `pc + (4)`
     SWAP1
     PUSH1 FuncRef(43)
     JUMP
     JUMPDEST
-    PUSH1 block18  // br v66 block18 block17;
+    PUSH1 block18  // br v62 block18 block17;
     JUMPI
   block17:
-    PUSH0  // v68.i256 = evm_sload v19;
+    PUSH0  // v64.i256 = evm_sload v19;
     SLOAD
     PUSH1 block19  // jump block19;
     JUMP
   block18:
     JUMPDEST
-    PUSH1 0x1 (1)  // v69.i256 = evm_sload 1.i256;
+    PUSH1 0x1 (1)  // v65.i256 = evm_sload 1.i256;
     SLOAD
   block19:
     JUMPDEST
@@ -3553,17 +3223,17 @@ __Coin_runtime:
     INVALID  // unreachable;
   block23:
     JUMPDEST
-    POP  // v71.i256 = eq v26 960555502.i256;
+    POP  // v67.i256 = eq v26 960555502.i256;
     PUSH4 0x3940e9ee (960555502)
     EQ
     ISZERO
-    PUSH1 __evm_shared_tail_0  // br v71 block20 block3;
+    PUSH1 __evm_shared_tail_0  // br v67 block20 block3;
     JUMPI
   block20:
     JUMPDEST
-    PUSH1 0x2 (2)  // v72.i256 = evm_sload 2.i256;
+    PUSH1 0x2 (2)  // v68.i256 = evm_sload 2.i256;
     SLOAD
-    PUSH1 FuncRef(25)  // call %return_value__Evm_hef0af3106e109414_Sol_hfd482bb803ad8c5f_u256__c4b26908c66ef75f v72;
+    PUSH1 FuncRef(25)  // call %return_value__Evm_hef0af3106e109414_Sol_hfd482bb803ad8c5f_u256__c4b26908c66ef75f v68;
     JUMP
     INVALID  // unreachable;
 
@@ -3699,40 +3369,30 @@ cursor_i__h140a998c67d6d59c_new__MemoryBytes_h1e381015a9b0111b__59e0d528d54cca1b
   block0:
     PUSH1 0x40 (64)  // v4.i256 = evm_mload v3;
     MLOAD
-    PUSH1 0x9f (159)  // v7.i256 = gt v4 v6;
-    DUP2
-    GT
-    PUSH1 block3  // br v7 block4 block2;
-    JUMPI
-  block2:
-    POP  // jump block3;
-    PUSH1 0xa0 (160)
-  block3:
-    JUMPDEST
-    PUSH1 0x60 (96)  // v10.i256 = add v8 v9;
+    PUSH1 0x60 (96)  // v6.i256 = add v4 v5;
     DUP2
     ADD
-    PUSH1 0x40 (64)  // evm_mstore v3 v10;
+    PUSH1 0x40 (64)  // evm_mstore v3 v6;
     MSTORE
-    DUP2  // v12.i256 = evm_mload v0;
+    DUP2  // v7.i256 = evm_mload v0;
     MLOAD
-    DUP2  // evm_mstore v8 v12;
+    DUP2  // evm_mstore v4 v7;
     MSTORE
-    SWAP1  // v14.i256 = add v0 v13;
+    SWAP1  // v9.i256 = add v0 v8;
     PUSH1 0x20 (32)
     ADD
-    MLOAD  // v15.i256 = evm_mload v14;
-    PUSH1 0x20 (32)  // v16.i256 = add v8 v13;
+    MLOAD  // v10.i256 = evm_mload v9;
+    PUSH1 0x20 (32)  // v12.i256 = add v4 v8;
     DUP3
     ADD
-    MSTORE  // evm_mstore v16 v15;
-    PUSH1 0x40 (64)  // v17.i256 = add v8 v3;
+    MSTORE  // evm_mstore v12 v10;
+    PUSH1 0x40 (64)  // v13.i256 = add v4 v3;
     DUP2
     ADD
-    PUSH0  // evm_mstore v17 0.i256;
+    PUSH0  // evm_mstore v13 v14;
     SWAP1
     MSTORE
-    SWAP1  // return v8;
+    SWAP1  // return v4;
     JUMP
 
 // func public %soldecoder_i__ha12a03fcb5ba844b_with_base__CallData_hf71d505b6ff5dc81__e6d5f05c3478f563(v0.i256, v1.i256) -> i256
@@ -3740,78 +3400,48 @@ soldecoder_i__ha12a03fcb5ba844b_with_base__CallData_hf71d505b6ff5dc81__e6d5f05c3
   block0:
     PUSH1 0x40 (64)  // v4.i256 = evm_mload v3;
     MLOAD
-    PUSH1 0x9f (159)  // v8.i256 = gt v4 v7;
+    DUP2  // evm_mstore v4 v0;
     DUP2
-    GT
-    PUSH1 block3  // br v8 block10 block2;
-    JUMPI
-  block2:
-    POP  // jump block3;
-    PUSH1 0xa0 (160)
-  block3:
-    JUMPDEST
+    MSTORE
+    PUSH1 0x20 (32)  // v7.i256 = add v4 v6;
+    ADD
+    PUSH0  // evm_mstore v7 v8;
+    SWAP1
+    MSTORE
+    PUSH1 0x40 (64)  // v9.i256 = evm_mload v3;
+    MLOAD
     DUP2  // evm_mstore v9 v0;
     DUP2
     MSTORE
-    PUSH1 0x20 (32)  // v11.i256 = add v9 v10;
+    PUSH1 0x20 (32)  // v10.i256 = add v9 v6;
     ADD
-    PUSH0  // evm_mstore v11 v12;
+    DUP3  // evm_mstore v10 v1;
     SWAP1
     MSTORE
-    PUSH1 0x40 (64)  // v13.i256 = evm_mload v3;
+    PUSH1 0x40 (64)  // v11.i256 = evm_mload v3;
     MLOAD
-    PUSH1 0x9f (159)  // v15.i256 = gt v13 v7;
+    PUSH1 0x60 (96)  // v13.i256 = add v11 v12;
     DUP2
-    GT
-    PUSH1 block6  // br v15 block11 block5;
-    JUMPI
-  block5:
-    POP  // jump block6;
-    PUSH1 0xa0 (160)
-  block6:
-    JUMPDEST
-    DUP2  // evm_mstore v16 v0;
+    ADD
+    PUSH1 0x40 (64)  // evm_mstore v3 v13;
+    MSTORE
+    SWAP1  // evm_mstore v11 v0;
     DUP2
     MSTORE
-    PUSH1 0x20 (32)  // v17.i256 = add v16 v10;
+    PUSH1 0x20 (32)  // v15.i256 = add v11 v6;
+    DUP2
     ADD
-    DUP3  // evm_mstore v17 v1;
+    DUP3  // evm_mstore v15 v1;
     SWAP1
     MSTORE
-    PUSH1 0x40 (64)  // v18.i256 = evm_mload v3;
-    MLOAD
-    PUSH1 0x9f (159)  // v19.i256 = gt v18 v7;
-    DUP2
-    GT
-    PUSH1 block9  // br v19 block12 block8;
-    JUMPI
-  block8:
-    POP  // jump block9;
-    PUSH1 0xa0 (160)
-  block9:
-    JUMPDEST
-    PUSH1 0x60 (96)  // v23.i256 = add v20 96.i256;
+    PUSH1 0x40 (64)  // v16.i256 = add v11 v3;
     DUP2
     ADD
-    PUSH1 0x40 (64)  // evm_mstore v3 v23;
-    MSTORE
-    SWAP1  // evm_mstore v20 v0;
-    DUP2
-    MSTORE
-    PUSH1 0x20 (32)  // v24.i256 = add v20 v10;
-    DUP2
-    ADD
-    DUP3  // evm_mstore v24 v1;
-    SWAP1
-    MSTORE
-    PUSH1 0x40 (64)  // v21.i256 = add v20 v3;
-    DUP2
-    ADD
-    SWAP1  // evm_mstore v21 v1;
+    SWAP1  // evm_mstore v16 v1;
     SWAP2
     SWAP1
     MSTORE
-    SWAP1  // return v20;
+    SWAP1  // return v11;
     JUMP
 
 // func public %cursor_i__h140a998c67d6d59c_new__CallData_hf71d505b6ff5dc81__e6d5f05c3478f563(v0.i256) -> i256
@@ -3819,31 +3449,21 @@ cursor_i__h140a998c67d6d59c_new__CallData_hf71d505b6ff5dc81__e6d5f05c3478f563:
   block0:
     PUSH1 0x40 (64)  // v4.i256 = evm_mload v3;
     MLOAD
-    PUSH1 0x9f (159)  // v7.i256 = gt v4 v6;
-    DUP2
-    GT
-    PUSH1 block3  // br v7 block4 block2;
-    JUMPI
-  block2:
-    POP  // jump block3;
-    PUSH1 0xa0 (160)
-  block3:
-    JUMPDEST
-    PUSH1 0x40 (64)  // v12.i256 = add v9 v3;
+    PUSH1 0x40 (64)  // v5.i256 = add v4 v3;
     DUP2
     ADD
-    PUSH1 0x40 (64)  // evm_mstore v3 v12;
+    PUSH1 0x40 (64)  // evm_mstore v3 v5;
     MSTORE
-    SWAP1  // evm_mstore v9 v0;
+    SWAP1  // evm_mstore v4 v0;
     DUP2
     MSTORE
-    PUSH1 0x20 (32)  // v13.i256 = add v9 32.i256;
+    PUSH1 0x20 (32)  // v7.i256 = add v4 v6;
     DUP2
     ADD
-    PUSH0  // evm_mstore v13 0.i256;
+    PUSH0  // evm_mstore v7 v9;
     SWAP1
     MSTORE
-    SWAP1  // return v9;
+    SWAP1  // return v4;
     JUMP
 
 // func public %cursor_i__h140a998c67d6d59c_fork__CallData_hf71d505b6ff5dc81__e6d5f05c3478f563(v0.i256, v1.i256) -> i256
@@ -3852,32 +3472,22 @@ cursor_i__h140a998c67d6d59c_fork__CallData_hf71d505b6ff5dc81__e6d5f05c3478f563:
     MLOAD  // v3.i256 = evm_mload v0;
     PUSH1 0x40 (64)  // v5.i256 = evm_mload v4;
     MLOAD
-    PUSH1 0x9f (159)  // v9.i256 = gt v5 v8;
-    DUP2
-    GT
-    PUSH1 block3  // br v9 block4 block2;
-    JUMPI
-  block2:
-    POP  // jump block3;
-    PUSH1 0xa0 (160)
-  block3:
-    JUMPDEST
-    PUSH1 0x40 (64)  // v11.i256 = add v10 v4;
+    PUSH1 0x40 (64)  // v7.i256 = add v5 v4;
     DUP2
     ADD
-    PUSH1 0x40 (64)  // evm_mstore v4 v11;
+    PUSH1 0x40 (64)  // evm_mstore v4 v7;
     MSTORE
-    SWAP1  // evm_mstore v10 v3;
+    SWAP1  // evm_mstore v5 v3;
     DUP2
     MSTORE
-    PUSH1 0x20 (32)  // v14.i256 = add v10 v13;
+    PUSH1 0x20 (32)  // v9.i256 = add v5 v8;
     DUP2
     ADD
-    SWAP1  // evm_mstore v14 v1;
+    SWAP1  // evm_mstore v9 v1;
     SWAP2
     SWAP1
     MSTORE
-    SWAP1  // return v10;
+    SWAP1  // return v5;
     JUMP
 
 // synthetic section unit

@@ -497,10 +497,18 @@ pub(crate) fn compute_semantic_memory_placement(
         .map(|func| {
             let func_plan = expect_func_entry(&semantic_plan.funcs, func, "semantic plan");
             let malloc_placements = malloc_placements.get(&func).cloned().unwrap_or_default();
+            // Where the module shares the free pointer, it never drops below
+            // what the section entry starts it at, which is at or above every
+            // heap malloc's minimum base. This holds for include roots too,
+            // whose callers are unknown: execution starts at the section
+            // entry, so they run only after its store.
+            let shared_floor = section_entry_free_ptr.filter(|_| shares_free_ptr);
             let free_ptr_floor_before_malloc = free_ptr_floor_before_malloc
                 .get(&func)
-                .cloned()
-                .unwrap_or_default();
+                .into_iter()
+                .flatten()
+                .map(|(&inst, &floor)| (inst, floor.max(shared_floor)))
+                .collect();
             (
                 func,
                 EvmFuncPlacementPlan {

@@ -39,7 +39,9 @@ func public %call_preserves_floor() -> (*i8, i256, *i8) {
 
 func public %write_free_ptr() {
     block0:
-        mstore 64.i256 32.i256 i256;
+        v0.i256 = mload 64.i256 i256;
+        v1.i256 = add v0 32.i256;
+        mstore 64.i256 v1 i256;
         return;
 }
 
@@ -57,7 +59,9 @@ func public %join_uses_min_floor(v0.i1) -> (*i8, *i8) {
         br v0 block1 block2;
 
     block1:
-        mstore 64.i256 32.i256 i256;
+        v3.i256 = mload 64.i256 i256;
+        v4.i256 = add v3 32.i256;
+        mstore 64.i256 v4 i256;
         jump block3;
 
     block2:
