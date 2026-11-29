@@ -1,0 +1,73 @@
+#! evm.config: { stack_reach: 2 }
+#! evm.case: ok
+#!   calldata: u256(3) u256(0)
+#!   expect: return u256(66) u256(3)
+
+# The entry writes a buffer above the free pointer through calls to
+# functions that are not recursive and do not allocate, and stores the free
+# pointer past it only afterwards, as solcore-rs `abi_encode` does. The
+# section has a dynamic frame, but no function reached while the buffer is
+# unallocated has one, so the buffer keeps its bytes.
+
+target = "evm-ethereum-osaka"
+
+func inline(never) private %rec(v0.i256, v9.i256) -> i256 {
+block0:
+    v1.*[i256; 2] = alloca [i256; 2];
+    v2.*i256 = gep v1 0.i256 v9;
+    mstore v2 v0 i256;
+    v3.i1 = is_zero v0;
+    br v3 block2 block1;
+block1:
+    v4.i256 = sub v0 1.i256;
+    v5.i256 = call %rec v4 v9;
+    jump block2;
+block2:
+    v6.i256 = mload v2 i256;
+    return v6;
+}
+
+func inline(never) private %encode_word(v0.i256, v1.i256) -> i256 {
+block0:
+    evm_mstore v0 v1;
+    v2.i256 = add v0 32.i256;
+    return v2;
+}
+
+func inline(never) private %encode(v0.i256) -> i256 {
+block0:
+    evm_mstore v0 11.i256;
+    v1.i256 = add v0 32.i256;
+    v2.i256 = call %encode_word v1 22.i256;
+    v3.i256 = call %encode_word v2 33.i256;
+    return v3;
+}
+
+func public %entry() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = evm_calldata_load 32.i256;
+    v2.i256 = call %rec v0 v1;
+    v3.i256 = evm_mload 64.i256;
+    v4.i256 = call %encode v3;
+    evm_mstore 64.i256 v4;
+    v5.i256 = call %rec v0 v1;
+    v6.i256 = evm_mload v3;
+    v7.i256 = add v3 32.i256;
+    v8.i256 = evm_mload v7;
+    v9.i256 = add v3 64.i256;
+    v10.i256 = evm_mload v9;
+    v11.i256 = add v6 v8;
+    v12.i256 = add v11 v10;
+    v13.i256 = add v2 v5;
+    v14.i256 = sub v13 v0;
+    evm_mstore 0.i256 v12;
+    evm_mstore 32.i256 v14;
+    evm_return 0.i256 64.i256;
+}
+
+object @Contract {
+  section runtime {
+    entry %entry;
+  }
+}
