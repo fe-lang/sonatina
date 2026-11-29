@@ -1,5 +1,6 @@
 ---
 source: crates/codegen/tests/evm.rs
+assertion_line: 2514
 expression: "String::from_utf8(out).unwrap()"
 input_file: test_files/evm/fixed_slot_spill_after_computed_addr_store.sntn
 ---
@@ -10,9 +11,9 @@ object: Contract
   total: 185 bytes
 
 functions:
-  mem: global_dyn_base=0x1a0 arena_base=0xa0 scratch_peak_words=0 stable_chain_peak_words=8
+  mem: global_dyn_base=0x1a0 arena_base=0x120 scratch_peak_words=0 stable_chain_peak_words=4
   entry: ir_blocks=1 ir_insts=48 vcode_ops=142 fixups=0 imm_bytes=33
-    mem: scratch_words=0 stable_words=8 stable_mode=StableAbs(base=0xa0) entry_abs_words=0 abs_words_end=8
+    mem: scratch_words=0 stable_words=4 stable_mode=StableAbs(base=0x120) entry_abs_words=0 abs_words_end=4
 
 evm:
   case reads_stored_word: calldata_len=96 success reason=Return gas_used=21867 gas_refunded=0 logs=0 output=call len=32 tx_gas=21408 runtime_gas=459

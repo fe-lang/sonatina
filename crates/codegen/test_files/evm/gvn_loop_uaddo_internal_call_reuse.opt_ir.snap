@@ -1,9 +1,11 @@
 ---
 source: crates/codegen/tests/evm.rs
+assertion_line: 2516
 expression: opt_ir_snapshot
 input_file: test_files/evm/gvn_loop_uaddo_internal_call_reuse.sntn
 ---
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x220
 
 type @pair = {i256, i256};
 

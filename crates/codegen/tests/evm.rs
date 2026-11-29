@@ -464,13 +464,13 @@ block0:
 
 func public %entry() {
 block0:
-    mstore 128.i256 99.i256 i256;
+    mstore 96.i256 99.i256 i256;
     v0.i256 = evm_calldata_load 0.i256;
     v1.i256 = sym_addr $payload;
     v2.i256 = add v0 v1;
     v3.i256 = call %read v2;
     v4.i256 = evm_code_load -1.i256;
-    v5.i256 = mload 128.i256 i256;
+    v5.i256 = mload 96.i256 i256;
     mstore 0.i256 v3 i256;
     mstore 32.i256 v5 i256;
     mstore 64.i256 v4 i256;
@@ -774,6 +774,7 @@ fn loaded_argument_return_preserves_local_lifetime() {
 fn callee_heap_returns_preserve_heap_and_borrowed_values_across_calls() {
     let source = r#"
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x140
 func inline(never) private %allocate(v0.i256) -> i256 {
 block0:
     v1.*i256 = evm_malloc 32.i256;
@@ -832,12 +833,12 @@ block0:
     v13.i256 = call %forward 101.i256;
     v14.i256 = mload v13 i256;
     v15.i256 = mload v11 i256;
-    mstore 0.i256 v5 i256;
-    mstore 32.i256 v10 i256;
-    mstore 64.i256 v12 i256;
-    mstore 96.i256 v14 i256;
-    mstore 128.i256 v15 i256;
-    evm_return 0.i256 160.i256;
+    mstore 160.i256 v5 i256;
+    mstore 192.i256 v10 i256;
+    mstore 224.i256 v12 i256;
+    mstore 256.i256 v14 i256;
+    mstore 288.i256 v15 i256;
+    evm_return 160.i256 160.i256;
 }
 object @Contract { section runtime { entry %entry; } }
 "#;
@@ -957,6 +958,7 @@ fn frame_buffers_stay_live_across_heap_allocating_calls() {
     // and their encoded addresses show the allocator advancing past the first.
     let source = r#"
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x2a0
 func inline(never) private %allocate(v0.i256) -> i256 {
 block0:
     v1.*i8 = evm_malloc 32.i256;
@@ -1186,6 +1188,7 @@ fn machine_snapshot_copies_preserve_dynamic_aliases_and_wrapping_failures() {
         body.push_str(&stores);
         let source = format!(
             r#"target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x900
 func public %entry() {{
 block0:
     evm_calldata_copy 256.i256 64.i256 2048.i256;
@@ -1379,6 +1382,7 @@ object @Contract {{ section runtime {{ entry %entry; }} }}
 fn private_return_lanes_preserve_values_storage_and_reverts() {
     let source = r#"
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x140
 func private %mixed(v0.i256, v1.i256) -> (i256, i256, i256, i256) {
 block0:
     evm_sstore 0.i256 v0;
@@ -1405,12 +1409,12 @@ block0:
     v6.i256 = call %effects_only v0 v1;
     v7.i256 = evm_sload 0.i256;
     v8.i256 = evm_sload 1.i256;
-    evm_mstore 0.i256 v2;
-    evm_mstore 32.i256 v3;
-    evm_mstore 64.i256 v5;
-    evm_mstore 96.i256 v7;
-    evm_mstore 128.i256 v8;
-    evm_return 0.i256 160.i256;
+    evm_mstore 160.i256 v2;
+    evm_mstore 192.i256 v3;
+    evm_mstore 224.i256 v5;
+    evm_mstore 256.i256 v7;
+    evm_mstore 288.i256 v8;
+    evm_return 160.i256 160.i256;
 }
 object @Contract { section runtime { entry %entry; } }
 "#;

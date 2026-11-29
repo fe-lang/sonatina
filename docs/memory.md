@@ -79,15 +79,18 @@ frontend contract.
   `DYN_SP_SLOT = [0x80, 0xa0)`. This holds whether the address is a literal,
   computed, or loaded from memory: every other nonzero-length access with no
   allocation origin is undefined behavior (U1), whether or not an optimizer
-  could fold its address to a constant. The backend never lets compiler-managed
-  memory (static arena, frames, heap, spills) interfere with a defined access:
-  it places the static arena at or above `L` rounded up to a word whenever some
-  access with no allocation origin has a non-literal address, and otherwise
-  above every literal range it sees. Fixed spill slots share `[0, 0x40)` with
-  such accesses under liveness rules (`fixed_slots.rs`). When the module
-  declares `L`, the verifier rejects constant accesses that leave `[0, L)` or
-  touch a backend-owned slot; it checks nothing for a module that declares
-  none.
+  could fold its address to a constant. A module that declares no limit is
+  promised only `[0, 0xa0)` less the two slots, and the shared free pointer
+  below: an access with no allocation origin at or above `0xa0`, at a literal
+  or a computed address, is undefined unless the module declares a limit that
+  covers it. The backend never lets compiler-managed memory (static arena,
+  frames, heap, spills) interfere with a defined access: it places the static
+  arena at or above `L` rounded up to a word whenever some access with no
+  allocation origin has a non-literal address, and otherwise above every
+  literal range it sees. Fixed spill slots share `[0, 0x40)` with such
+  accesses under liveness rules (`fixed_slots.rs`). When the module declares
+  `L`, the verifier rejects constant accesses that leave `[0, L)` or touch a
+  backend-owned slot; it checks nothing for a module that declares none.
   - *Shared free pointer.* A module that declares no limit may load and store
     the word at `0x40` through the literal address `0x40`, to share the free
     pointer with `evm_malloc` (solcore-rs), but never through a computed

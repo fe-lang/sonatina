@@ -6,6 +6,7 @@
 # The IR stores through a computed address that is 0 at run time and reads it back.
 # A computed address may be in the fixed slots, so spills between must avoid them.
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x120
 
 func public %entry() {
 block0:
