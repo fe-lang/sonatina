@@ -332,7 +332,7 @@ mod tests {
             "mstore 40.i256 0.i256 i256; evm_stop;",
             "evm_return 32.i256 64.i256;",
             "evm_return 0.i256 v0;",
-            "evm_return 1.i256 9223372036854775807.i256;",
+            "evm_return 1.i256 64.i256;",
             "mstore 0.i256 v2 i256; evm_return 0.i256 32.i256;",
         ] {
             let (changed, dumped) = optimize(&format!("{GRAPH}{observer}"));

@@ -1,0 +1,35 @@
+#! evm.config: { stack_reach: 2 }
+#! evm.case: slot_payload
+#!   calldata: u256(0) u256(7)
+#!   expect: return u256(7)
+#! evm.case: high_payload
+#!   calldata: u256(1) u256(9)
+#!   expect: return u256(9) u256(10)
+
+# The payload of the halt that follows may lie outside `[0, 0xa0)` in a module
+# that declares no limit: here over the dynamic stack pointer slot, and above
+# the region.
+
+target = "evm-ethereum-osaka"
+
+func public %entry() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = evm_calldata_load 32.i256;
+    v2.i1 = is_zero v0;
+    br v2 block1 block2;
+block1:
+    mstore 128.i256 v1 i256;
+    evm_return 128.i256 32.i256;
+block2:
+    v3.i256 = add v1 1.i256;
+    mstore 512.i256 v1 i256;
+    mstore 544.i256 v3 i256;
+    evm_return 512.i256 64.i256;
+}
+
+object @Contract {
+  section runtime {
+    entry %entry;
+  }
+}
