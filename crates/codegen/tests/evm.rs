@@ -130,6 +130,10 @@ fn parse_sona(content: &str) -> ParsedModule {
     }
 }
 
+/// Where generated test entries store their results: above the backend
+/// slots, in a fixed region the module declares (`docs/memory.md`, E2).
+const PAYLOAD: usize = 0xa0;
+
 #[test]
 fn object_alias_execution_matrix_at_all_optimization_levels() {
     for (body, cases, expected_calls, expect_promotion) in [
@@ -171,23 +175,25 @@ fn object_alias_execution_matrix_at_all_optimization_levels() {
             true,
         ),
     ] {
-        let mut source =
-            format!("target = \"evm-ethereum-osaka\"\n{body}\nfunc public %entry() {{\nblock0:\n");
+        let size = cases.len() * 32;
+        let limit = PAYLOAD + size;
+        let mut source = format!(
+            "target = \"evm-ethereum-osaka\"\nevm_fixed_memory_limit = {limit}\n{body}\nfunc public %entry() {{\nblock0:\n"
+        );
         let mut stores = String::new();
         for (index, &(name, _)) in cases.iter().enumerate() {
             let result = index * 2;
             let extended = result + 1;
-            let offset = index * 32;
+            let offset = PAYLOAD + index * 32;
             source.push_str(&format!(
                 "v{result}.i64 = call %{name};\nv{extended}.i256 = zext v{result} i256;\n"
             ));
             stores.push_str(&format!("mstore {offset}.i256 v{extended} i256;\n"));
         }
-        // Store after the last call: the backend reserves low memory for
-        // spills and the free and dynamic stack pointers.
+        // Store after the last call, above the backend slots, in the fixed
+        // region the module declares for the results.
         source.push_str(&stores);
-        let size = cases.len() * 32;
-        source.push_str(&format!("evm_return 0.i256 {size}.i256;\n}}\nobject @Contract {{ section runtime {{ entry %entry; }} }}\n"));
+        source.push_str(&format!("evm_return {PAYLOAD}.i256 {size}.i256;\n}}\nobject @Contract {{ section runtime {{ entry %entry; }} }}\n"));
         let config = VerifierConfig::for_level(VerificationLevel::Full);
         for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2] {
             let module = parse_sona(&source).module;
@@ -285,24 +291,26 @@ fn fresh_aggregate_routes_run_and_fold_at_all_levels() {
 /// `i64` result of each case in turn, and checks the results at every
 /// optimization level.
 fn assert_i64_cases(body: &str, cases: &[(&str, i64)]) {
-    let mut source =
-        format!("target = \"evm-ethereum-osaka\"\n{body}\nfunc public %entry() {{\nblock0:\n");
+    let size = cases.len() * 32;
+    let limit = PAYLOAD + size;
+    let mut source = format!(
+        "target = \"evm-ethereum-osaka\"\nevm_fixed_memory_limit = {limit}\n{body}\nfunc public %entry() {{\nblock0:\n"
+    );
     let mut stores = String::new();
     for (index, &(name, _)) in cases.iter().enumerate() {
         let result = index * 2;
         let extended = result + 1;
-        let offset = index * 32;
+        let offset = PAYLOAD + index * 32;
         source.push_str(&format!(
             "v{result}.i64 = call %{name};\nv{extended}.i256 = zext v{result} i256;\n"
         ));
         stores.push_str(&format!("mstore {offset}.i256 v{extended} i256;\n"));
     }
-    // Store after the last call: the backend reserves low memory for spills
-    // and the free and dynamic stack pointers.
+    // Store after the last call, above the backend slots, in the fixed region
+    // the module declares for the results.
     source.push_str(&stores);
-    let size = cases.len() * 32;
     source.push_str(&format!(
-        "evm_return 0.i256 {size}.i256;\n}}\nobject @Contract {{ section runtime {{ entry %entry; }} }}\n"
+        "evm_return {PAYLOAD}.i256 {size}.i256;\n}}\nobject @Contract {{ section runtime {{ entry %entry; }} }}\n"
     ));
     let config = VerifierConfig::for_level(VerificationLevel::Full);
     for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::Os] {
@@ -1311,6 +1319,7 @@ fn machine_copies_preserve_words_guards_and_overlap_semantics() {
         let return_len = len + 64;
         let source = format!(
             r#"target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x800
 func public %entry() {{
 block0:
     evm_calldata_copy {src}.i256 0.i256 {len}.i256;
@@ -1722,18 +1731,23 @@ fn aggregate_const_loads_execute_at_all_optimization_levels() {
 /// Calls each named function, with the calldata index when it takes one, and
 /// checks its result for indices 0 and 1 at every optimization level.
 fn assert_const_data_cases(functions: &str, cases: &[(&str, bool, [u64; 2])]) {
-    let mut source = functions.to_string();
+    let size = cases.len() * 32;
+    let limit = PAYLOAD + size;
+    let mut source = functions.replacen(
+        "target = \"evm-ethereum-osaka\"\n",
+        &format!("target = \"evm-ethereum-osaka\"\nevm_fixed_memory_limit = {limit}\n"),
+        1,
+    );
     source.push_str("\nfunc public %entry() {\nblock0:\nv0.i256 = evm_calldata_load 0.i256;\n");
     for (index, (name, takes_index, _)) in cases.iter().enumerate() {
         let result = index + 1;
-        let offset = index * 32;
+        let offset = PAYLOAD + index * 32;
         let args = if *takes_index { " v0" } else { "" };
         source.push_str(&format!(
             "v{result}.i256 = call %{name}{args};\nmstore {offset}.i256 v{result} i256;\n"
         ));
     }
-    let size = cases.len() * 32;
-    source.push_str(&format!("evm_return 0.i256 {size}.i256;\n}}\nobject @Contract {{ section runtime {{ entry %entry; }} }}\n"));
+    source.push_str(&format!("evm_return {PAYLOAD}.i256 {size}.i256;\n}}\nobject @Contract {{ section runtime {{ entry %entry; }} }}\n"));
     let config = VerifierConfig::for_level(VerificationLevel::Full);
     for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2] {
         let module = parse_sona(&source).module;
