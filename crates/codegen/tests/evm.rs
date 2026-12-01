@@ -1730,9 +1730,11 @@ fn aggregate_const_loads_execute_at_all_optimization_levels() {
 fn assert_const_data_cases(functions: &str, cases: &[(&str, bool, [u64; 2])]) {
     let size = cases.len() * 32;
     let limit = PAYLOAD + size;
+    // The target line is matched without its line ending: the file may be checked out with CRLF.
+    let target = "target = \"evm-ethereum-osaka\"";
     let mut source = functions.replacen(
-        "target = \"evm-ethereum-osaka\"\n",
-        &format!("target = \"evm-ethereum-osaka\"\nevm_fixed_memory_limit = {limit}\n"),
+        target,
+        &format!("{target}\nevm_fixed_memory_limit = {limit}"),
         1,
     );
     source.push_str("\nfunc public %entry() {\nblock0:\nv0.i256 = evm_calldata_load 0.i256;\n");
