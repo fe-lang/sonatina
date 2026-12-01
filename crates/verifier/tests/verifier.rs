@@ -1,7 +1,7 @@
 use sonatina_ir::{
     InstDowncastMut, Linkage, Signature, Type, Value, ValueId,
     builder::ModuleBuilder,
-    inst::{arith::Add, control_flow::BrTable, data::Gep},
+    inst::{arith::Add, control_flow::BrTable, data::Gep, evm::EvmReturn},
     ir_writer::ModuleWriter,
     isa::{evm::Evm, wasm32::Wasm32},
     module::{FuncRef, ModuleCtx},
@@ -2562,6 +2562,47 @@ func public %entry(v0.i32, v1.i32) -> i32 {
     });
 
     let cfg = VerifierConfig::for_level(VerificationLevel::Standard);
+    let report = verify_module(&module, &cfg);
+
+    assert!(has_code(&report, "IR0001"), "expected IR0001, got {report}");
+}
+
+/// A module with the EVM `header` lines whose `evm_return` has an address
+/// operand outside the DFG value table.
+fn evm_return_with_missing_address(header: &str) -> sonatina_ir::Module {
+    let src = format!(
+        r#"
+target = "evm-ethereum-osaka"
+{header}
+func public %entry() {{
+    block0:
+        evm_return 0.i256 32.i256;
+}}
+"#
+    );
+    let module = parse_module(&src).expect("module should parse").module;
+    let func_ref = module.funcs()[0];
+
+    module.func_store.modify(func_ref, |func| {
+        let block = func.layout.entry_block().expect("entry block should exist");
+        let halt = func
+            .layout
+            .last_inst_of(block)
+            .expect("evm_return should exist");
+        let missing = ValueId::from_u32(func.dfg.values.len() as u32 + 1000);
+        let inst_set = func.inst_set();
+        let ret =
+            <&mut EvmReturn as InstDowncastMut>::downcast_mut(inst_set, func.dfg.inst_mut(halt))
+                .expect("the last instruction should be evm_return");
+        *ret.addr_mut() = missing;
+    });
+    module
+}
+
+#[test]
+fn undeclared_evm_region_check_tolerates_a_halt_with_a_missing_operand() {
+    let module = evm_return_with_missing_address("");
+    let cfg = VerifierConfig::for_level(VerificationLevel::Full);
     let report = verify_module(&module, &cfg);
 
     assert!(has_code(&report, "IR0001"), "expected IR0001, got {report}");

@@ -44,9 +44,12 @@ impl FunctionVerifier<'_> {
 
         // The fixed region a module declares, or the `[0, 0xa0)` an EVM module
         // that declares none gets, which the payload of a halt may leave
-        // (`docs/memory.md`, E2).
+        // (`docs/memory.md`, E2). That rule needs a sound function, so it is
+        // skipped once an earlier pass has reported errors.
         let limit = self.ctx.evm_fixed_memory_limit();
-        let undeclared_evm = limit.is_none() && self.ctx.triple.architecture == Architecture::Evm;
+        let undeclared_evm = limit.is_none()
+            && !self.has_errors
+            && self.ctx.triple.architecture == Architecture::Evm;
         let payload = if undeclared_evm {
             terminal_payload_insts(self.func)
         } else {
