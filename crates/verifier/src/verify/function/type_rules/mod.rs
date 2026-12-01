@@ -1,5 +1,5 @@
 use sonatina_ir::{
-    BlockId, GlobalVariableRef, Immediate, Inst, InstArity, InstId, Type, ValueId,
+    BlockId, GlobalVariableRef, Immediate, Inst, InstArity, InstId, Type, Value, ValueId,
     inst::{data::SymbolRef, downcast},
     isa::evm::terminal_payload::terminal_payload_insts,
     module::FuncRef,
@@ -74,8 +74,10 @@ impl FunctionVerifier<'_> {
             if let Some(imm) = self.value_imm(value) {
                 return Some(imm);
             }
-            let inst_id = self.func.dfg.value_inst(value)?;
-            let inst = self.func.dfg.inst(inst_id);
+            let Value::Inst { inst, .. } = self.func.dfg.get_value(value)? else {
+                return None;
+            };
+            let inst = self.func.dfg.get_inst(*inst)?;
             if let Some(i2p) =
                 downcast::<&sonatina_ir::inst::cast::IntToPtr>(self.ctx.inst_set, inst)
             {

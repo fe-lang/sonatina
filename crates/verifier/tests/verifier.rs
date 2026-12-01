@@ -2609,6 +2609,15 @@ fn undeclared_evm_region_check_tolerates_a_halt_with_a_missing_operand() {
 }
 
 #[test]
+fn declared_evm_region_check_tolerates_a_halt_with_a_missing_operand() {
+    let module = evm_return_with_missing_address("evm_fixed_memory_limit = 0x400");
+    let cfg = VerifierConfig::for_level(VerificationLevel::Full);
+    let report = verify_module(&module, &cfg);
+
+    assert!(has_code(&report, "IR0001"), "expected IR0001, got {report}");
+}
+
+#[test]
 fn inst_diagnostic_includes_function_name_and_opcode_context() {
     let src = r#"
 target = "evm-ethereum-london"
