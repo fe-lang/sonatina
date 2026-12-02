@@ -483,3 +483,164 @@ int main(void) {
         assert!(run.status.success(), "{level:?}: {run:?}");
     }
 }
+
+#[test]
+fn frame_pointers_and_symtab_unwind_leaf_and_tail_frames() {
+    let triple = native_isa(host_architecture()).triple();
+    let source = r#"
+declare external %__fe_native_frame_pointer() -> *i8;
+declare external %__fe_native_symtab_entries() -> *i8;
+declare external %__fe_native_symtab_len() -> i64;
+declare external %__fe_native_symtab_names() -> *i8;
+declare external %verify_unwind(*i8, *i8, i64, *i8) -> i64;
+
+func inline(never) private %capture() -> i64 {
+block0:
+    v0.*i8 = call %__fe_native_frame_pointer;
+    v1.*i8 = mload v0 *i8;
+    v2.*i8 = call %__fe_native_symtab_entries;
+    v3.i64 = call %__fe_native_symtab_len;
+    v4.*i8 = call %__fe_native_symtab_names;
+    v5.i64 = call %verify_unwind v1 v2 v3 v4;
+    return v5;
+}
+
+func inline(never) private %middle(v0.i64) -> i64 {
+block0:
+    v1.i64 = call %capture;
+    v2.i64 = add v0 v1;
+    return v2;
+}
+
+func inline(never) private %tail_b(v0.i64) -> i64 {
+block0:
+    v1.i1 = eq v0 0.i64;
+    br v1 block1 block2;
+block1:
+    v2.i64 = call %middle 7.i64;
+    return v2;
+block2:
+    v3.i64 = sub v0 1.i64;
+    v4.i64 = call %tail_a v3;
+    return v4;
+}
+
+func inline(never) private %tail_a(v0.i64) -> i64 {
+block0:
+    v1.i64 = call %tail_b v0;
+    return v1;
+}
+
+func public %outer(v0.i64) -> i64 {
+block0:
+    v1.i64 = call %tail_a v0;
+    return v1;
+}
+"#;
+    let c_source = r#"
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+struct SymEntry {
+    uint64_t addr;
+    uint32_t size;
+    uint32_t name_off;
+};
+
+extern int64_t outer(int64_t n);
+
+static const char *lookup(uintptr_t pc, const struct SymEntry *entries, int64_t len, const char *names) {
+    uintptr_t lookup_pc = pc - 1;
+    for (int64_t i = 0; i < len; i++) {
+        uintptr_t start = (uintptr_t)entries[i].addr;
+        uintptr_t end = start + (uintptr_t)entries[i].size;
+        if (lookup_pc >= start && lookup_pc < end) {
+            return names + entries[i].name_off;
+        }
+    }
+    return NULL;
+}
+
+int64_t verify_unwind(uintptr_t fp, const struct SymEntry *entries, int64_t len, const char *names) {
+    const char *seen[16];
+    int count = 0;
+    while (fp != 0 && count < 16) {
+        uintptr_t next_fp = *(const uintptr_t *)fp;
+        uintptr_t ret_pc = *(const uintptr_t *)(fp + sizeof(uintptr_t));
+        const char *name = lookup(ret_pc, entries, len, names);
+        if (!name) {
+            break;
+        }
+        seen[count++] = name;
+        if (next_fp <= fp || (next_fp & 7) != 0 || (next_fp - fp) > (16u << 20)) {
+            return -10;
+        }
+        fp = next_fp;
+    }
+    if (count < 3) {
+        return -1;
+    }
+    if (strcmp(seen[0], "middle") != 0) return -2;
+    if (strcmp(seen[1], "tail_b") != 0) return -3;
+    if (strcmp(seen[count - 1], "outer") != 0) return -4;
+    return count;
+}
+
+int main(void) {
+    int64_t res = outer(4);
+    if (res < 3) {
+        fprintf(stderr, "unexpected unwind count: %lld\n", (long long)res);
+        return 1;
+    }
+    return 0;
+}
+"#;
+    for level in [OptLevel::O0, OptLevel::O2] {
+        let module = sonatina_parser::parse_module(&format!("target = \"{triple}\"\n{source}"))
+            .unwrap()
+            .module;
+        let report = verify_module(&module, &VerifierConfig::for_level(VerificationLevel::Full));
+        assert!(!report.has_errors(), "{report}");
+        let artifact = Compile::new(module, CraneliftObjectBackend::new())
+            .with_opt_level(level)
+            .compile()
+            .unwrap();
+        let directory = Builder::new()
+            .prefix("sonatina-native-unwind-")
+            .tempdir()
+            .unwrap();
+        let object = directory.path().join("unwind.o");
+        let harness = directory.path().join("main.c");
+        let executable = directory.path().join("unwind");
+        fs::write(&object, artifact.as_bytes()).unwrap();
+        fs::write(&harness, c_source).unwrap();
+        let link = Command::new("cc")
+            .args([
+                "-std=c11",
+                "-O2",
+                "-fomit-frame-pointer",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+            ])
+            .arg(&harness)
+            .arg(&object)
+            .arg("-o")
+            .arg(&executable)
+            .output()
+            .unwrap();
+        assert!(
+            link.status.success(),
+            "{}",
+            String::from_utf8_lossy(&link.stderr)
+        );
+        let run = Command::new(&executable).output().unwrap();
+        assert!(
+            run.status.success(),
+            "{level:?}: status={:?}, stderr={}",
+            run.status,
+            String::from_utf8_lossy(&run.stderr)
+        );
+    }
+}
