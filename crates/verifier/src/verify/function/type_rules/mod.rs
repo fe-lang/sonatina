@@ -44,7 +44,8 @@ impl FunctionVerifier<'_> {
             };
 
             self.verify_inst_type(inst_id, inst);
-            if let Some(limit) = self.cfg.evm_fixed_memory_limit {
+            // A module that declares its fixed region (`docs/memory.md`, E2).
+            if let Some(limit) = self.ctx.evm_fixed_memory_limit() {
                 self.verify_evm_fixed_memory_access(inst_id, limit);
             }
         }

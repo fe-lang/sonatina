@@ -8,7 +8,8 @@ use sonatina_ir::{
 };
 use sonatina_triple::Architecture;
 use sonatina_verifier::{
-    Location, VerificationLevel, VerifierConfig, verify_module, verify_module_invariants,
+    DiagnosticCode, Location, VerificationLevel, VerifierConfig, verify_module,
+    verify_module_invariants,
 };
 use tracing::{debug_span, info_span, trace_span};
 
@@ -83,13 +84,17 @@ fn verify_module_for_codegen(
         return Err(vec![ObjectCompileError::VerifierFailed { report }]);
     }
 
+    // A level that skips type rules still gets the ones codegen relies on:
+    // multi-result shapes, and the fixed memory region a module declares,
+    // which the arena is placed above.
     if !cfg.should_check_types() {
         let mut type_cfg = cfg.clone();
         type_cfg.level = VerificationLevel::Standard;
         let mut report = verify_module(module, &type_cfg);
-        report
-            .diagnostics
-            .retain(|diagnostic| diagnostic_targets_multi_result_inst(module, &diagnostic.primary));
+        report.diagnostics.retain(|diagnostic| {
+            diagnostic.code == DiagnosticCode::EvmFixedMemoryOutOfBounds
+                || diagnostic_targets_multi_result_inst(module, &diagnostic.primary)
+        });
         if report.has_errors() {
             return Err(vec![ObjectCompileError::VerifierFailed { report }]);
         }
@@ -1172,6 +1177,70 @@ object @O {
                 .iter()
                 .any(|diagnostic| diagnostic.code.as_str() == "IR0700")
         );
+    }
+
+    /// Compiles object `@O` from `source` with the default options, whose
+    /// verifier level is `Fast`.
+    fn try_compile_o_default(
+        source: &str,
+    ) -> Result<crate::object::artifact::ObjectArtifact, Vec<ObjectCompileError>> {
+        let parsed = parse_module(source).unwrap();
+        compile_object(
+            &parsed.module,
+            &osaka_backend(),
+            "O",
+            &CompileOptions::default(),
+        )
+    }
+
+    /// A module with `access` in its entry, declaring `limit` as its fixed
+    /// memory region when given.
+    fn fixed_memory_module(limit: Option<u32>, access: &str) -> String {
+        let header = limit.map_or(String::new(), |limit| {
+            format!("evm_fixed_memory_limit = {limit}\n")
+        });
+        format!(
+            r#"
+target = "evm-ethereum-osaka"
+{header}
+func public %main() {{
+    block0:
+        {access}
+        evm_return 0.i256 0.i256;
+}}
+
+object @O {{
+  section runtime {{
+    entry %main;
+  }}
+}}
+"#
+        )
+    }
+
+    #[test]
+    fn compile_object_default_rejects_fixed_memory_access_beyond_limit() {
+        for access in [
+            "v0.i256 = mload 256.i256 i256;",
+            "mstore 256.i256 7.i256 i256;",
+            "v0.i256 = evm_mload 256.i256;",
+            "evm_mstore 256.i256 7.i256;",
+        ] {
+            let errs =
+                try_compile_o_default(&fixed_memory_module(Some(0), access)).expect_err(access);
+            let [ObjectCompileError::VerifierFailed { report }] = errs.as_slice() else {
+                panic!("expected verifier failure for `{access}`, got {errs:?}");
+            };
+            assert!(
+                report
+                    .diagnostics
+                    .iter()
+                    .any(|diagnostic| diagnostic.code == DiagnosticCode::EvmFixedMemoryOutOfBounds),
+                "expected a fixed memory error for `{access}`, got {report}"
+            );
+            try_compile_o_default(&fixed_memory_module(None, access))
+                .unwrap_or_else(|errs| panic!("`{access}` with no declared limit: {errs:?}"));
+        }
     }
 
     #[test]

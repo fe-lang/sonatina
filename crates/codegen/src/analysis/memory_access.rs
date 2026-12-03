@@ -977,6 +977,15 @@ fn absolute_linear_alias(lhs: &LinearLocKey, rhs: &LinearLocKey) -> Option<Alias
     )
 }
 
+/// The range of an access at a literal address in `[0, 0xa0)`, which no
+/// allocation overlaps (`docs/memory.md`, E2). Alias queries see allocations
+/// only before machine lowering, where they are still `Alloca`/`Malloc`
+/// bases. There a defined access with no allocation origin lies in the fixed
+/// region, and the backend keeps every allocation off it: a literal range is
+/// reserved exactly, any other one below the arena floor. That holds for any
+/// declared region, so the bound is the default region, not the module's: it
+/// only keeps undeclared literal accesses above `0xa0`, which E2 does not
+/// define, out of the shortcut.
 fn reserved_evm_meta_interval(base: &BaseObject, offset: i64, bytes: i64) -> Option<(i64, i64)> {
     let (start, end) = absolute_byte_range(base, offset, bytes)?;
     (end <= i64::from(STATIC_BASE)).then_some((start, end))

@@ -12,6 +12,7 @@ Module {
             ),
         },
     ),
+    evm_fixed_memory_limit: None,
     declared_functions: [
         FuncDeclaration {
             linkage: External,

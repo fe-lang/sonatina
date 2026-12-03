@@ -282,6 +282,9 @@ pub type RoFuncStore = ReadOnlyView<FuncRef, Function>;
 #[derive(Clone)]
 pub struct ModuleCtx {
     pub triple: TargetTriple,
+    /// See [`Self::evm_fixed_memory_limit`]. Only [`Self::with_evm_fixed_memory_limit`]
+    /// sets it, before the context is shared with any function.
+    evm_fixed_memory_limit: Option<u32>,
     pub inst_set: &'static dyn InstSetBase,
     pub type_layout: &'static dyn TypeLayout,
     address_spaces: &'static dyn AddressSpaceInfo,
@@ -303,6 +306,7 @@ impl ModuleCtx {
     pub fn new<T: Isa>(isa: &T) -> Self {
         Self {
             triple: isa.triple(),
+            evm_fixed_memory_limit: None,
             inst_set: isa.inst_set(),
             type_layout: isa.type_layout(),
             address_spaces: isa.address_spaces(),
@@ -312,6 +316,20 @@ impl ModuleCtx {
             func_hints: Arc::new(RwLock::new(FxHashMap::default())),
             gv_store: Arc::new(RwLock::new(GlobalVariableStore::default())),
         }
+    }
+
+    /// Declares the EVM fixed memory region `[0, limit)` (`docs/memory.md`,
+    /// E2). It consumes the context, so the functions built from it all see
+    /// the declaration.
+    pub fn with_evm_fixed_memory_limit(mut self, limit: u32) -> Self {
+        self.evm_fixed_memory_limit = Some(limit);
+        self
+    }
+
+    /// The end of the EVM fixed memory region the module declares, or `None`
+    /// when it declares none (the region is then `[0, 0xa0)`).
+    pub fn evm_fixed_memory_limit(&self) -> Option<u32> {
+        self.evm_fixed_memory_limit
     }
 
     pub fn deep_clone(&self) -> Self {
@@ -334,6 +352,7 @@ impl ModuleCtx {
 
         Self {
             triple: self.triple,
+            evm_fixed_memory_limit: self.evm_fixed_memory_limit,
             inst_set: self.inst_set,
             type_layout: self.type_layout,
             address_spaces: self.address_spaces,
@@ -354,6 +373,7 @@ impl ModuleCtx {
     pub fn fork(&self) -> Self {
         Self {
             triple: self.triple,
+            evm_fixed_memory_limit: self.evm_fixed_memory_limit,
             inst_set: self.inst_set,
             type_layout: self.type_layout,
             address_spaces: self.address_spaces,

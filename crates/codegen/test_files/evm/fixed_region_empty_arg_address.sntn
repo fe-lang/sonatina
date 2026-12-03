@@ -1,0 +1,30 @@
+#! evm.case: ok
+#!   calldata: u256(7) u256(1)
+#!   expect: return u256(7)
+
+target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0
+
+func inline(never) private %store(v0.i256, v1.i256) {
+block0:
+    mstore v0 v1 i256;
+    return;
+}
+
+func public %entry() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = evm_calldata_load 32.i256;
+    v2.i256 = and v1 1.i256;
+    v3.*[i256; 2] = alloca [i256; 2];
+    v4.*i256 = gep v3 0.i256 v2;
+    v5.i256 = ptr_to_int v4 i256;
+    call %store v5 v0;
+    evm_return v5 32.i256;
+}
+
+object @Contract {
+  section runtime {
+    entry %entry;
+  }
+}

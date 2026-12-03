@@ -408,13 +408,29 @@ pub(crate) enum MemoryLayoutReservation {
     ConservativeFloor,
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct SectionMemoryLayout {
     max_reserved_end: u32,
     conservative_floor: bool,
+    /// The word-aligned end of the module's fixed region (`docs/memory.md`,
+    /// E2), which every access with no allocation origin stays below.
+    fixed_region_end: u32,
 }
 
 impl SectionMemoryLayout {
+    /// A layout with no reservation, for a module whose fixed region ends at
+    /// `limit` (`None`: the default `[0, 0xa0)`).
+    fn new(limit: Option<u32>) -> Result<Self, String> {
+        let limit = limit.unwrap_or(STATIC_BASE);
+        Ok(Self {
+            max_reserved_end: 0,
+            conservative_floor: false,
+            fixed_region_end: memory_plan::align_up_to_word(limit).ok_or_else(|| {
+                format!("EVM fixed memory limit 0x{limit:x} does not end within a 32-bit word")
+            })?,
+        })
+    }
+
     fn reserve_len(&mut self, start: u32, len: u32) {
         if len != 0 {
             match start.checked_add(len) {
@@ -433,9 +449,10 @@ impl SectionMemoryLayout {
     }
 
     fn arena_base(&self) -> u32 {
-        let base = memory_plan::align_up_to_word(self.max_reserved_end).unwrap_or(STATIC_BASE);
+        let base = memory_plan::align_up_to_word(self.max_reserved_end)
+            .expect("scan_fixed_reservations rejects a reserved end it cannot word-align");
         if self.conservative_floor {
-            base.max(STATIC_BASE)
+            base.max(self.fixed_region_end)
         } else {
             base
         }
@@ -885,7 +902,10 @@ pub(crate) fn scan_fixed_reservations(
     backend: &EvmBackend,
     analyses: &FxHashMap<FuncRef, memory_plan::FuncPreAnalysis>,
 ) -> Result<SectionMemoryLayout, String> {
-    let mut layout = SectionMemoryLayout::default();
+    // A literal access is reserved exactly. Any other access with no
+    // allocation origin lies in the fixed region, so it raises the arena to the
+    // region's end.
+    let mut layout = SectionMemoryLayout::new(module.ctx.evm_fixed_memory_limit())?;
     for &func in funcs {
         let analysis = expect_func_entry(analyses, func, "pre-analysis");
         module.func_store.view(func, |function| {
@@ -897,6 +917,12 @@ pub(crate) fn scan_fixed_reservations(
                 &analysis.prov.value,
             )
         })?;
+    }
+    if memory_plan::align_up_to_word(layout.max_reserved_end).is_none() {
+        return Err(format!(
+            "EVM fixed-address memory access ends at 0x{:x}, in the last word of the address space, so no memory can be placed above it",
+            layout.max_reserved_end
+        ));
     }
     // Any reservation already starts the arena at 0x20 or above.
     if layout.arena_base() == 0
@@ -1737,7 +1763,10 @@ mod tests {
         module::ModuleCtx,
     };
 
-    use super::{FixedMemoryWriteRange, machine_fixed_memory_write_ranges};
+    use super::{
+        FixedMemoryWriteRange, MemoryLayoutReservation, SectionMemoryLayout,
+        machine_fixed_memory_write_ranges,
+    };
 
     fn machine_builder() -> ModuleBuilder {
         ModuleBuilder::new(ModuleCtx::new(&EvmMachine::new(osaka_triple())))
@@ -1777,6 +1806,35 @@ mod tests {
             .iter()
             .map(|range| (range.start_byte, range.end_byte))
             .collect()
+    }
+
+    #[test]
+    fn arena_floor_is_the_word_aligned_fixed_region_end() {
+        for (limit, floor) in [
+            (None, 0xa0),
+            (Some(0), 0),
+            (Some(0x24), 0x40),
+            (Some(0x200), 0x200),
+        ] {
+            let mut layout = SectionMemoryLayout::new(limit).unwrap();
+            layout.reserve_len(0, 0x21);
+            assert_eq!(
+                layout.arena_base(),
+                0x40,
+                "{limit:?}: literal reservation only"
+            );
+            layout.apply(MemoryLayoutReservation::ConservativeFloor);
+            assert_eq!(
+                layout.arena_base(),
+                floor.max(0x40),
+                "{limit:?}: with the floor"
+            );
+            assert_eq!(
+                SectionMemoryLayout::new(limit).unwrap().fixed_region_end,
+                floor
+            );
+        }
+        assert!(SectionMemoryLayout::new(Some(u32::MAX)).is_err());
     }
 
     #[test]

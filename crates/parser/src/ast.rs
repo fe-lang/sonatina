@@ -40,6 +40,7 @@ pub fn parse(input: &str) -> Result<Module, Vec<Error>> {
 #[derive(Debug)]
 pub struct Module {
     pub target: Option<TargetTriple>,
+    pub evm_fixed_memory_limit: Option<u32>,
     pub declared_functions: Vec<FuncDeclaration>,
     pub declared_gvs: Vec<GlobalVariable>,
     pub struct_types: Vec<Struct>,
@@ -59,6 +60,9 @@ pub struct ObjectDefinition {
 impl FromSyntax<Error> for Module {
     fn from_syntax(node: &mut Node<Error>) -> Self {
         let target = node.single(Rule::target_triple);
+        let evm_fixed_memory_limit = node
+            .single_opt::<FixedMemoryLimit>(Rule::evm_fixed_memory_limit)
+            .and_then(|limit| limit.0);
 
         let module_comments = node.map_while(|p| {
             if p.as_rule() == Rule::COMMENT && p.as_str().starts_with("#!") {
@@ -111,6 +115,7 @@ impl FromSyntax<Error> for Module {
 
         Module {
             target,
+            evm_fixed_memory_limit,
             declared_functions,
             declared_gvs,
             struct_types,
@@ -136,6 +141,26 @@ impl FromSyntax<Error> for ObjectDefinition {
         let sections = node.multi(Rule::object_section);
         let object = Object { name, sections };
         ObjectDefinition { object, span }
+    }
+}
+
+/// The value of an `evm_fixed_memory_limit = N` header line, if it fits in a `u32`.
+struct FixedMemoryLimit(Option<u32>);
+
+impl FromSyntax<Error> for FixedMemoryLimit {
+    fn from_syntax(node: &mut Node<Error>) -> Self {
+        node.descend();
+        let limit = match node.txt.strip_prefix("0x") {
+            Some(hex) => u32::from_str_radix(hex, 16),
+            None => node.txt.parse(),
+        }
+        .ok()
+        // The backend reserves the region up to the next word.
+        .filter(|limit: &u32| limit.checked_next_multiple_of(32).is_some());
+        if limit.is_none() {
+            node.error(Error::NumberOutOfBounds(node.span));
+        }
+        FixedMemoryLimit(limit)
     }
 }
 

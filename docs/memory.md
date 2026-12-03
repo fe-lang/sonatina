@@ -69,12 +69,50 @@ frontend contract.
   within that allocation. Pointer arithmetic (`gep`, `add`/`sub`, pointer/int
   casts) preserves allocation origin and must stay within the allocation
   (`ptr_provenance.rs`).
-- **E2.** An access through an address with no allocation origin must lie
-  inside the module's declared fixed scratch region (for Fe, `[0x00, 0x40)`).
-  Backend-owned slots (`FREE_PTR_SLOT = 0x40..0x60`, `DYN_SP_SLOT = 0x80..0xa0`)
-  are outside the fixed region; when `VerifierConfig::evm_fixed_memory_limit`
-  is configured, the verifier rejects constant EVM memory accesses that overlap
-  backend-owned slots or exceed the declared limit.
+- **E2 (Fixed region).** A module has a fixed memory region `[0, L)`, where
+  `L` is the module's `evm_fixed_memory_limit` when it declares one (a
+  `ModuleCtx` field, written `evm_fixed_memory_limit = L` after `target` in
+  `.sntn`; Fe declares `0`), and `0xa0` when it declares none. A memory access
+  of nonzero length `len` at an address `addr` with no allocation origin is
+  defined only if `addr <= L` and `len <= L - addr` (no wrap-around) and it
+  touches neither backend-owned slot, `FREE_PTR_SLOT = [0x40, 0x60)` or
+  `DYN_SP_SLOT = [0x80, 0xa0)`. This holds whether the address is a literal,
+  computed, or loaded from memory: every other nonzero-length access with no
+  allocation origin is undefined behavior (U1), whether or not an optimizer
+  could fold its address to a constant. The backend never lets compiler-managed
+  memory (static arena, frames, heap, spills) interfere with a defined access:
+  it places the static arena at or above `L` rounded up to a word whenever some
+  access with no allocation origin has a non-literal address, and otherwise
+  above every literal range it sees. Fixed spill slots share `[0, 0x40)` with
+  such accesses under liveness rules (`fixed_slots.rs`). When the module
+  declares `L`, the verifier rejects constant accesses that leave `[0, L)` or
+  touch a backend-owned slot; it checks nothing for a module that declares
+  none.
+  - *Shared free pointer.* A module that declares no limit may load and store
+    the word at `0x40` through the literal address `0x40`, to share the free
+    pointer with `evm_malloc` (solcore-rs), but never through a computed
+    address, and never store a value below the one the free pointer holds. The
+    backend does not initialize the slot for a section that accesses it: until
+    the module stores it or an `evm_malloc` runs, it holds whatever the
+    invocation began with (zero). The bytes from the free pointer's old value
+    up to a value the module stores are the module's, as if allocated; bytes at
+    or above the current free pointer may be used as scratch until the next
+    `evm_malloc` or call. The backend treats a literal store to `0x40` as
+    moving the free pointer (it ends heap-base exactness and local malloc
+    promotion), and a literal load from it as an allocation outside
+    `evm_malloc`, so no transient malloc buffer live across the load sits at
+    the frontier it reads. Restriction: this holds only in a section with no
+    dynamic frame. A dynamic frame is placed at the free pointer without
+    advancing it, so scratch at or above the free pointer, or an advance of
+    it, overwrites a live frame (a known backend bug).
+  - *Fixed address, dynamic length.* In a module that declares a limit, the
+    verifier rejects an access at a literal address with a non-constant
+    length, terminal payloads included, since nothing bounds it by the limit.
+    In a module that declares none, the backend rejects it unless it writes the
+    payload of the `evm_return`/`evm_revert` that follows it; that exemption
+    only lets the backend leave the payload unreserved. Whether the address is literal depends on folding, so
+    `v = add 0 0; evm_keccak256 v n` compiles at `-O0` and is rejected at
+    `-O1`.
 - **E3.** A pointer written to linear memory and read back preserves its
   allocation origin. A pointer written to storage, transient storage, logs, or
   returndata and read back loses its allocation origin and falls under E2.
