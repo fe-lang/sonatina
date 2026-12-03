@@ -516,8 +516,9 @@ block0:
     v1.i1 = eq v0 0.i64;
     br v1 block1 block2;
 block1:
-    v2.i64 = call %middle 7.i64;
-    return v2;
+    v2.i64 = call %middle 1.i64;
+    v5.i64 = add v2 7.i64;
+    return v5;
 block2:
     v3.i64 = sub v0 1.i64;
     v4.i64 = call %tail_a v3;
@@ -577,19 +578,20 @@ int64_t verify_unwind(uintptr_t fp, const struct SymEntry *entries, int64_t len,
         }
         fp = next_fp;
     }
-    if (count < 3) {
+    if (count != 3) {
         return -1;
     }
     if (strcmp(seen[0], "middle") != 0) return -2;
     if (strcmp(seen[1], "tail_b") != 0) return -3;
-    if (strcmp(seen[count - 1], "outer") != 0) return -4;
+    if (strcmp(seen[2], "outer") != 0) return -4;
     return count;
 }
 
 int main(void) {
     int64_t res = outer(4);
-    if (res < 3) {
-        fprintf(stderr, "unexpected unwind count: %lld\n", (long long)res);
+    int64_t count = res - 8;
+    if (count != 3) {
+        fprintf(stderr, "unexpected unwind result: raw=%lld count=%lld\n", (long long)res, (long long)count);
         return 1;
     }
     return 0;
