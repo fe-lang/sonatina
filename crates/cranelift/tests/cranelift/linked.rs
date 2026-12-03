@@ -497,12 +497,11 @@ declare external %verify_unwind(*i8, *i8, i64, *i8) -> i64;
 func inline(never) private %capture() -> i64 {
 block0:
     v0.*i8 = call %__fe_native_frame_pointer;
-    v1.*i8 = mload v0 *i8;
-    v2.*i8 = call %__fe_native_symtab_entries;
-    v3.i64 = call %__fe_native_symtab_len;
-    v4.*i8 = call %__fe_native_symtab_names;
-    v5.i64 = call %verify_unwind v1 v2 v3 v4;
-    return v5;
+    v1.*i8 = call %__fe_native_symtab_entries;
+    v2.i64 = call %__fe_native_symtab_len;
+    v3.*i8 = call %__fe_native_symtab_names;
+    v4.i64 = call %verify_unwind v0 v1 v2 v3;
+    return v4;
 }
 
 func inline(never) private %middle(v0.i64) -> i64 {

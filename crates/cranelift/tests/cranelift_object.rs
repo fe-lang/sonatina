@@ -2112,3 +2112,54 @@ block0:
     });
     assert!(has_rodata_names, "symtab names blob missing 'helper'");
 }
+
+#[test]
+fn native_hooks_in_unreachable_blocks_are_omitted_at_o0() {
+    let bytes = compile_object_at(
+        r#"
+declare external %__fe_native_frame_pointer() -> *i8;
+declare external %__fe_native_symtab_entries() -> *i8;
+declare external %__fe_native_symtab_len() -> i64;
+declare external %__fe_native_symtab_names() -> *i8;
+
+func public %main() -> i64 {
+block0:
+    return 42.i64;
+block1:
+    v0.*i8 = call %__fe_native_frame_pointer;
+    v1.*i8 = call %__fe_native_symtab_entries;
+    v2.i64 = call %__fe_native_symtab_len;
+    v3.*i8 = call %__fe_native_symtab_names;
+    v4.i64 = ptr_to_int v0 i64;
+    v5.i64 = ptr_to_int v1 i64;
+    v6.i64 = ptr_to_int v3 i64;
+    v7.i64 = add v2 v4;
+    v8.i64 = add v5 v6;
+    v9.i64 = add v7 v8;
+    return v9;
+}
+"#,
+        OptLevel::O0,
+    );
+    let object = object::File::parse(bytes.as_slice()).unwrap();
+    for hook in [
+        "__fe_native_frame_pointer",
+        "__fe_native_symtab_entries",
+        "__fe_native_symtab_len",
+        "__fe_native_symtab_names",
+    ] {
+        assert!(!imports(&bytes, hook), "unexpected import {hook}");
+        assert!(
+            !object
+                .symbols()
+                .any(|sym| sym.name().is_ok_and(|name| name.contains(hook))),
+            "unexpected symbol {hook}"
+        );
+    }
+    assert!(
+        !object
+            .sections()
+            .any(|sec| sec.relocations().next().is_some()),
+        "unreachable native hooks should emit no relocations"
+    );
+}

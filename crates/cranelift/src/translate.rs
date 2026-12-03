@@ -489,7 +489,9 @@ fn collect_referenced_funcs(module: &Module) -> HashSet<FuncRef> {
             if function.layout.entry_block().is_none() {
                 return;
             }
-            for block in function.layout.iter_block() {
+            let mut cfg = ControlFlowGraph::default();
+            cfg.compute(function);
+            for block in cfg.post_order() {
                 for inst in function.layout.iter_inst(block) {
                     if let NativeInstKind::Call(call) =
                         inst_set.resolve_inst(function.dfg.inst(inst))
@@ -614,7 +616,12 @@ fn define_native_runtime_hooks(
         builder.switch_to_block(entry);
         builder.seal_block(entry);
         let value = match hook {
-            NativeRuntimeHook::FramePointer => builder.ins().get_frame_pointer(pointer_type),
+            NativeRuntimeHook::FramePointer => {
+                let fp = builder.ins().get_frame_pointer(pointer_type);
+                builder
+                    .ins()
+                    .load(pointer_type, MemFlagsData::trusted(), fp, 0)
+            }
             NativeRuntimeHook::SymtabEntries => {
                 let data = clif_module.declare_data_in_func(
                     entries_data.expect("symtab entries defined"),
