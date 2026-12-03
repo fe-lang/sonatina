@@ -18,8 +18,9 @@ use sonatina_ir::{
     AccessKind, AccessLoc, BlockId, Function, GlobalVariableRef, InstDowncast, InstId, InstSetExt,
     MemoryAccess, Module, ValueId,
     cfg::ControlFlowGraph,
-    inst::evm::{
-        EvmReturn, EvmRevert, inst_set::EvmInstKind, machine_inst_set::EvmMachineInstKind,
+    inst::{
+        cast::{Bitcast, IntToPtr},
+        evm::{EvmReturn, EvmRevert, inst_set::EvmInstKind, machine_inst_set::EvmMachineInstKind},
     },
     ir_writer::{FuncWriteCtx, InstStatement, IrWrite},
     isa::{
@@ -35,7 +36,7 @@ use super::machine::final_spills::FinalSpillReplanCtx;
 use super::{
     EvmBackend, LateCleanupProfile,
     address_observation::observes_allocation_address,
-    dyn_sp::{FuncDynSpPlan, compute_machine_dyn_sp_plan},
+    dyn_sp::{DynSpInitKind, FuncDynSpPlan, compute_machine_dyn_sp_plan},
     emit::{
         FinalAlloc, LateBlockAliasPlan, block_action_sites, compute_function_entry_jump_targets,
         compute_late_block_alias_plan, evm_emission_block_order, immediate_u32,
@@ -94,6 +95,7 @@ pub(crate) struct PreparedLowering {
     pub(crate) source_blocks: FxHashMap<FuncRef, FxHashMap<BlockId, Vec<BlockId>>>,
     pub(crate) mallocs: FxHashMap<FuncRef, Vec<(ValueId, MallocLowering)>>,
     pub(crate) entry_free_ptr: Option<u32>,
+    pub(crate) entry_free_ptr_checked: bool,
     pub(crate) machine_steps: MachineSteps,
 }
 
@@ -149,6 +151,8 @@ impl PreparedLowering {
             source_blocks,
             mallocs,
             entry_free_ptr: placement.section_entry_free_ptr,
+            entry_free_ptr_checked: placement.section_entry_free_ptr.is_some()
+                && placement.section_entry_reentered,
             machine_steps,
         }
     }
@@ -196,6 +200,9 @@ pub(crate) struct EvmSectionPlan {
     pub(crate) dyn_base: u32,
     pub(crate) scratch_peak_words: u32,
     pub(crate) stable_chain_peak_words: u32,
+    /// Dynamic frames advance the free pointer and are entered and left only
+    /// at function entry and return (`EvmMemoryPlacementPlan::shares_free_ptr`).
+    pub(crate) shares_free_ptr: bool,
 }
 
 #[derive(Clone)]
@@ -207,8 +214,9 @@ pub(crate) struct EvmFunctionPlan {
     pub(crate) frame_summary: FrameSummary,
     pub(crate) dyn_sp_plan: FuncDynSpPlan,
     /// The free pointer this function stores on entry (the section entry
-    /// only), which lets heap mallocs skip their minimum-base clamps.
-    pub(crate) entry_free_ptr: Option<u32>,
+    /// only), which lets heap mallocs skip their minimum-base clamps, and
+    /// whether it stores it always or only while the slot holds zero.
+    pub(crate) entry_free_ptr: Option<(u32, DynSpInitKind)>,
     pub(crate) function_entry_jumpdest: bool,
     pub(crate) stackify_trace: Option<String>,
 }
@@ -251,18 +259,32 @@ fn addr_len_overlaps_range(lhs_start: u32, lhs_len: u32, rhs_start: u32, rhs_end
         .is_none_or(|lhs_end| lhs_start < rhs_end && rhs_start < lhs_end)
 }
 
+/// The address `addr` names literally: an immediate, seen through
+/// `int_to_ptr` and `bitcast` as the verifier's fixed-memory check sees it and
+/// as machine lowering folds it.
+fn literal_addr_u32(function: &Function, mut addr: ValueId) -> Option<u32> {
+    while !function.dfg.value_is_imm(addr) {
+        let inst = function.dfg.value_inst(addr)?;
+        addr = match function.dfg.downcast::<&IntToPtr>(inst) {
+            Some(cast) => *cast.from(),
+            None => *function.dfg.downcast::<&Bitcast>(inst)?.from(),
+        };
+    }
+    value_imm_u32(function, addr)
+}
+
 /// Whether an access of `len` bytes at `addr` may touch the free-pointer slot.
-/// The backend owns the slot and IR reaches it only through immediate
-/// addresses (see [`FREE_PTR_SLOT`]), so a computed address never touches it.
+/// The backend owns the slot and IR reaches it only through literal addresses
+/// (see [`FREE_PTR_SLOT`]), so a computed address never touches it.
 fn memory_access_may_touch_free_ptr_range(
     function: &Function,
     addr: ValueId,
     len: MemoryAccessLen,
 ) -> bool {
-    if len.is_zero(function) || !function.dfg.value_is_imm(addr) {
+    if len.is_zero(function) {
         return false;
     }
-    let Some(addr) = value_imm_u32(function, addr) else {
+    let Some(addr) = literal_addr_u32(function, addr) else {
         return false;
     };
     len.as_u32(function)
@@ -298,6 +320,9 @@ pub(crate) fn memory_access_may_touch_free_ptr_slot(
 pub(crate) struct FreePtrSlotFacts {
     pub(crate) touches: bool,
     pub(crate) writes: bool,
+    /// Some access names the slot by a literal address, the only form E2
+    /// allows a module that shares the free pointer.
+    pub(crate) literal: bool,
 }
 
 pub(crate) fn function_free_ptr_slot_facts(
@@ -335,7 +360,9 @@ pub(crate) fn function_free_ptr_slot_facts(
                 if memory_access_may_touch_free_ptr_slot(function, access) {
                     facts.touches = true;
                     facts.writes |= access.kind == AccessKind::Write && returning.contains(&block);
-                    if facts.writes {
+                    facts.literal |=
+                        !matches!(access.loc, AccessLoc::WholeSpace | AccessLoc::Unknown);
+                    if facts.writes && facts.literal {
                         return facts;
                     }
                 }
@@ -1141,6 +1168,7 @@ fn prepare_machine_section_after_pipeline(
             dyn_base: placement.global_dyn_base,
             scratch_peak_words: placement.scratch_peak_words,
             stable_chain_peak_words: placement.stable_chain_peak_words,
+            shares_free_ptr: placement.shares_free_ptr,
         };
 
         let mut actual_spill_reserves: FxHashMap<FuncRef, BackendSpillReserve> =
@@ -1217,6 +1245,7 @@ fn prepare_machine_section_after_pipeline(
                                 &final_alloc,
                                 &final_spills.mem_plan,
                                 &frame_roots,
+                                placement.shares_free_ptr,
                             ),
                             bounds,
                         )
@@ -1307,10 +1336,15 @@ fn prepare_machine_section_after_pipeline(
                 .dyn_sp_plan = dyn_sp_plan;
         }
         if let Some(free_ptr) = placement.section_entry_free_ptr {
+            let kind = if placement.section_entry_reentered {
+                DynSpInitKind::Checked
+            } else {
+                DynSpInitKind::Always
+            };
             function_plans
                 .get_mut(&machine.work.entry())
                 .expect("missing section entry function plan")
-                .entry_free_ptr = Some(free_ptr);
+                .entry_free_ptr = Some((free_ptr, kind));
         }
 
         let reserve_peak = backend_spills

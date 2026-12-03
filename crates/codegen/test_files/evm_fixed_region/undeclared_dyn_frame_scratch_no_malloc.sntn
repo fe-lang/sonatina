@@ -1,0 +1,54 @@
+#! evm.config: { stack_reach: 2 }
+#! evm.case: ok
+#!   calldata: u256(3) u256(0)
+#!   expect: return u256(3)
+
+target = "evm-ethereum-osaka"
+
+func inline(never) private %solcore() {
+block0:
+    v0.i256 = evm_mload 64.i256;
+    evm_mstore v0 77.i256;
+    v1.i256 = add v0 32.i256;
+    evm_mstore v1 78.i256;
+    v2.i256 = add v0 64.i256;
+    evm_mstore v2 79.i256;
+    return;
+}
+
+func inline(never) private %rec(v0.i256, v9.i256) -> i256 {
+block0:
+    v1.*[i256; 2] = alloca [i256; 2];
+    v2.*i256 = gep v1 0.i256 v9;
+    mstore v2 v0 i256;
+    v3.i1 = is_zero v0;
+    br v3 block1 block2;
+block1:
+    call %solcore;
+    jump block3;
+block2:
+    v4.i256 = sub v0 1.i256;
+    v5.i256 = call %rec v4 v9;
+    jump block3;
+block3:
+    v6.i256 = mload v2 i256;
+    return v6;
+}
+
+func public %entry() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = evm_calldata_load 32.i256;
+    v2.i256 = evm_mload 64.i256;
+    v3.i256 = add v2 1024.i256;
+    evm_mstore 64.i256 v3;
+    v5.i256 = call %rec v0 v1;
+    evm_mstore 0.i256 v5;
+    evm_return 0.i256 32.i256;
+}
+
+object @Contract {
+  section runtime {
+    entry %entry;
+  }
+}

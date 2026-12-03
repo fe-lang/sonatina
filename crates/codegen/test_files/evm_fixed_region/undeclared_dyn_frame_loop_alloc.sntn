@@ -1,0 +1,65 @@
+#! evm.config: { stack_reach: 2 }
+#! evm.case: ok
+#!   calldata: u256(4) u256(0)
+#!   expect: return u256(10)
+
+target = "evm-ethereum-osaka"
+
+func inline(never) private %push(v0.i256, v1.i256, v9.i256) -> i256 {
+block0:
+    v2.*[i256; 2] = alloca [i256; 2];
+    v3.*i256 = gep v2 0.i256 v9;
+    mstore v3 v0 i256;
+    v4.i1 = gt v0 1000.i256;
+    br v4 block1 block2;
+block1:
+    v5.i256 = sub v0 1.i256;
+    v6.i256 = call %push v5 v1 v9;
+    jump block2;
+block2:
+    v7.*i8 = evm_malloc 64.i256;
+    v8.i256 = ptr_to_int v7 i256;
+    v10.i256 = mload v3 i256;
+    evm_mstore v8 v10;
+    v11.i256 = add v8 32.i256;
+    evm_mstore v11 v1;
+    return v8;
+}
+
+func public %entry() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = evm_calldata_load 32.i256;
+    v20.*i8 = evm_malloc 32.i256;
+    v21.i256 = ptr_to_int v20 i256;
+    v22.i256 = add v21 32.i256;
+    evm_mstore 64.i256 v22;
+    jump block1;
+block1:
+    v2.i256 = phi (0.i256 block0) (v5 block1);
+    v3.i256 = phi (0.i256 block0) (v4 block1);
+    v4.i256 = add v3 1.i256;
+    v5.i256 = call %push v4 v2 v1;
+    v6.i1 = lt v4 v0;
+    br v6 block1 block2;
+block2:
+    v7.i256 = phi (v5 block1) (v12 block3);
+    v8.i256 = phi (0.i256 block1) (v11 block3);
+    v9.i1 = is_zero v7;
+    br v9 block4 block3;
+block3:
+    v10.i256 = evm_mload v7;
+    v11.i256 = add v8 v10;
+    v13.i256 = add v7 32.i256;
+    v12.i256 = evm_mload v13;
+    jump block2;
+block4:
+    evm_mstore 0.i256 v8;
+    evm_return 0.i256 32.i256;
+}
+
+object @Contract {
+  section runtime {
+    entry %entry;
+  }
+}

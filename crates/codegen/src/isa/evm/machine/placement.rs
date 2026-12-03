@@ -55,6 +55,12 @@ pub(crate) struct EvmMemoryPlacementPlan {
     /// The free pointer the section entry initializes, above every heap
     /// malloc's minimum base, so no heap malloc needs to clamp it.
     pub(crate) section_entry_free_ptr: Option<u32>,
+    /// The section entry may run again within an invocation, so it stores
+    /// `section_entry_free_ptr` only while the slot holds zero.
+    pub(crate) section_entry_reentered: bool,
+    /// Some function accesses the free-pointer slot by a literal address, to
+    /// share the free pointer with `evm_malloc` (`docs/memory.md`, E2).
+    pub(crate) shares_free_ptr: bool,
     pub(crate) funcs: FxHashMap<FuncRef, EvmFuncPlacementPlan>,
 }
 
@@ -175,7 +181,7 @@ pub(crate) fn compute_semantic_memory_placement(
     let final_scratch_reserves =
         final_scratch_reserve_ranges(funcs, &semantic_plan, backend_spill_reserves);
 
-    let (free_ptr_slot_may_be_touched, free_ptr_write_summaries) =
+    let (free_ptr_slot_may_be_touched, shares_free_ptr, free_ptr_write_summaries) =
         compute_program_free_ptr_slot_facts(module, schedule, backend);
     let transient_malloc_call_barriers = malloc_plan::compute_transient_malloc_call_barriers(
         module,
@@ -415,10 +421,18 @@ pub(crate) fn compute_semantic_memory_placement(
     // keeps clamping. Code that accesses the slot (MSIZE counts) could
     // observe the store on a path that allocates nothing, so such sections
     // keep clamping too.
-    let section_entry_free_ptr = (has_heap_mallocs
-        && !has_dynamic_frames
-        && !entry_reentered
-        && !free_ptr_slot_may_be_touched)
+    //
+    // A section that shares the free pointer always starts it there, at or
+    // above the global base, before any of its code runs: the module then
+    // never finds it below the backend's memory, and frames, which take the
+    // free pointer, start above the static arena. A re-entered entry stores
+    // it only while the slot still holds zero, which it does only before the
+    // first store, since no store lowers it.
+    let section_entry_free_ptr = (shares_free_ptr
+        || (has_heap_mallocs
+            && !has_dynamic_frames
+            && !entry_reentered
+            && !free_ptr_slot_may_be_touched))
         .then(|| {
             malloc_rules
                 .iter()
@@ -435,7 +449,9 @@ pub(crate) fn compute_semantic_memory_placement(
         .copied()
         .map(|func| {
             let func_plan = expect_func_entry(&semantic_plan.funcs, func, "semantic plan");
-            let needs_dyn_sp_clamp = heap_facts[&func].needs_dyn_sp_clamp;
+            // Where the module shares the free pointer, frames are allocated
+            // from it, so it is never below the dynamic SP.
+            let needs_dyn_sp_clamp = heap_facts[&func].needs_dyn_sp_clamp && !shares_free_ptr;
             let malloc_placements = malloc_rules[&func]
                 .iter()
                 .map(|(&inst, &rule)| {
@@ -481,10 +497,18 @@ pub(crate) fn compute_semantic_memory_placement(
         .map(|func| {
             let func_plan = expect_func_entry(&semantic_plan.funcs, func, "semantic plan");
             let malloc_placements = malloc_placements.get(&func).cloned().unwrap_or_default();
+            // Where the module shares the free pointer, it never drops below
+            // what the section entry starts it at, which is at or above every
+            // heap malloc's minimum base. This holds for include roots too,
+            // whose callers are unknown: execution starts at the section
+            // entry, so they run only after its store.
+            let shared_floor = section_entry_free_ptr.filter(|_| shares_free_ptr);
             let free_ptr_floor_before_malloc = free_ptr_floor_before_malloc
                 .get(&func)
-                .cloned()
-                .unwrap_or_default();
+                .into_iter()
+                .flatten()
+                .map(|(&inst, &floor)| (inst, floor.max(shared_floor)))
+                .collect();
             (
                 func,
                 EvmFuncPlacementPlan {
@@ -508,6 +532,8 @@ pub(crate) fn compute_semantic_memory_placement(
         stable_chain_peak_words: semantic_plan.stable_chain_peak_words,
         has_heap_mallocs,
         section_entry_free_ptr,
+        section_entry_reentered: entry_reentered,
+        shares_free_ptr,
         funcs: func_placements,
     }
 }
@@ -1050,7 +1076,7 @@ fn compute_program_free_ptr_slot_facts(
     module: &Module,
     schedule: &CallGraphSchedule,
     backend: &EvmBackend,
-) -> (bool, FxHashMap<FuncRef, bool>) {
+) -> (bool, bool, FxHashMap<FuncRef, bool>) {
     let local_facts: FxHashMap<_, _> = schedule
         .funcs()
         .iter()
@@ -1069,6 +1095,7 @@ fn compute_program_free_ptr_slot_facts(
 
     (
         local_facts.values().any(|facts| facts.touches),
+        local_facts.values().any(|facts| facts.literal),
         compute_free_ptr_write_summaries(schedule, &local_writes),
     )
 }

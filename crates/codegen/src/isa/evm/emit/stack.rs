@@ -12,8 +12,8 @@ use crate::{
 };
 
 use super::super::{
-    DYN_SP_SLOT, DynamicFrameLayout, FREE_PTR_SLOT, FrameLocalWord, ImmediateMaterializationPlan,
-    OpCode, immediate_materialization_plan, u32_to_be, u256_to_be,
+    DYN_SP_SLOT, DynSpInitKind, DynamicFrameLayout, FREE_PTR_SLOT, FrameLocalWord,
+    ImmediateMaterializationPlan, OpCode, immediate_materialization_plan, u32_to_be, u256_to_be,
 };
 
 pub(crate) fn is_push_opcode(op: OpCode) -> bool {
@@ -711,40 +711,49 @@ fn emit_max_top_two(ctx: &mut Lower<OpCode>) {
     ctx.push(OpCode::POP);
 }
 
-pub(crate) fn init_dyn_sp(ctx: &mut Lower<OpCode>, dyn_base: u32) {
-    push_bytes(ctx, &u32_to_be(dyn_base));
-    push_bytes(ctx, &[DYN_SP_SLOT]);
+/// Stores `value` to the backend slot at `slot`: always, or only while it
+/// holds zero, for code that may run again after the slot is set.
+pub(crate) fn init_slot(ctx: &mut Lower<OpCode>, slot: u8, value: u32, kind: DynSpInitKind) {
+    let skip_init_push = (kind == DynSpInitKind::Checked).then(|| {
+        push_bytes(ctx, &[slot]);
+        ctx.push(OpCode::MLOAD);
+        let skip_init_push = ctx.push(OpCode::PUSH1);
+        ctx.push(OpCode::JUMPI);
+        skip_init_push
+    });
+
+    push_bytes(ctx, &u32_to_be(value));
+    push_bytes(ctx, &[slot]);
     ctx.push(OpCode::MSTORE);
+
+    if let Some(skip_init_push) = skip_init_push {
+        let skip_init = ctx.push(OpCode::JUMPDEST);
+        ctx.add_label_reference(skip_init_push, Label::Insn(skip_init));
+    }
 }
 
-pub(crate) fn init_free_ptr(ctx: &mut Lower<OpCode>, free_ptr: u32) {
-    push_bytes(ctx, &u32_to_be(free_ptr));
+/// Places the frame at `max(sp, free pointer)`. Where the module shares the
+/// free pointer, the frame is allocated from it: storing the frame's top
+/// there keeps every live frame below the free pointer, so the module's
+/// allocations and scratch, which lie at or above it, never reach one. There
+/// the free pointer is never below SP, so the frame starts at it: the section
+/// entry starts it above the dynamic base, every SP is a frame top it was
+/// raised to or the dynamic base, and nothing lowers it below a live frame.
+pub(crate) fn enter_frame_initialized(
+    ctx: &mut Lower<OpCode>,
+    frame_layout: DynamicFrameLayout,
+    shares_free_ptr: bool,
+) {
+    push_bytes(ctx, &[DYN_SP_SLOT]);
+    ctx.push(OpCode::MLOAD);
+    if !shares_free_ptr {
+        ctx.push(OpCode::DUP1);
+    }
     push_bytes(ctx, &[FREE_PTR_SLOT]);
-    ctx.push(OpCode::MSTORE);
-}
-
-pub(crate) fn ensure_dyn_sp_init(ctx: &mut Lower<OpCode>, dyn_base: u32) {
-    push_bytes(ctx, &[DYN_SP_SLOT]);
     ctx.push(OpCode::MLOAD);
-
-    let skip_init_push = ctx.push(OpCode::PUSH1);
-    ctx.push(OpCode::JUMPI);
-
-    push_bytes(ctx, &u32_to_be(dyn_base));
-    push_bytes(ctx, &[DYN_SP_SLOT]);
-    ctx.push(OpCode::MSTORE);
-
-    let skip_init = ctx.push(OpCode::JUMPDEST);
-    ctx.add_label_reference(skip_init_push, Label::Insn(skip_init));
-}
-
-pub(crate) fn enter_frame_initialized(ctx: &mut Lower<OpCode>, frame_layout: DynamicFrameLayout) {
-    push_bytes(ctx, &[DYN_SP_SLOT]);
-    ctx.push(OpCode::MLOAD);
-    ctx.push(OpCode::DUP1);
-    push_bytes(ctx, &[FREE_PTR_SLOT]);
-    ctx.push(OpCode::MLOAD);
-    emit_max_top_two(ctx);
+    if !shares_free_ptr {
+        emit_max_top_two(ctx);
+    }
     push_bytes(ctx, &u32_to_be(frame_layout.frame_bytes()));
     ctx.push(OpCode::ADD);
 
@@ -752,6 +761,11 @@ pub(crate) fn enter_frame_initialized(ctx: &mut Lower<OpCode>, frame_layout: Dyn
     ctx.push(OpCode::DUP1);
     push_bytes(ctx, &[DYN_SP_SLOT]);
     ctx.push(OpCode::MSTORE);
+    if shares_free_ptr {
+        ctx.push(OpCode::DUP1);
+        push_bytes(ctx, &[FREE_PTR_SLOT]);
+        ctx.push(OpCode::MSTORE);
+    }
 
     // Save the caller's SP in a hidden link slot at the top of the dynamic frame so
     // nested heap clamping cannot permanently shift the caller's local frame base.
@@ -764,15 +778,38 @@ pub(crate) fn enter_frame_initialized(ctx: &mut Lower<OpCode>, frame_layout: Dyn
     ctx.push(OpCode::MSTORE);
 }
 
-pub(crate) fn leave_frame(ctx: &mut Lower<OpCode>, frame_layout: DynamicFrameLayout) {
-    // Restore the caller SP from the hidden link slot so heap clamps inside the callee
-    // cannot skew the caller's visible frame base on return.
+/// Restores the caller's SP from the hidden link slot, so heap clamps inside
+/// the callee cannot skew the caller's visible frame base on return. Where the
+/// module shares the free pointer and it still holds the frame's end, nothing
+/// was allocated above the frame, so the free pointer goes back to the
+/// frame's base: `fp - (fp == sp) * frame_bytes`. The base is the free
+/// pointer at entry, so this keeps every live frame below the free pointer
+/// and returns it to its value before the call.
+pub(crate) fn leave_frame(
+    ctx: &mut Lower<OpCode>,
+    frame_layout: DynamicFrameLayout,
+    shares_free_ptr: bool,
+) {
     push_bytes(
         ctx,
         &u32_to_be(frame_layout.caller_link_sp_relative_bytes()),
     );
     push_bytes(ctx, &[DYN_SP_SLOT]);
     ctx.push(OpCode::MLOAD);
+    if shares_free_ptr {
+        // [link_bytes, sp]
+        push_bytes(ctx, &[FREE_PTR_SLOT]);
+        ctx.push(OpCode::MLOAD);
+        ctx.push(OpCode::DUP2);
+        ctx.push(OpCode::DUP2);
+        ctx.push(OpCode::EQ);
+        push_bytes(ctx, &u32_to_be(frame_layout.frame_bytes()));
+        ctx.push(OpCode::MUL);
+        ctx.push(OpCode::SWAP1);
+        ctx.push(OpCode::SUB);
+        push_bytes(ctx, &[FREE_PTR_SLOT]);
+        ctx.push(OpCode::MSTORE);
+    }
     ctx.push(OpCode::SUB);
     ctx.push(OpCode::MLOAD);
     push_bytes(ctx, &[DYN_SP_SLOT]);

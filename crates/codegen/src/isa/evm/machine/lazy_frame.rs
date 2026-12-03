@@ -202,12 +202,20 @@ pub(crate) fn compute_frame_summary(
     alloc: &dyn Allocator,
     mem_plan: &MachineFuncPlan,
     roots: &MachineFrameRoots,
+    shares_free_ptr: bool,
 ) -> FrameSummary {
     if mem_plan.dynamic_frame_layout().is_none() {
         return FrameSummary::default();
     }
 
-    compute_lazy_frame_plan_inner(function, alloc, roots)
+    // Where the module shares the free pointer, entering the frame advances
+    // it and leaving may move it back. In the middle of the function that
+    // would land the frame on scratch the module wrote above the free
+    // pointer, or lower the free pointer between two of its loads, so the
+    // frame spans the whole body: its transitions belong to the call.
+    (!shares_free_ptr)
+        .then(|| compute_lazy_frame_plan_inner(function, alloc, roots))
+        .flatten()
         .and_then(|plan| {
             let frame_active_calls = simulate_lazy_frame(function, alloc, &plan)?;
             Some(FrameSummary {
@@ -1064,9 +1072,11 @@ block4:
                     spill_obj: SecondaryMap::new(),
                     call_preserve: FxHashMap::default(),
                 };
-                let summary = compute_frame_summary(function, &alloc, &mem_plan, &roots);
+                let summary = compute_frame_summary(function, &alloc, &mem_plan, &roots, false);
                 assert_eq!(summary.lowering.is_none(), shared_return);
                 assert_eq!(summary.full_body_active, shared_return);
+                let shared = compute_frame_summary(function, &alloc, &mem_plan, &roots, true);
+                assert!(shared.lowering.is_none() && shared.full_body_active);
                 if prologue_spill {
                     assert!(plan.enter_before_action(FrameSite::EnterFunction, 0));
                 }

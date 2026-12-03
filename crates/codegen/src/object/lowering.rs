@@ -37,6 +37,9 @@ pub struct SectionLowering {
     /// The free pointer the section entry stores at `0x40` before anything
     /// else, if it stores one.
     pub entry_free_ptr: Option<u32>,
+    /// The section entry may run again, so it stores `entry_free_ptr` only
+    /// while the slot holds zero.
+    pub entry_free_ptr_checked: bool,
     pub funcs: Vec<FuncLowering>,
     /// The offset and size of each code unit the late merges outlined.
     pub units: Vec<(String, u32, u32)>,

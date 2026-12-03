@@ -1,0 +1,56 @@
+#! evm.config: { stack_reach: 2 }
+#! evm.case: ok
+#!   calldata: u256(3)
+#!   expect: return u256(7) u256(8)
+
+# A typed store publishes the module's allocation in 0x40 before a call to a
+# recursive function whose frame holds only spills, and a later store
+# overwrites it. The frame's entry reads 0x40, so the first store is not
+# dead: without it the frame lands on the allocation.
+
+target = "evm-ethereum-osaka"
+
+func inline(never) private %spill_rec(v0.i256, v1.i256, v2.i256, v3.i256) -> i256 {
+block0:
+    v4.i1 = is_zero v0;
+    br v4 block1 block2;
+block1:
+    return v1;
+block2:
+    v5.i256 = sub v0 1.i256;
+    v6.i256 = add v1 v2;
+    v7.i256 = call %spill_rec v5 v6 v2 v3;
+    v8.i256 = add v7 v0;
+    v9.i256 = add v8 v1;
+    v10.i256 = add v9 v2;
+    v11.i256 = add v10 v3;
+    return v11;
+}
+
+func public %entry() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.*i256 = int_to_ptr 64.i256 *i256;
+    v2.*i8 = evm_malloc 32.i256;
+    v3.i256 = ptr_to_int v2 i256;
+    v4.i256 = add v3 32.i256;
+    mstore v1 v4 i256;
+    v5.i256 = mload v1 i256;
+    v6.i256 = add v5 64.i256;
+    mstore v1 v6 i256;
+    v7.*i256 = int_to_ptr v5 *i256;
+    mstore v7 7.i256 i256;
+    v8.i256 = call %spill_rec v0 1.i256 2.i256 3.i256;
+    v9.i256 = add v6 32.i256;
+    mstore v1 v9 i256;
+    v10.i256 = mload v7 i256;
+    evm_mstore 0.i256 v10;
+    evm_mstore 32.i256 8.i256;
+    evm_return 0.i256 64.i256;
+}
+
+object @Contract {
+  section runtime {
+    entry %entry;
+  }
+}

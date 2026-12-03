@@ -1,18 +1,19 @@
 ---
 source: crates/codegen/tests/evm.rs
+assertion_line: 2510
 expression: "String::from_utf8(out).unwrap()"
 input_file: test_files/evm/zk.sntn
 ---
 evm.config: stack_reach=16 vcode=true bytecode_hex=false stackify_trace=true evm_trace=false emit_observability=false opt=2
 
 object: Contract
-  section init: 2156 bytes
-  section runtime: 2145 bytes
-  total: 4301 bytes
+  section init: 2162 bytes
+  section runtime: 2151 bytes
+  total: 4313 bytes
 
 functions:
   mem: global_dyn_base=0x480 arena_base=0x440 scratch_peak_words=2 stable_chain_peak_words=0
-  smt_store_zero_table: ir_blocks=1 ir_insts=33 vcode_ops=99 fixups=0 imm_bytes=63
+  smt_store_zero_table: ir_blocks=1 ir_insts=33 vcode_ops=107 fixups=1 imm_bytes=66
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=2 abs_words_end=0
   leanimt_root_from_calldata: ir_blocks=12 ir_insts=32 vcode_ops=86 fixups=7 imm_bytes=10
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=2 abs_words_end=0
@@ -28,19 +29,19 @@ functions:
     mem: scratch_words=2 stable_words=0 stable_mode=None entry_abs_words=2 abs_words_end=2
 
 evm:
-  deploy: success reason=Return gas_used=516996 gas_refunded=0 logs=0 output=create len=2145 addr=0xbd770416a3345f91e4b34576cb804a576fa48eb1
-  case bench_lean_typical_root: calldata_len=1124 success reason=Return gas_used=29972 gas_refunded=0 logs=0 output=call len=32 tx_gas=28616 runtime_gas=1356
-  case bench_lean_typical_verify: calldata_len=1156 success reason=Return gas_used=30539 gas_refunded=0 logs=0 output=call len=32 tx_gas=29128 runtime_gas=1411
-  case bench_lean_typical_update: calldata_len=1188 success reason=Return gas_used=31421 gas_refunded=0 logs=0 output=call len=32 tx_gas=29640 runtime_gas=1781
-  case bench_lean_32_root: calldata_len=1124 success reason=Return gas_used=43792 gas_refunded=0 logs=0 output=call len=32 tx_gas=38216 runtime_gas=5576
-  case bench_lean_32_verify: calldata_len=1156 success reason=Return gas_used=44359 gas_refunded=0 logs=0 output=call len=32 tx_gas=38728 runtime_gas=5631
-  case bench_lean_32_update: calldata_len=1188 success reason=Return gas_used=46551 gas_refunded=0 logs=0 output=call len=32 tx_gas=39240 runtime_gas=7311
-  case bench_smt_typical_root: calldata_len=1124 success reason=Return gas_used=35925 gas_refunded=0 logs=0 output=call len=32 tx_gas=27932 runtime_gas=7993
-  case bench_smt_typical_verify: calldata_len=1156 success reason=Return gas_used=36492 gas_refunded=0 logs=0 output=call len=32 tx_gas=28444 runtime_gas=8048
-  case bench_smt_typical_update: calldata_len=1188 success reason=Return gas_used=39076 gas_refunded=0 logs=0 output=call len=32 tx_gas=28956 runtime_gas=10120
-  case bench_smt_all_enabled_root: calldata_len=1124 success reason=Return gas_used=43924 gas_refunded=0 logs=0 output=call len=32 tx_gas=38300 runtime_gas=5624
-  case bench_smt_all_enabled_verify: calldata_len=1156 success reason=Return gas_used=44491 gas_refunded=0 logs=0 output=call len=32 tx_gas=38812 runtime_gas=5679
-  case bench_smt_all_enabled_update: calldata_len=1188 success reason=Return gas_used=46889 gas_refunded=0 logs=0 output=call len=32 tx_gas=39324 runtime_gas=7565
+  deploy: success reason=Return gas_used=518292 gas_refunded=0 logs=0 output=create len=2151 addr=0xbd770416a3345f91e4b34576cb804a576fa48eb1
+  case bench_lean_typical_root: calldata_len=1124 success reason=Return gas_used=29984 gas_refunded=0 logs=0 output=call len=32 tx_gas=28616 runtime_gas=1368
+  case bench_lean_typical_verify: calldata_len=1156 success reason=Return gas_used=30551 gas_refunded=0 logs=0 output=call len=32 tx_gas=29128 runtime_gas=1423
+  case bench_lean_typical_update: calldata_len=1188 success reason=Return gas_used=31433 gas_refunded=0 logs=0 output=call len=32 tx_gas=29640 runtime_gas=1793
+  case bench_lean_32_root: calldata_len=1124 success reason=Return gas_used=43804 gas_refunded=0 logs=0 output=call len=32 tx_gas=38216 runtime_gas=5588
+  case bench_lean_32_verify: calldata_len=1156 success reason=Return gas_used=44371 gas_refunded=0 logs=0 output=call len=32 tx_gas=38728 runtime_gas=5643
+  case bench_lean_32_update: calldata_len=1188 success reason=Return gas_used=46563 gas_refunded=0 logs=0 output=call len=32 tx_gas=39240 runtime_gas=7323
+  case bench_smt_typical_root: calldata_len=1124 success reason=Return gas_used=35934 gas_refunded=0 logs=0 output=call len=32 tx_gas=27932 runtime_gas=8002
+  case bench_smt_typical_verify: calldata_len=1156 success reason=Return gas_used=36501 gas_refunded=0 logs=0 output=call len=32 tx_gas=28444 runtime_gas=8057
+  case bench_smt_typical_update: calldata_len=1188 success reason=Return gas_used=39085 gas_refunded=0 logs=0 output=call len=32 tx_gas=28956 runtime_gas=10129
+  case bench_smt_all_enabled_root: calldata_len=1124 success reason=Return gas_used=43936 gas_refunded=0 logs=0 output=call len=32 tx_gas=38300 runtime_gas=5636
+  case bench_smt_all_enabled_verify: calldata_len=1156 success reason=Return gas_used=44503 gas_refunded=0 logs=0 output=call len=32 tx_gas=38812 runtime_gas=5691
+  case bench_smt_all_enabled_update: calldata_len=1188 success reason=Return gas_used=46901 gas_refunded=0 logs=0 output=call len=32 tx_gas=39324 runtime_gas=7577
 
 
 --------------- DEBUG ---------------
@@ -1306,6 +1307,14 @@ evm:
 // func private %smt_store_zero_table()
 smt_store_zero_table:
   block0:
+    JUMPDEST
+    PUSH1 0x40 (64)
+    MLOAD
+    PUSH1 `pc + (5)`
+    JUMPI
+    PUSH2 0x480 (1152)
+    PUSH1 0x40 (64)
+    MSTORE
     JUMPDEST
     PUSH0  // evm_mstore 64.i256 0.i256;
     PUSH1 0x40 (64)

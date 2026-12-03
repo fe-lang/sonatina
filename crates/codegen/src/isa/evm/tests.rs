@@ -2941,6 +2941,9 @@ block0:
             .values()
             .copied()
             .collect();
+        // The module shares the free pointer, which never drops below what
+        // the section entry starts it at.
+        let expected = expected.max(placement.section_entry_free_ptr);
         assert_eq!(floors, [expected], "{body}");
     }
 }
@@ -2949,12 +2952,21 @@ block0:
 fn section_entry_initializes_free_ptr_only_when_unobserved_and_entered_once() {
     for (name, access, caller, included, initialized) in [
         ("plain", "", "", false, true),
+        // A module that reads the slot by a literal address shares the free
+        // pointer, which the entry then always initializes.
         (
             "slot_read",
             "v1.i256 = mload 64.i256 i256;\n    evm_sstore 0.i256 v1;",
             "",
             false,
+            true,
+        ),
+        (
+            "slot_read_loop_header",
+            "v1.i256 = mload 64.i256 i256;\n    evm_sstore 0.i256 v1;\n    v2.i1 = eq v1 0.i256;\n    br v2 block0 block1;\nblock1:",
+            "",
             false,
+            true,
         ),
         (
             "msize",
@@ -3019,6 +3031,11 @@ block0:
             initialized,
             "{name}"
         );
+        assert_eq!(
+            placement.section_entry_reentered,
+            included || name.ends_with("loop_header") || name == "called",
+            "{name}"
+        );
         // The probe's malloc needs no clamp exactly when the entry stores the floor.
         assert_eq!(floors, [placement.section_entry_free_ptr], "{name}");
     }
@@ -3028,8 +3045,8 @@ block0:
 fn section_entry_malloc_base_is_constant_only_when_entered_once() {
     for (name, access, caller, included, exact) in [
         ("plain", "", "", false, true),
-        // The slot read keeps the entry from storing a free pointer, so the
-        // base is the zero memory starts with, clamped to the minimum.
+        // The slot read shares the free pointer, so the entry stores it and
+        // the base is what it stores.
         (
             "slot_read",
             "v3.i256 = mload 64.i256 i256;\n    evm_sstore 0.i256 v3;",

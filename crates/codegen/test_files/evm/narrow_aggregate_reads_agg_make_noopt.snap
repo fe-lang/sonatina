@@ -6,12 +6,12 @@ input_file: test_files/evm/narrow_aggregate_reads_agg_make_noopt.sntn
 evm.config: stack_reach=16 vcode=false bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false
 
 object: Contract
-  section runtime: 306 bytes
-  total: 306 bytes
+  section runtime: 313 bytes
+  total: 313 bytes
 
 functions:
   mem: global_dyn_base=0x11e0 arena_base=0x1020 scratch_peak_words=3 stable_chain_peak_words=11
-  entry: ir_blocks=1 ir_insts=18 vcode_ops=73 fixups=16 imm_bytes=7
+  entry: ir_blocks=1 ir_insts=18 vcode_ops=76 fixups=16 imm_bytes=9
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=3 abs_words_end=0
   store_make: ir_blocks=1 ir_insts=3 vcode_ops=8 fixups=0 imm_bytes=2
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=3 abs_words_end=0
@@ -27,4 +27,4 @@ functions:
     mem: scratch_words=3 stable_words=0 stable_mode=None entry_abs_words=3 abs_words_end=3
 
 evm:
-  case dirty: calldata_len=96 success reason=Return gas_used=44842 gas_refunded=0 logs=0 output=call len=128 tx_gas=21420 runtime_gas=23422
+  case dirty: calldata_len=96 success reason=Return gas_used=44851 gas_refunded=0 logs=0 output=call len=128 tx_gas=21420 runtime_gas=23431
