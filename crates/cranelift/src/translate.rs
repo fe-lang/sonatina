@@ -69,6 +69,47 @@ use self::{
 
 /// The host allocator, which dynamic allocations call.
 const HOST_ALLOCATOR: &str = "malloc";
+/// Native runtime hooks synthesized by the Cranelift backend when referenced.
+const NATIVE_FRAME_POINTER_HOOK: &str = "__fe_native_frame_pointer";
+const NATIVE_SYMTAB_ENTRIES_HOOK: &str = "__fe_native_symtab_entries";
+const NATIVE_SYMTAB_LEN_HOOK: &str = "__fe_native_symtab_len";
+const NATIVE_SYMTAB_NAMES_HOOK: &str = "__fe_native_symtab_names";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NativeRuntimeHook {
+    FramePointer,
+    SymtabEntries,
+    SymtabLen,
+    SymtabNames,
+}
+
+impl NativeRuntimeHook {
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            NATIVE_FRAME_POINTER_HOOK => Some(Self::FramePointer),
+            NATIVE_SYMTAB_ENTRIES_HOOK => Some(Self::SymtabEntries),
+            NATIVE_SYMTAB_LEN_HOOK => Some(Self::SymtabLen),
+            NATIVE_SYMTAB_NAMES_HOOK => Some(Self::SymtabNames),
+            _ => None,
+        }
+    }
+
+    fn symbol(self) -> &'static str {
+        match self {
+            Self::FramePointer => NATIVE_FRAME_POINTER_HOOK,
+            Self::SymtabEntries => NATIVE_SYMTAB_ENTRIES_HOOK,
+            Self::SymtabLen => NATIVE_SYMTAB_LEN_HOOK,
+            Self::SymtabNames => NATIVE_SYMTAB_NAMES_HOOK,
+        }
+    }
+
+    fn is_symtab(self) -> bool {
+        matches!(
+            self,
+            Self::SymtabEntries | Self::SymtabLen | Self::SymtabNames
+        )
+    }
+}
 
 /// The flags of a load that Sonatina IR performs. Sonatina IR defines no
 /// trapping memory access and nothing handles memory faults, so no load traps.
@@ -95,7 +136,13 @@ impl ObjectSymbols {
         let mut occupied = clif::LibCall::all_libcalls()
             .iter()
             .map(|&libcall| libcall_names(libcall))
-            .chain([HOST_ALLOCATOR.to_string()])
+            .chain([
+                HOST_ALLOCATOR.to_string(),
+                NATIVE_FRAME_POINTER_HOOK.to_string(),
+                NATIVE_SYMTAB_ENTRIES_HOOK.to_string(),
+                NATIVE_SYMTAB_LEN_HOOK.to_string(),
+                NATIVE_SYMTAB_NAMES_HOOK.to_string(),
+            ])
             .collect::<HashSet<_>>();
         let mut names = occupied.clone();
         for func_ref in module.funcs() {
@@ -138,6 +185,7 @@ pub(super) fn translate_module(
     let data_ids = define_globals(&module.ctx, &mut symbols, clif_module)?;
 
     let funcs = module.funcs();
+    let referenced_funcs = collect_referenced_funcs(module);
     let mut divider = Divider::default();
     let mut black_box = BlackBoxBarrier::default();
     let tail_calls = TailCalls::new(module);
@@ -276,18 +324,37 @@ pub(super) fn translate_module(
             ))
         };
     let mut func_ids = HashMap::new();
+    let mut synthesized_hooks = Vec::new();
     for &func_ref in &funcs {
         if duplicates.contains_key(&func_ref) {
             continue;
         }
         let name = module.ctx.func_sig(func_ref, |sig| sig.name().to_string());
-        let linkage = translate_linkage(module.ctx.func_linkage(func_ref));
+        let hook = if module.ctx.func_linkage(func_ref).is_external() {
+            NativeRuntimeHook::from_name(&name)
+        } else {
+            None
+        };
+        let (linkage, decl_name) = if let Some(hook) = hook {
+            if !referenced_funcs.contains(&func_ref) {
+                continue;
+            }
+            if module.ctx.triple == TargetTriple::SP1 {
+                return Err(format!(
+                    "native runtime hook {} is unavailable on SP1",
+                    hook.symbol()
+                ));
+            }
+            validate_native_hook_signature(module, func_ref, hook)?;
+            synthesized_hooks.push((hook, func_ref));
+            (Linkage::Local, name.clone())
+        } else {
+            let linkage = translate_linkage(module.ctx.func_linkage(func_ref));
+            let decl_name = symbols.symbol(&name, linkage);
+            (linkage, decl_name)
+        };
         let func_id = clif_module
-            .declare_function(
-                &symbols.symbol(&name, linkage),
-                linkage,
-                &signatures[&func_ref],
-            )
+            .declare_function(&decl_name, linkage, &signatures[&func_ref])
             .map_err(|e| format!("failed to declare function {name}: {e}"))?;
         func_ids.insert(func_ref, func_id);
     }
@@ -302,22 +369,24 @@ pub(super) fn translate_module(
         clif_module,
     )?;
 
+    let emit_symtab = synthesized_hooks.iter().any(|(hook, _)| hook.is_symtab());
+    let mut symtab_functions = Vec::new();
     let mut defined_func_map = HashMap::new();
     for (name, definition, mut ctx) in definitions {
-        let func_id = match definition {
+        let (func_id, sym_name) = match definition {
             Definition::Function(func_ref) => {
+                let symbol = module.ctx.func_sig(func_ref, |sig| sig.name().to_string());
                 // A tail-convention function has no platform ABI to call
                 // its address with.
                 if !tail_calls.uses_tail_convention(func_ref) {
-                    let symbol = module.ctx.func_sig(func_ref, |sig| sig.name().to_string());
-                    defined_func_map.insert(symbol, func_ids[&func_ref]);
+                    defined_func_map.insert(symbol.clone(), func_ids[&func_ref]);
                 }
                 if duplicates.contains_key(&func_ref) {
                     continue;
                 }
-                func_ids[&func_ref]
+                (func_ids[&func_ref], Some(symbol))
             }
-            Definition::Helper(func_id) => func_id,
+            Definition::Helper(func_id) => (func_id, None),
         };
         let callees: Vec<_> = ctx
             .func
@@ -336,6 +405,9 @@ pub(super) fn translate_module(
         let code = ctx
             .compiled_code()
             .ok_or_else(|| format!("cranelift compiled no code for {name}"))?;
+        if emit_symtab && let Some(sym_name) = sym_name {
+            symtab_functions.push((func_id, sym_name, code.code_buffer().len()));
+        }
         let relocs: Vec<_> = code
             .buffer
             .relocs()
@@ -355,6 +427,16 @@ pub(super) fn translate_module(
                 &relocs,
             )
             .map_err(|error| format!("failed to define {name}: {error}"))?;
+    }
+
+    if !synthesized_hooks.is_empty() {
+        define_native_runtime_hooks(
+            &synthesized_hooks,
+            &symtab_functions,
+            &func_ids,
+            &signatures,
+            clif_module,
+        )?;
     }
 
     Ok(defined_func_map)
@@ -396,7 +478,182 @@ fn callee_name(callee: FuncRef) -> clif::UserExternalName {
     clif::UserExternalName::new(FUNC_NAMESPACE, callee.as_u32())
 }
 
-/// The table of function addresses `entries`, declared once per module and
+fn collect_referenced_funcs(module: &Module) -> HashSet<FuncRef> {
+    let mut referenced = HashSet::new();
+    let inst_set = native_inst_set();
+    for func_ref in module.funcs() {
+        if module.ctx.func_linkage(func_ref).is_external() {
+            continue;
+        }
+        module.func_store.try_view(func_ref, |function| {
+            if function.layout.entry_block().is_none() {
+                return;
+            }
+            let mut cfg = ControlFlowGraph::default();
+            cfg.compute(function);
+            for block in cfg.post_order() {
+                for inst in function.layout.iter_inst(block) {
+                    if let NativeInstKind::Call(call) =
+                        inst_set.resolve_inst(function.dfg.inst(inst))
+                    {
+                        referenced.insert(*call.callee());
+                    }
+                }
+            }
+        });
+    }
+    referenced
+}
+
+fn validate_native_hook_signature(
+    module: &Module,
+    func_ref: FuncRef,
+    hook: NativeRuntimeHook,
+) -> Result<(), String> {
+    module.ctx.func_sig(func_ref, |sig| {
+        if !sig.args().is_empty() || sig.is_variadic() {
+            return Err(format!(
+                "native runtime hook {} must take no arguments",
+                hook.symbol()
+            ));
+        }
+        let valid_ret = match hook {
+            NativeRuntimeHook::FramePointer
+            | NativeRuntimeHook::SymtabEntries
+            | NativeRuntimeHook::SymtabNames => {
+                matches!(
+                    sig.ret_tys(),
+                    [ty] if ty.is_pointer(&module.ctx) || *ty == module.ctx.type_layout.pointer_repl()
+                )
+            }
+            NativeRuntimeHook::SymtabLen => matches!(sig.ret_tys(), [Type::I64]),
+        };
+        if !valid_ret {
+            return Err(format!(
+                "native runtime hook {} has invalid return type {:?}",
+                hook.symbol(),
+                sig.ret_tys()
+            ));
+        }
+        Ok(())
+    })
+}
+
+fn define_native_runtime_hooks(
+    hooks: &[(NativeRuntimeHook, FuncRef)],
+    symtab_functions: &[(FuncId, String, usize)],
+    func_ids: &HashMap<FuncRef, FuncId>,
+    signatures: &HashMap<FuncRef, clif::Signature>,
+    clif_module: &mut impl ClifModule,
+) -> Result<(), String> {
+    const SYMTAB_ENTRY_SIZE: usize = 16;
+
+    let pointer_type = clif_module.target_config().pointer_type();
+    let emit_symtab = hooks.iter().any(|(hook, _)| hook.is_symtab());
+    if emit_symtab && pointer_type != clif::types::I64 {
+        return Err(format!(
+            "native symtab requires 64-bit pointers, got {pointer_type}"
+        ));
+    }
+    let (entries_data, names_data) = if emit_symtab {
+        let mut names_blob = Vec::new();
+        let mut entry_records = Vec::with_capacity(symtab_functions.len());
+        for (func_id, name, code_len) in symtab_functions {
+            let name_off = u32::try_from(names_blob.len())
+                .map_err(|_| "native symtab names exceed 4 GiB".to_string())?;
+            names_blob.extend_from_slice(name.as_bytes());
+            names_blob.push(0);
+            let size = u32::try_from(*code_len)
+                .map_err(|_| format!("function {name} exceeds 4 GiB ({code_len} bytes)"))?;
+            entry_records.push((*func_id, size, name_off));
+        }
+        if names_blob.is_empty() {
+            names_blob.push(0);
+        }
+
+        let names_data = clif_module
+            .declare_anonymous_data(false, false)
+            .map_err(|error| format!("failed to declare native symtab names: {error}"))?;
+        let mut names_desc = DataDescription::new();
+        names_desc.define(names_blob.into_boxed_slice());
+        names_desc.set_align(1);
+        clif_module
+            .define_data(names_data, &names_desc)
+            .map_err(|error| format!("failed to define native symtab names: {error}"))?;
+
+        let entries_data = clif_module
+            .declare_anonymous_data(false, false)
+            .map_err(|error| format!("failed to declare native symtab entries: {error}"))?;
+        let mut entries_bytes = vec![0u8; entry_records.len() * SYMTAB_ENTRY_SIZE];
+        for (index, &(_, size, name_off)) in entry_records.iter().enumerate() {
+            let base = index * SYMTAB_ENTRY_SIZE;
+            entries_bytes[base + 8..base + 12].copy_from_slice(&size.to_le_bytes());
+            entries_bytes[base + 12..base + 16].copy_from_slice(&name_off.to_le_bytes());
+        }
+        let mut entries_desc = DataDescription::new();
+        entries_desc.define(entries_bytes.into_boxed_slice());
+        entries_desc.set_align(8);
+        for (index, &(func_id, _, _)) in entry_records.iter().enumerate() {
+            let func_in_data = clif_module.declare_func_in_data(func_id, &mut entries_desc);
+            entries_desc.write_function_addr((index * SYMTAB_ENTRY_SIZE) as u32, func_in_data);
+        }
+        clif_module
+            .define_data(entries_data, &entries_desc)
+            .map_err(|error| format!("failed to define native symtab entries: {error}"))?;
+        (Some(entries_data), Some(names_data))
+    } else {
+        (None, None)
+    };
+
+    for &(hook, func_ref) in hooks {
+        let func_id = func_ids[&func_ref];
+        let mut ctx = clif_module.make_context();
+        ctx.func.signature = signatures[&func_ref].clone();
+        ctx.func.name = clif::UserFuncName::user(0, func_id.as_u32());
+        let mut builder_ctx = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut ctx.func, &mut builder_ctx);
+        let entry = builder.create_block();
+        builder.switch_to_block(entry);
+        builder.seal_block(entry);
+        let value = match hook {
+            NativeRuntimeHook::FramePointer => {
+                let fp = builder.ins().get_frame_pointer(pointer_type);
+                builder
+                    .ins()
+                    .load(pointer_type, MemFlagsData::trusted(), fp, 0)
+            }
+            NativeRuntimeHook::SymtabEntries => {
+                let data = clif_module.declare_data_in_func(
+                    entries_data.expect("symtab entries defined"),
+                    builder.func,
+                );
+                builder.ins().symbol_value(pointer_type, data)
+            }
+            NativeRuntimeHook::SymtabNames => {
+                let data = clif_module
+                    .declare_data_in_func(names_data.expect("symtab names defined"), builder.func);
+                builder.ins().symbol_value(pointer_type, data)
+            }
+            NativeRuntimeHook::SymtabLen => builder
+                .ins()
+                .iconst(clif::types::I64, symtab_functions.len() as i64),
+        };
+        builder.ins().return_(&[value]);
+        builder.finalize(clif_module.target_config());
+        clif_module
+            .define_function(func_id, &mut ctx)
+            .map_err(|error| {
+                format!(
+                    "failed to define native runtime hook {}: {error}",
+                    hook.symbol()
+                )
+            })?;
+    }
+
+    Ok(())
+}
+
+/// The table of function addresses `entries`, defined once per module and
 /// defined, by `define_function_tables`, once the functions have symbols.
 fn function_table(
     entries: Vec<FuncRef>,

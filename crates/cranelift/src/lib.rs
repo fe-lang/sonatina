@@ -76,11 +76,20 @@ impl CraneliftObjectBackend {
     fn flag_builder(
         options: &BackendOptions,
         is_pic: bool,
+        preserve_frame_pointers: bool,
     ) -> Result<settings::Builder, CraneliftError> {
         let mut builder = settings::builder();
         for (name, value) in [
             ("opt_level", cranelift_opt_level(options.opt_level)),
             ("is_pic", if is_pic { "true" } else { "false" }),
+            (
+                "preserve_frame_pointers",
+                if preserve_frame_pointers {
+                    "true"
+                } else {
+                    "false"
+                },
+            ),
             // The native ABI passes i128 scalars directly. Cranelift's x86_64
             // calling conventions require LLVM ABI extensions for these values.
             ("enable_llvm_abi_extensions", "true"),
@@ -116,7 +125,7 @@ impl CraneliftObjectBackend {
             return sp1::build_isa(options);
         }
         ensure_host_native_target(triple)?;
-        let flags = settings::Flags::new(Self::flag_builder(options, true)?);
+        let flags = settings::Flags::new(Self::flag_builder(options, true, true)?);
 
         #[cfg(target_os = "macos")]
         {
@@ -199,7 +208,8 @@ impl Backend for CraneliftJitBackend {
         legalize_module(&module).map_err(|error| vec![CraneliftError::Translation(error)])?;
 
         let flags = settings::Flags::new(
-            CraneliftObjectBackend::flag_builder(options, false).map_err(|error| vec![error])?,
+            CraneliftObjectBackend::flag_builder(options, false, true)
+                .map_err(|error| vec![error])?,
         );
         let isa = build_native_isa(flags).map_err(|error| vec![error])?;
         let builder = JITBuilder::with_isa(isa, cranelift_module::default_libcall_names());
@@ -319,7 +329,10 @@ mod tests {
         optim::Pipeline,
     };
 
-    use super::{CraneliftObjectBackend, cranelift_opt_level};
+    use super::{
+        Architecture, CraneliftObjectBackend, OperatingSystem, TargetTriple, Vendor,
+        cranelift_opt_level,
+    };
 
     #[test]
     fn native_backends_use_native_pipelines() {
@@ -347,10 +360,35 @@ mod tests {
         for opt_level in [OptLevel::O0, OptLevel::O2] {
             for is_pic in [false, true] {
                 let flags = Flags::new(
-                    CraneliftObjectBackend::flag_builder(&BackendOptions { opt_level }, is_pic)
-                        .unwrap(),
+                    CraneliftObjectBackend::flag_builder(
+                        &BackendOptions { opt_level },
+                        is_pic,
+                        true,
+                    )
+                    .unwrap(),
                 );
                 assert!(flags.enable_llvm_abi_extensions());
+                assert!(flags.preserve_frame_pointers());
+            }
+        }
+    }
+
+    #[test]
+    fn host_isa_preserves_frame_pointers_while_sp1_does_not() {
+        let host = if cfg!(target_arch = "x86_64") {
+            Architecture::X86_64
+        } else {
+            Architecture::Aarch64
+        };
+        let triple = TargetTriple::new(host, Vendor::Unknown, OperatingSystem::Native);
+        for opt_level in [OptLevel::O0, OptLevel::O2] {
+            let isa =
+                CraneliftObjectBackend::build_isa(triple, &BackendOptions { opt_level }).unwrap();
+            assert!(isa.flags().preserve_frame_pointers(), "{opt_level:?}");
+            #[cfg(feature = "sp1")]
+            {
+                let sp1_isa = super::sp1::build_isa(&BackendOptions { opt_level }).unwrap();
+                assert!(!sp1_isa.flags().preserve_frame_pointers(), "{opt_level:?}");
             }
         }
     }
@@ -359,7 +397,8 @@ mod tests {
     fn cranelift_verifier_runs_with_debug_assertions() {
         for opt_level in [OptLevel::O0, OptLevel::O2] {
             let flags = Flags::new(
-                CraneliftObjectBackend::flag_builder(&BackendOptions { opt_level }, true).unwrap(),
+                CraneliftObjectBackend::flag_builder(&BackendOptions { opt_level }, true, true)
+                    .unwrap(),
             );
             assert_eq!(flags.enable_verifier(), cfg!(debug_assertions));
         }

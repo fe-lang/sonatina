@@ -9,7 +9,7 @@ use sonatina_codegen::backend::BackendOptions;
 use super::{CraneliftError, CraneliftObjectBackend};
 
 pub(super) fn build_isa(options: &BackendOptions) -> Result<Arc<dyn TargetIsa>, CraneliftError> {
-    let mut flags = CraneliftObjectBackend::flag_builder(options, false)?;
+    let mut flags = CraneliftObjectBackend::flag_builder(options, false, false)?;
     for (name, value) in [("use_colocated_libcalls", "true"), ("unwind_info", "false")] {
         flags
             .set(name, value)

@@ -2015,3 +2015,151 @@ block0:
         &["call_a_again", "print_again"],
     );
 }
+
+#[test]
+fn native_hooks_are_omitted_when_unreferenced() {
+    let bytes = compile_object_at(
+        r#"
+declare external %__fe_native_frame_pointer() -> *i8;
+declare external %__fe_native_symtab_entries() -> *i8;
+declare external %__fe_native_symtab_len() -> i64;
+declare external %__fe_native_symtab_names() -> *i8;
+
+func public %main() -> i64 {
+block0:
+    return 42.i64;
+}
+"#,
+        OptLevel::O0,
+    );
+    let object = object::File::parse(bytes.as_slice()).unwrap();
+    for hook in [
+        "__fe_native_frame_pointer",
+        "__fe_native_symtab_entries",
+        "__fe_native_symtab_len",
+        "__fe_native_symtab_names",
+    ] {
+        assert!(!imports(&bytes, hook), "unexpected import {hook}");
+        assert!(
+            !object
+                .symbols()
+                .any(|sym| sym.name().is_ok_and(|name| name.contains(hook))),
+            "unexpected symbol {hook}"
+        );
+    }
+    assert!(
+        !object
+            .sections()
+            .any(|sec| sec.relocations().next().is_some()),
+        "unreferenced native hooks should emit no relocations"
+    );
+}
+
+#[test]
+fn native_hooks_emit_local_symtab_and_fp_when_referenced() {
+    let bytes = compile_object_at(
+        r#"
+declare external %__fe_native_frame_pointer() -> *i8;
+declare external %__fe_native_symtab_entries() -> *i8;
+declare external %__fe_native_symtab_len() -> i64;
+declare external %__fe_native_symtab_names() -> *i8;
+
+func inline(never) private %helper() -> i64 {
+block0:
+    v0.*i8 = call %__fe_native_frame_pointer;
+    v1.*i8 = call %__fe_native_symtab_entries;
+    v2.i64 = call %__fe_native_symtab_len;
+    v3.*i8 = call %__fe_native_symtab_names;
+    v4.i64 = ptr_to_int v0 i64;
+    v5.i64 = ptr_to_int v1 i64;
+    v6.i64 = ptr_to_int v3 i64;
+    v7.i64 = add v2 v4;
+    v8.i64 = add v5 v6;
+    v9.i64 = add v7 v8;
+    return v9;
+}
+
+func public %main() -> i64 {
+block0:
+    v0.i64 = call %helper;
+    return v0;
+}
+"#,
+        OptLevel::O0,
+    );
+    let object = object::File::parse(bytes.as_slice()).unwrap();
+    for hook in [
+        "__fe_native_frame_pointer",
+        "__fe_native_symtab_entries",
+        "__fe_native_symtab_len",
+        "__fe_native_symtab_names",
+    ] {
+        assert!(!imports(&bytes, hook), "hook {hook} should not be imported");
+        let sym = object
+            .symbols()
+            .find(|sym| {
+                sym.name()
+                    .is_ok_and(|name| name.trim_start_matches('_') == hook.trim_start_matches('_'))
+            })
+            .unwrap_or_else(|| panic!("missing synthesized local symbol {hook}"));
+        assert!(!sym.is_undefined(), "{hook} should be defined");
+        assert!(!sym.is_global(), "{hook} should have local linkage");
+    }
+    let has_rodata_names = object.sections().any(|section| {
+        section
+            .data()
+            .is_ok_and(|data| data.windows(b"helper\0".len()).any(|w| w == b"helper\0"))
+    });
+    assert!(has_rodata_names, "symtab names blob missing 'helper'");
+}
+
+#[test]
+fn native_hooks_in_unreachable_blocks_are_omitted_at_o0() {
+    let bytes = compile_object_at(
+        r#"
+declare external %__fe_native_frame_pointer() -> *i8;
+declare external %__fe_native_symtab_entries() -> *i8;
+declare external %__fe_native_symtab_len() -> i64;
+declare external %__fe_native_symtab_names() -> *i8;
+
+func public %main() -> i64 {
+block0:
+    return 42.i64;
+block1:
+    v0.*i8 = call %__fe_native_frame_pointer;
+    v1.*i8 = call %__fe_native_symtab_entries;
+    v2.i64 = call %__fe_native_symtab_len;
+    v3.*i8 = call %__fe_native_symtab_names;
+    v4.i64 = ptr_to_int v0 i64;
+    v5.i64 = ptr_to_int v1 i64;
+    v6.i64 = ptr_to_int v3 i64;
+    v7.i64 = add v2 v4;
+    v8.i64 = add v5 v6;
+    v9.i64 = add v7 v8;
+    return v9;
+}
+"#,
+        OptLevel::O0,
+    );
+    let object = object::File::parse(bytes.as_slice()).unwrap();
+    for hook in [
+        "__fe_native_frame_pointer",
+        "__fe_native_symtab_entries",
+        "__fe_native_symtab_len",
+        "__fe_native_symtab_names",
+    ] {
+        assert!(!imports(&bytes, hook), "unexpected import {hook}");
+        assert!(
+            !object
+                .symbols()
+                .any(|sym| sym.name().is_ok_and(|name| name.contains(hook))),
+            "unexpected symbol {hook}"
+        );
+    }
+    assert!(
+        !object
+            .sections()
+            .any(|sec| sec.relocations().next().is_some()),
+        "unreachable native hooks should emit no relocations"
+    );
+}
