@@ -23,6 +23,10 @@ pub enum ObjectBuilderError {
         section: SectionName,
         symbol: EmbedSymbol,
     },
+    MultipleTrailers {
+        object: ObjectName,
+        section: SectionName,
+    },
 }
 
 impl std::fmt::Display for ObjectBuilderError {
@@ -52,6 +56,12 @@ impl std::fmt::Display for ObjectBuilderError {
                 f,
                 "duplicate embed symbol &{} in section @{}::{}",
                 symbol.0.as_str(),
+                object.0.as_str(),
+                section.0.as_str()
+            ),
+            Self::MultipleTrailers { object, section } => write!(
+                f,
+                "multiple trailer directives in section @{}::{}",
                 object.0.as_str(),
                 section.0.as_str()
             ),
@@ -186,6 +196,13 @@ impl SectionBuilder {
         self
     }
 
+    /// Place the bytes of `gv` at the end of the section; see
+    /// [`Directive::Trailer`].
+    pub fn trailer(&mut self, gv: GlobalVariableRef) -> &mut Self {
+        self.directives.push(Directive::Trailer(gv));
+        self
+    }
+
     pub fn embed(&mut self, source: SectionRef, as_symbol: impl Into<EmbedSymbol>) -> &mut Self {
         self.directives.push(Directive::Embed(Embed {
             source,
@@ -219,11 +236,13 @@ impl SectionBuilder {
 
     fn validate(&self, object: &ObjectName) -> Result<(), ObjectBuilderError> {
         let mut entry_count = 0usize;
+        let mut trailer_count = 0usize;
         let mut embed_symbols: FxHashSet<EmbedSymbol> = FxHashSet::default();
 
         for directive in &self.directives {
             match directive {
                 Directive::Entry(_) => entry_count += 1,
+                Directive::Trailer(_) => trailer_count += 1,
                 Directive::Embed(embed) if !embed_symbols.insert(embed.as_symbol.clone()) => {
                     return Err(ObjectBuilderError::DuplicateEmbedSymbol {
                         object: object.clone(),
@@ -243,6 +262,12 @@ impl SectionBuilder {
         }
         if entry_count > 1 {
             return Err(ObjectBuilderError::MultipleEntries {
+                object: object.clone(),
+                section: self.name.clone(),
+            });
+        }
+        if trailer_count > 1 {
+            return Err(ObjectBuilderError::MultipleTrailers {
                 object: object.clone(),
                 section: self.name.clone(),
             });
@@ -287,6 +312,29 @@ mod tests {
         obj.clone().declare(&mut mb).unwrap();
         let stored = mb.lookup_object("Contract").unwrap();
         assert_eq!(stored.sections.len(), 2);
+    }
+
+    #[test]
+    fn rejects_multiple_trailers() {
+        let mb = test_module_builder();
+        let runtime = mb
+            .declare_function(Signature::new_unit("runtime", Linkage::Public, &[]))
+            .unwrap();
+        let gv = mb.declare_gv(GlobalVariableData::constant(
+            "meta".to_string(),
+            Type::I32,
+            Linkage::Public,
+            GvInitializer::make_imm(0i32),
+        ));
+
+        let mut obj = ObjectBuilder::new("Contract");
+        obj.section("runtime")
+            .entry(runtime)
+            .trailer(gv)
+            .trailer(gv);
+
+        let err = obj.finish().unwrap_err();
+        assert!(matches!(err, ObjectBuilderError::MultipleTrailers { .. }));
     }
 
     #[test]

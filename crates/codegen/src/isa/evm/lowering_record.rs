@@ -37,6 +37,7 @@ pub(crate) fn record_section_lowering(
     prepared: &EvmPreparedSection,
     layout: &ObjectLayout<OpCode>,
     symtab: &FxHashMap<SymbolId, SymbolDef>,
+    trailer: &[u8],
 ) -> Option<SectionLowering> {
     let lowering = prepared.lowering()?;
     let module = prepared.module();
@@ -255,6 +256,7 @@ pub(crate) fn record_section_lowering(
         source_ir: lowering.source_ir.clone(),
         machine_ir: functions_text(module, prepared.funcs()),
         code_size: layout.code_end(),
+        trailer_bytes: u32::try_from(trailer.len()).ok()?,
         arena_base: prepared.section_plan().arena_base,
         dyn_base: prepared.section_plan().dyn_base,
         entry_free_ptr: lowering.entry_free_ptr,

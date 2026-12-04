@@ -242,6 +242,9 @@ pub(super) fn collect_module_invariants(
             }
 
             let mut entry_count = 0usize;
+            let mut trailer_count = 0usize;
+            let mut trailers = Vec::new();
+            let mut data_globals = FxHashSet::default();
             let mut entry = None;
             let mut include_funcs = Vec::new();
             let mut include_set = FxHashSet::default();
@@ -333,14 +336,22 @@ pub(super) fn collect_module_invariants(
                             include_funcs.push(*func);
                         }
                     }
-                    Directive::Data(gv) => {
+                    Directive::Data(gv) | Directive::Trailer(gv) => {
+                        let kind = if matches!(directive, Directive::Trailer(_)) {
+                            trailer_count += 1;
+                            trailers.push(*gv);
+                            "trailer"
+                        } else {
+                            data_globals.insert(*gv);
+                            "data"
+                        };
                         let Some(gv_data) =
                             module.ctx.with_gv_store(|store| store.get(*gv).cloned())
                         else {
                             report.push(
                                 Diagnostic::error(
                                     DiagnosticCode::InvalidGlobalRef,
-                                    "object data directive references unknown global",
+                                    format!("object {kind} directive references unknown global"),
                                     Location::Object {
                                         name: object_name.clone(),
                                         section: Some(section_name.clone()),
@@ -361,7 +372,9 @@ pub(super) fn collect_module_invariants(
                             report.push(
                                 Diagnostic::error(
                                     DiagnosticCode::StructuralInvariantViolation,
-                                    "object data directive references non-encodable global data",
+                                    format!(
+                                        "object {kind} directive references non-encodable global data"
+                                    ),
                                     Location::Object {
                                         name: object_name.clone(),
                                         section: Some(section_name.clone()),
@@ -477,10 +490,49 @@ pub(super) fn collect_module_invariants(
                     cfg.max_diagnostics,
                 );
             }
+            if trailer_count > 1 {
+                report.push(
+                    Diagnostic::error(
+                        DiagnosticCode::StructuralInvariantViolation,
+                        "section has multiple trailer directives",
+                        Location::Object {
+                            name: object_name.clone(),
+                            section: Some(section_name.clone()),
+                        },
+                    ),
+                    cfg.max_diagnostics,
+                );
+            }
 
-            if let Some(entry_func) = entry {
-                let used_embed_symbols =
-                    collect_section_used_embed_symbols(module, entry_func, &include_funcs);
+            // The trailer's bytes have no address in the section, so code
+            // that addressed the global would place them a second time, as
+            // data.
+            let used = entry
+                .map(|entry_func| collect_section_used_symbols(module, entry_func, &include_funcs));
+            for &gv in &trailers {
+                let addressed = data_globals.contains(&gv)
+                    || used.as_ref().is_some_and(|used| used.globals.contains(&gv));
+                if addressed {
+                    report.push(
+                        Diagnostic::error(
+                            DiagnosticCode::StructuralInvariantViolation,
+                            "section addresses the global of its trailer",
+                            Location::Object {
+                                name: object_name.clone(),
+                                section: Some(section_name.clone()),
+                            },
+                        )
+                        .with_note(
+                            "a trailer's bytes have no address in the section; place a copy \
+                             of them as data instead",
+                        ),
+                        cfg.max_diagnostics,
+                    );
+                }
+            }
+
+            if let Some(used) = used {
+                let used_embed_symbols = used.embed_symbols;
                 let mut missing_symbols: Vec<_> = used_embed_symbols
                     .into_iter()
                     .filter(|symbol| !local_embed_symbols.contains(symbol))
@@ -927,14 +979,23 @@ fn validate_data_initializer_shape(
     }
 }
 
-fn collect_section_used_embed_symbols(
+/// The symbols the code of a section refers to.
+struct UsedSymbols {
+    embed_symbols: FxHashSet<String>,
+    globals: FxHashSet<GlobalVariableRef>,
+}
+
+fn collect_section_used_symbols(
     module: &Module,
     entry: FuncRef,
     includes: &[FuncRef],
-) -> FxHashSet<String> {
+) -> UsedSymbols {
     let mut seen_funcs = FxHashSet::default();
     let mut worklist = VecDeque::new();
-    let mut used_embed_symbols = FxHashSet::default();
+    let mut used = UsedSymbols {
+        embed_symbols: FxHashSet::default(),
+        globals: FxHashSet::default(),
+    };
 
     for func in std::iter::once(entry).chain(includes.iter().copied()) {
         if seen_funcs.insert(func) {
@@ -967,7 +1028,7 @@ fn collect_section_used_embed_symbols(
                             sym.sym(),
                             &mut seen_funcs,
                             &mut worklist,
-                            &mut used_embed_symbols,
+                            &mut used,
                         );
                     }
                     if let Some(sym) = downcast::<&data::SymSize>(inst_set, inst) {
@@ -976,7 +1037,7 @@ fn collect_section_used_embed_symbols(
                             sym.sym(),
                             &mut seen_funcs,
                             &mut worklist,
-                            &mut used_embed_symbols,
+                            &mut used,
                         );
                     }
                 }
@@ -984,7 +1045,7 @@ fn collect_section_used_embed_symbols(
         });
     }
 
-    used_embed_symbols
+    used
 }
 
 fn record_symbol_membership(
@@ -992,7 +1053,7 @@ fn record_symbol_membership(
     sym: &SymbolRef,
     seen_funcs: &mut FxHashSet<FuncRef>,
     worklist: &mut VecDeque<FuncRef>,
-    used_embed_symbols: &mut FxHashSet<String>,
+    used: &mut UsedSymbols,
 ) {
     match sym {
         SymbolRef::Func(func) => {
@@ -1000,9 +1061,11 @@ fn record_symbol_membership(
                 worklist.push_back(*func);
             }
         }
-        SymbolRef::Global(_) => {}
+        SymbolRef::Global(gv) => {
+            used.globals.insert(*gv);
+        }
         SymbolRef::Embed(embed) => {
-            used_embed_symbols.insert(embed.0.to_string());
+            used.embed_symbols.insert(embed.0.to_string());
         }
         SymbolRef::CurrentSection => {}
     }
