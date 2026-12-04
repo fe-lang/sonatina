@@ -6,6 +6,7 @@
 # The IR stores 0x00 in the entry block; the next block defines spilled values and
 # reads 0x00. The IR data stays live across the block boundary.
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x120
 
 func public %entry() {
 block0:

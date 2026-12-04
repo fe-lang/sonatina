@@ -1,10 +1,14 @@
 use sonatina_ir::{
-    BlockId, GlobalVariableRef, Immediate, Inst, InstArity, InstId, Type, ValueId,
+    BlockId, GlobalVariableRef, Immediate, Inst, InstArity, InstId, Type, Value, ValueId,
     inst::{data::SymbolRef, downcast},
+    isa::evm::terminal_payload::terminal_payload_insts,
     module::FuncRef,
     types::{CompoundType, EnumVariantRef},
     visitor::Visitor,
 };
+
+use rustc_hash::FxHashSet;
+use sonatina_triple::Architecture;
 
 use crate::diagnostic::{Diagnostic, DiagnosticCode, Location};
 
@@ -38,15 +42,29 @@ impl FunctionVerifier<'_> {
             insts.extend(detached);
         }
 
+        // The fixed region a module declares, or the `[0, 0xa0)` an EVM module
+        // that declares none gets, which the payload of a halt may leave
+        // (`docs/memory.md`, E2). That rule needs a sound function, so it is
+        // skipped once an earlier pass has reported errors.
+        let limit = self.ctx.evm_fixed_memory_limit();
+        let undeclared_evm = limit.is_none()
+            && !self.has_errors
+            && self.ctx.triple.architecture == Architecture::Evm;
+        let payload = if undeclared_evm {
+            terminal_payload_insts(self.func)
+        } else {
+            FxHashSet::default()
+        };
         for inst_id in insts {
             let Some(inst) = self.func.dfg.get_inst(inst_id) else {
                 continue;
             };
 
             self.verify_inst_type(inst_id, inst);
-            // A module that declares its fixed region (`docs/memory.md`, E2).
-            if let Some(limit) = self.ctx.evm_fixed_memory_limit() {
-                self.verify_evm_fixed_memory_access(inst_id, limit);
+            if let Some(limit) = limit {
+                self.verify_evm_fixed_memory_access(inst_id, limit, true);
+            } else if undeclared_evm && !payload.contains(&inst_id) {
+                self.verify_evm_fixed_memory_access(inst_id, 0xa0, false);
             }
         }
     }
@@ -56,8 +74,10 @@ impl FunctionVerifier<'_> {
             if let Some(imm) = self.value_imm(value) {
                 return Some(imm);
             }
-            let inst_id = self.func.dfg.value_inst(value)?;
-            let inst = self.func.dfg.inst(inst_id);
+            let Value::Inst { inst, .. } = self.func.dfg.get_value(value)? else {
+                return None;
+            };
+            let inst = self.func.dfg.get_inst(*inst)?;
             if let Some(i2p) =
                 downcast::<&sonatina_ir::inst::cast::IntToPtr>(self.ctx.inst_set, inst)
             {
@@ -70,10 +90,20 @@ impl FunctionVerifier<'_> {
         None
     }
 
-    fn verify_evm_fixed_memory_access(&mut self, inst_id: InstId, limit: u32) {
+    /// Checks the constant accesses of `inst_id` against the fixed region
+    /// `[0, limit)`. A module that declares no limit may use the free-pointer
+    /// slot, and the backend handles its dynamic-length accesses.
+    fn verify_evm_fixed_memory_access(&mut self, inst_id: InstId, limit: u32, declared: bool) {
         use sonatina_ir::{effects::AccessLoc, isa::evm::space::MEMORY};
 
-        const BACKEND_SLOTS: [(u64, u64); 2] = [(0x40, 0x60), (0x80, 0xa0)];
+        const FREE_PTR_SLOT: (u64, u64) = (0x40, 0x60);
+        const DYN_SP_SLOT: (u64, u64) = (0x80, 0xa0);
+
+        let out_of_bounds = if declared {
+            "EVM fixed-address memory access exceeds declared fixed scratch bounds"
+        } else {
+            "EVM fixed-address memory access exceeds the fixed region [0, 0xa0) of a module that declares no limit"
+        };
 
         let effects = self.func.dfg.effects(inst_id);
         for access in &effects.accesses {
@@ -112,12 +142,15 @@ impl FunctionVerifier<'_> {
             let Ok(start) = u64::try_from(start_imm.as_i256().to_u256()) else {
                 self.emit(Diagnostic::error(
                     DiagnosticCode::EvmFixedMemoryOutOfBounds,
-                    "EVM fixed-address memory access exceeds declared fixed scratch bounds",
+                    out_of_bounds,
                     self.inst_location(inst_id),
                 ));
                 continue;
             };
             let Some(len) = len_opt else {
+                if !declared {
+                    continue;
+                }
                 self.emit(Diagnostic::error(
                     DiagnosticCode::EvmFixedMemoryOutOfBounds,
                     "EVM fixed-address memory access with dynamic length exceeds fixed scratch bounds",
@@ -126,7 +159,12 @@ impl FunctionVerifier<'_> {
                 continue;
             };
             let end = start.saturating_add(len);
-            if BACKEND_SLOTS.iter().any(|&(s, e)| start < e && s < end) {
+            let slots: &[(u64, u64)] = if declared {
+                &[FREE_PTR_SLOT, DYN_SP_SLOT]
+            } else {
+                &[DYN_SP_SLOT]
+            };
+            if slots.iter().any(|&(s, e)| start < e && s < end) {
                 self.emit(
                     Diagnostic::error(
                         DiagnosticCode::EvmFixedMemoryOutOfBounds,
@@ -139,7 +177,7 @@ impl FunctionVerifier<'_> {
                 self.emit(
                     Diagnostic::error(
                         DiagnosticCode::EvmFixedMemoryOutOfBounds,
-                        "EVM fixed-address memory access exceeds declared fixed scratch bounds",
+                        out_of_bounds,
                         self.inst_location(inst_id),
                     )
                     .with_note(format!(

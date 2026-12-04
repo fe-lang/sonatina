@@ -7,6 +7,7 @@
 # `mstore 32 slot`, `keccak256 0 64`. No spill between the stores may take the fixed slot
 # at 0x00. The one at 0x20 is free until the IR stores the slot there.
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x120
 
 func public %entry() {
 block0:

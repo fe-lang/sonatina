@@ -7,6 +7,7 @@
 #!   expect: return u256(3)
 
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x2100
 
 type @B = { i1, i256 };
 

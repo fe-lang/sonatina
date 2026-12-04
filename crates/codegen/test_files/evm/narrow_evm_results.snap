@@ -6,18 +6,18 @@ input_file: test_files/evm/narrow_evm_results.sntn
 evm.config: stack_reach=16 vcode=false bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false
 
 object: Contract
-  section runtime: 236 bytes
-  total: 236 bytes
+  section runtime: 233 bytes
+  total: 233 bytes
 
 functions:
-  mem: global_dyn_base=0x120 arena_base=0x120 scratch_peak_words=0 stable_chain_peak_words=0
+  mem: global_dyn_base=0x80 arena_base=0x80 scratch_peak_words=0 stable_chain_peak_words=0
   entry: ir_blocks=10 ir_insts=57 vcode_ops=170 fixups=7 imm_bytes=52
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
 
 evm:
   case calldata_mload_signextend: calldata_len=64 success reason=Return gas_used=21509 gas_refunded=0 logs=0 output=call len=96 tx_gas=21280 runtime_gas=229
   case calldata_size: calldata_len=320 success reason=Return gas_used=22356 gas_refunded=0 logs=0 output=call len=32 tx_gas=22292 runtime_gas=64
-  case memory_storage_transient: calldata_len=32 success reason=Return gas_used=43699 gas_refunded=0 logs=0 output=call len=96 tx_gas=21140 runtime_gas=22559
+  case memory_storage_transient: calldata_len=32 success reason=Return gas_used=43684 gas_refunded=0 logs=0 output=call len=96 tx_gas=21140 runtime_gas=22544
   case keccak256: calldata_len=64 success reason=Return gas_used=21500 gas_refunded=0 logs=0 output=call len=32 tx_gas=21292 runtime_gas=208
   case create: calldata_len=32 success reason=Return gas_used=53285 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=32145
   case signextend: calldata_len=64 success reason=Return gas_used=21443 gas_refunded=0 logs=0 output=call len=32 tx_gas=21280 runtime_gas=163

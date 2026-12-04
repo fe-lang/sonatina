@@ -1226,20 +1226,24 @@ object @O {{
             "v0.i256 = evm_mload 256.i256;",
             "evm_mstore 256.i256 7.i256;",
         ] {
-            let errs =
-                try_compile_o_default(&fixed_memory_module(Some(0), access)).expect_err(access);
-            let [ObjectCompileError::VerifierFailed { report }] = errs.as_slice() else {
-                panic!("expected verifier failure for `{access}`, got {errs:?}");
-            };
-            assert!(
-                report
-                    .diagnostics
-                    .iter()
-                    .any(|diagnostic| diagnostic.code == DiagnosticCode::EvmFixedMemoryOutOfBounds),
-                "expected a fixed memory error for `{access}`, got {report}"
-            );
-            try_compile_o_default(&fixed_memory_module(None, access))
-                .unwrap_or_else(|errs| panic!("`{access}` with no declared limit: {errs:?}"));
+            // A declared limit of zero, and the `[0, 0xa0)` of a module that
+            // declares none, both leave out `0x100`.
+            for limit in [Some(0), None] {
+                let errs =
+                    try_compile_o_default(&fixed_memory_module(limit, access)).expect_err(access);
+                let [ObjectCompileError::VerifierFailed { report }] = errs.as_slice() else {
+                    panic!("expected verifier failure for `{access}`, got {errs:?}");
+                };
+                assert!(
+                    report.diagnostics.iter().any(|diagnostic| {
+                        diagnostic.code == DiagnosticCode::EvmFixedMemoryOutOfBounds
+                    }),
+                    "expected a fixed memory error for `{access}` with {limit:?}, got {report}"
+                );
+            }
+            let inside = access.replace("256.i256", "96.i256");
+            try_compile_o_default(&fixed_memory_module(None, &inside))
+                .unwrap_or_else(|errs| panic!("`{inside}` with no declared limit: {errs:?}"));
         }
     }
 

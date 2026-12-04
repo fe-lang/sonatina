@@ -7,6 +7,7 @@
 # each entry would hand the inner allocation the same address.
 
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x120
 
 func private %keep(v0.i256) {
     block0:

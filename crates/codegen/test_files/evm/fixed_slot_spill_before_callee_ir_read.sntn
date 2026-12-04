@@ -5,6 +5,7 @@
 
 # The caller stores 0x00 and defines spilled values; a callee then reads 0x00.
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x120
 
 func public %entry() {
 block0:

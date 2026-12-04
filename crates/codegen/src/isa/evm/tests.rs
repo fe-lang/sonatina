@@ -3123,6 +3123,7 @@ fn buffers_beside_exposed_callee_heap_objects_move_into_the_frame() {
     let parsed = parse_module(
         r#"
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x260
 func private %allocate() -> i256 {
 block0:
     v0.*i8 = evm_malloc 32.i256;

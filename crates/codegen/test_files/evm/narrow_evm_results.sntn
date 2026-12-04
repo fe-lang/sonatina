@@ -57,8 +57,8 @@ func public %entry() {
         evm_return 0.i32 32.i32;
 
     block3:
-        mstore 256.i32 511.i256 i256;
-        v20.i8 = evm_mload 256.i32;
+        mstore 96.i32 511.i256 i256;
+        v20.i8 = evm_mload 96.i32;
         v21.i256 = zext v20 i256;
         mstore 0.i32 v21 i256;
         evm_sstore 7.i256 767.i256;
