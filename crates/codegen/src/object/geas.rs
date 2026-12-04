@@ -141,6 +141,7 @@ pub(super) fn render_section(
     symtab: &FxHashMap<SymbolId, SymbolDef>,
     blobs: &[Vec<u8>],
     embeds: &[SectionEmbed<'_>],
+    trailer: &[u8],
     structured: Option<(&crate::isa::evm::EvmPreparedSection, SectionId)>,
 ) -> GeasSource {
     let target = module.ctx.triple;
@@ -316,6 +317,14 @@ pub(super) fn render_section(
         }
         writeln!(body, "    %{}()", macro_name(embed.id)).unwrap();
         pc += size;
+    }
+    if !trailer.is_empty() {
+        body.push_str("\n;; Trailer\n");
+        if labels.contains(&pc) {
+            writeln!(body, ".l{pc:x}:").unwrap();
+        }
+        write_data(&mut body, trailer);
+        pc += trailer.len() as u32;
     }
     if labels.contains(&pc) {
         writeln!(body, ".l{pc:x}:").unwrap();
@@ -718,8 +727,8 @@ mod tests {
         layout
             .resize(&mut |_, _| SmallVec::new(), &mut |_, _| {}, 0)
             .unwrap();
-        let listing =
-            render_section(&module, &layout, &FxHashMap::default(), &[], &[], None).to_string();
+        let listing = render_section(&module, &layout, &FxHashMap::default(), &[], &[], &[], None)
+            .to_string();
         assert!(
             listing.contains("    #bytes 0xfe0011 ; INVALID\n"),
             "{listing}"

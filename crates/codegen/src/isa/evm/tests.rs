@@ -5191,6 +5191,7 @@ object @Contract {
         &ObjectName("Contract".into()),
         &[],
         &[],
+        &[],
         (
             &SectionName("runtime".into()),
             crate::object::SectionId {
@@ -5377,6 +5378,7 @@ block2:
         &backend,
         &prepared,
         &sonatina_ir::object::ObjectName("test".into()),
+        &[],
         &[],
         &[],
         (

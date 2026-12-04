@@ -26,6 +26,10 @@ pub enum Directive {
     Include(FuncRef),
     Data(GlobalVariableRef),
     Embed(Embed),
+    /// Bytes placed at the very end of the section, after its code, data
+    /// and embeds, and counted in its size. Code can't address them; they
+    /// carry data for outside tools, such as a metadata hash.
+    Trailer(GlobalVariableRef),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -155,6 +159,12 @@ where
                 write!(w, ";")
             }
             Self::Embed(embed) => embed.write(w, ctx),
+            Self::Trailer(data) => {
+                write!(w, "trailer ")?;
+                ctx.as_ref()
+                    .with_gv_store(|s| write!(w, "${}", s.gv_data(*data).symbol))?;
+                write!(w, ";")
+            }
         }
     }
 }

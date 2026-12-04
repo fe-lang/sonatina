@@ -25,6 +25,7 @@ pub enum Directive {
     Include(FuncName),
     Data(DataName),
     Embed(Embed),
+    Trailer(DataName),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -94,6 +95,9 @@ impl FromSyntax<Error> for Directive {
                 Directive::Data(node.descend_into(Rule::gv_identifier, |n| n.single(Rule::gv_name)))
             }
             Rule::section_embed => Directive::Embed(Embed::from_syntax(node)),
+            Rule::section_trailer => Directive::Trailer(
+                node.descend_into(Rule::gv_identifier, |n| n.single(Rule::gv_name)),
+            ),
             _ => unreachable!(),
         }
     }
