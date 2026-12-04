@@ -11,7 +11,7 @@ use std::fmt::Write as _;
 
 use super::lowering::SectionLowering;
 
-pub const OBSERVABILITY_SCHEMA_VERSION: &str = "0.3.0";
+pub const OBSERVABILITY_SCHEMA_VERSION: &str = "0.4.0";
 
 /// The owner of a PC-map range.
 ///
@@ -227,6 +227,8 @@ pub struct SectionObservability {
     pub code_bytes: u32,
     pub data_bytes: u32,
     pub embed_bytes: u32,
+    /// Bytes of the section's trailer, which follow its embeds.
+    pub trailer_bytes: u32,
     pub mapped_code_bytes: u32,
     pub unmapped_code_bytes: u32,
     pub unmapped_reason_coverage: UnmappedReasonCoverage,
@@ -242,12 +244,18 @@ impl SectionObservability {
             self.section.0, self.schema_version
         )
         .expect("in-memory write should not fail");
-        writeln!(
+        write!(
             &mut out,
             "bytes total={} code={} data={} embed={}",
             self.section_bytes, self.code_bytes, self.data_bytes, self.embed_bytes
         )
         .expect("in-memory write should not fail");
+        // Most sections have no trailer; keep their text unchanged.
+        if self.trailer_bytes != 0 {
+            write!(&mut out, " trailer={}", self.trailer_bytes)
+                .expect("in-memory write should not fail");
+        }
+        writeln!(&mut out).expect("in-memory write should not fail");
         writeln!(
             &mut out,
             "coverage mapped={} unmapped={}",
@@ -319,6 +327,8 @@ impl SectionObservability {
         write!(&mut out, "\"data_bytes\":{},", self.data_bytes)
             .expect("in-memory write should not fail");
         write!(&mut out, "\"embed_bytes\":{},", self.embed_bytes)
+            .expect("in-memory write should not fail");
+        write!(&mut out, "\"trailer_bytes\":{},", self.trailer_bytes)
             .expect("in-memory write should not fail");
         write!(
             &mut out,
@@ -433,6 +443,7 @@ pub struct ObjectObservability {
     pub total_code_bytes: u32,
     pub total_data_bytes: u32,
     pub total_embed_bytes: u32,
+    pub total_trailer_bytes: u32,
     pub total_mapped_code_bytes: u32,
     pub total_unmapped_code_bytes: u32,
 }
@@ -442,15 +453,23 @@ impl ObjectObservability {
         let mut out = String::new();
         writeln!(&mut out, "object schema={}", self.schema_version)
             .expect("in-memory write should not fail");
-        writeln!(
+        write!(
             &mut out,
-            "totals section_bytes={} code={} data={} embed={} mapped={} unmapped={}",
+            "totals section_bytes={} code={} data={} embed={}",
             self.total_section_bytes,
             self.total_code_bytes,
             self.total_data_bytes,
             self.total_embed_bytes,
-            self.total_mapped_code_bytes,
-            self.total_unmapped_code_bytes
+        )
+        .expect("in-memory write should not fail");
+        if self.total_trailer_bytes != 0 {
+            write!(&mut out, " trailer={}", self.total_trailer_bytes)
+                .expect("in-memory write should not fail");
+        }
+        writeln!(
+            &mut out,
+            " mapped={} unmapped={}",
+            self.total_mapped_code_bytes, self.total_unmapped_code_bytes
         )
         .expect("in-memory write should not fail");
 
@@ -475,11 +494,12 @@ impl ObjectObservability {
         .expect("in-memory write should not fail");
         write!(
             &mut out,
-            "\"totals\":{{\"section_bytes\":{},\"code_bytes\":{},\"data_bytes\":{},\"embed_bytes\":{},\"mapped_code_bytes\":{},\"unmapped_code_bytes\":{}}},",
+            "\"totals\":{{\"section_bytes\":{},\"code_bytes\":{},\"data_bytes\":{},\"embed_bytes\":{},\"trailer_bytes\":{},\"mapped_code_bytes\":{},\"unmapped_code_bytes\":{}}},",
             self.total_section_bytes,
             self.total_code_bytes,
             self.total_data_bytes,
             self.total_embed_bytes,
+            self.total_trailer_bytes,
             self.total_mapped_code_bytes,
             self.total_unmapped_code_bytes
         )
@@ -534,6 +554,7 @@ impl ObjectArtifact {
         let mut total_code_bytes = 0_u32;
         let mut total_data_bytes = 0_u32;
         let mut total_embed_bytes = 0_u32;
+        let mut total_trailer_bytes = 0_u32;
         let mut total_mapped_code_bytes = 0_u32;
         let mut total_unmapped_code_bytes = 0_u32;
 
@@ -546,6 +567,7 @@ impl ObjectArtifact {
             total_code_bytes = total_code_bytes.saturating_add(observability.code_bytes);
             total_data_bytes = total_data_bytes.saturating_add(observability.data_bytes);
             total_embed_bytes = total_embed_bytes.saturating_add(observability.embed_bytes);
+            total_trailer_bytes = total_trailer_bytes.saturating_add(observability.trailer_bytes);
             total_mapped_code_bytes =
                 total_mapped_code_bytes.saturating_add(observability.mapped_code_bytes);
             total_unmapped_code_bytes =
@@ -565,6 +587,7 @@ impl ObjectArtifact {
             total_code_bytes,
             total_data_bytes,
             total_embed_bytes,
+            total_trailer_bytes,
             total_mapped_code_bytes,
             total_unmapped_code_bytes,
         })

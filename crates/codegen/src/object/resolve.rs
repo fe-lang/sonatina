@@ -35,6 +35,7 @@ pub struct ResolvedSection {
     pub includes: Vec<FuncRef>,
     pub data: FxHashSet<GlobalVariableRef>,
     pub embeds: Vec<ResolvedEmbed>,
+    pub trailer: Option<GlobalVariableRef>,
 }
 
 #[derive(Debug)]
@@ -56,6 +57,7 @@ struct UnvalidatedSection {
     includes: Vec<FuncRef>,
     data: FxHashSet<GlobalVariableRef>,
     embeds: Vec<ResolvedEmbed>,
+    trailer: Option<GlobalVariableRef>,
 }
 
 impl<'m> ResolvedProgram<'m> {
@@ -96,6 +98,7 @@ impl<'m> ResolvedProgram<'m> {
                 let mut data = FxHashSet::default();
                 let mut embeds = Vec::new();
                 let mut embed_syms = FxHashSet::default();
+                let mut trailer = None;
 
                 let mut entry_count = 0usize;
 
@@ -114,6 +117,15 @@ impl<'m> ResolvedProgram<'m> {
                         }
                         Directive::Data(gv) => {
                             data.insert(*gv);
+                        }
+                        Directive::Trailer(gv) => {
+                            if trailer.replace(*gv).is_some() {
+                                panic!(
+                                    "verifier invariant violated: multiple trailers in @{}.{}",
+                                    obj.name.0.as_str(),
+                                    section_name.0.as_str()
+                                );
+                            }
                         }
                         Directive::Embed(embed) => {
                             if !embed_syms.insert(embed.as_symbol.clone()) {
@@ -154,6 +166,7 @@ impl<'m> ResolvedProgram<'m> {
                     includes,
                     data,
                     embeds,
+                    trailer,
                 });
                 debug_assert_eq!(section_idx, resolved_sections.len() - 1);
             }
@@ -177,6 +190,7 @@ impl<'m> ResolvedProgram<'m> {
                         includes: section.includes,
                         data: section.data,
                         embeds: section.embeds,
+                        trailer: section.trailer,
                     })
                     .collect(),
             })

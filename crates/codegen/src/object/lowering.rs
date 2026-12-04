@@ -30,8 +30,11 @@ pub struct SectionLowering {
     pub source_ir: String,
     /// The machine module the section's code is emitted from.
     pub machine_ir: String,
-    /// The bytes the code takes; data and embeds follow it.
+    /// The bytes the code takes; data, embeds and the trailer follow it.
     pub code_size: u32,
+    /// The bytes of the trailer, which end the section. Code can't address
+    /// them, so no symbol covers them.
+    pub trailer_bytes: u32,
     pub arena_base: u32,
     pub dyn_base: u32,
     /// The free pointer the section entry stores at `0x40` before anything
