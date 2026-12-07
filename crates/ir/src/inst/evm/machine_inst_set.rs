@@ -99,6 +99,12 @@ pub struct EvmMachineInstSet(
     evm::EvmStaticCall,
     evm::EvmRevert,
     evm::EvmSelfDestruct,
+    evm::EvmApprove,
+    evm::EvmTxParam,
+    evm::EvmFrameDataLoad,
+    evm::EvmFrameDataCopy,
+    evm::EvmFrameParam,
+    evm::EvmHasClaim,
     evm::EvmStop,
     evm::EvmInvalid,
 );

@@ -26,3 +26,13 @@ pub fn prepare_root(
 ) -> Result<EvmPreparedSection, String> {
     backend.prepare_section(SectionWorkModule::from_roots(module, entry, &[], &[]))
 }
+
+/// An [`EvmBackend`] for the `evm-ethereum-bogota` target, which accepts the frame
+/// transaction instructions.
+pub fn bogota_backend() -> EvmBackend {
+    EvmBackend::new(Evm::new(TargetTriple::new(
+        Architecture::Evm,
+        Vendor::Ethereum,
+        OperatingSystem::Evm(EvmVersion::Bogota),
+    )))
+}

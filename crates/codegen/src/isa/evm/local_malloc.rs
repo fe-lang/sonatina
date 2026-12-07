@@ -305,7 +305,9 @@ fn collect_func_promotion_state(
                 uses.inst_uses_derived_value(user)
                     && matches!(
                         isa.inst_set().resolve_inst(function.dfg.inst(user)),
-                        EvmInstKind::EvmReturn(_) | EvmInstKind::EvmRevert(_)
+                        EvmInstKind::EvmReturn(_)
+                            | EvmInstKind::EvmApprove(_)
+                            | EvmInstKind::EvmRevert(_)
                     )
             });
             !feeds_exit
