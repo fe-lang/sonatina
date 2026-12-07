@@ -168,6 +168,13 @@ frontend contract.
   higher-IR semantics reverts with the 36 bytes of the four low bytes of `sel`
   and then `word`, without touching IR memory. It lowers to
   `MSTORE 0 (sel << 224); MSTORE 4 word; REVERT 0 36` at machine lowering.
+- **E7.** `evm_frame_data_copy dst data_offset len frame_idx` writes `[dst, dst + len)`
+  like `evm_calldata_copy dst data_offset len`, from the data of another frame
+  of a frame transaction. `evm_approve addr len scope` ends the call like
+  `evm_return addr len`: it returns `[addr, addr + len)`, and it also commits
+  transaction-level state, so it is a committing exit and never a pure one. Its
+  payload write gets none of the terminal-payload exemptions of `evm_return`
+  and `evm_revert` described under E2. Both need `evm-ethereum-bogota`.
 
 ## Undefined Behavior (Complete List)
 

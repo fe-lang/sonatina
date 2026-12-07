@@ -145,7 +145,21 @@ pub enum OpCode {
     LOG2 = 0xA2,
     LOG3 = 0xA3,
     LOG4 = 0xA4,
-    // A5-EF unused
+    // A5-A9 unused
+    /// EIP-8141 (draft as of 2026-12-05).
+    APPROVE = 0xAA,
+    // AB-AF unused
+    /// EIP-8141 (draft as of 2026-12-05).
+    TXPARAM = 0xB0,
+    /// EIP-8141 (draft as of 2026-12-05).
+    FRAMEDATALOAD = 0xB1,
+    /// EIP-8141 (draft as of 2026-12-05).
+    FRAMEDATACOPY = 0xB2,
+    /// EIP-8141 (draft as of 2026-12-05).
+    FRAMEPARAM = 0xB3,
+    /// EIP-8141 (draft as of 2026-12-05).
+    HASCLAIM = 0xB4,
+    // B5-EF unused
     CREATE = 0xF0,
     CALL = 0xF1,
     CALLCODE = 0xF2,

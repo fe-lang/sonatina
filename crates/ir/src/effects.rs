@@ -9,15 +9,16 @@ use crate::{
         control_flow,
         data::{self, Memcopy, Memzero},
         evm::{
-            EvmAddress, EvmBalance, EvmBaseFee, EvmBlobBaseFee, EvmBlobHash, EvmBlockHash, EvmCall,
-            EvmCallCode, EvmCallValue, EvmCalldataCopy, EvmCalldataLoad, EvmCalldataSize,
-            EvmCaller, EvmChainId, EvmCodeCopy, EvmCodeLoad, EvmCodeSize, EvmCoinBase, EvmCreate,
-            EvmCreate2, EvmDelegateCall, EvmExtCodeCopy, EvmExtCodeHash, EvmExtCodeSize, EvmGas,
-            EvmGasLimit, EvmGasPrice, EvmInvalid, EvmKeccak256, EvmLog0, EvmLog1, EvmLog2, EvmLog3,
+            EvmAddress, EvmApprove, EvmBalance, EvmBaseFee, EvmBlobBaseFee, EvmBlobHash,
+            EvmBlockHash, EvmCall, EvmCallCode, EvmCallValue, EvmCalldataCopy, EvmCalldataLoad,
+            EvmCalldataSize, EvmCaller, EvmChainId, EvmCodeCopy, EvmCodeLoad, EvmCodeSize,
+            EvmCoinBase, EvmCreate, EvmCreate2, EvmDelegateCall, EvmExtCodeCopy, EvmExtCodeHash,
+            EvmExtCodeSize, EvmFrameDataCopy, EvmFrameDataLoad, EvmFrameParam, EvmGas, EvmGasLimit,
+            EvmGasPrice, EvmHasClaim, EvmInvalid, EvmKeccak256, EvmLog0, EvmLog1, EvmLog2, EvmLog3,
             EvmLog4, EvmMalloc, EvmMcopy, EvmMload, EvmMloadBytes, EvmMsize, EvmMstore, EvmMstore8,
             EvmNumber, EvmOrigin, EvmPrevRandao, EvmReturn, EvmReturnCode, EvmReturnDataCopy,
             EvmReturnDataSize, EvmRevert, EvmRevertWord, EvmSelfBalance, EvmSelfDestruct, EvmSload,
-            EvmSstore, EvmStaticCall, EvmStop, EvmTimestamp, EvmTload, EvmTstore,
+            EvmSstore, EvmStaticCall, EvmStop, EvmTimestamp, EvmTload, EvmTstore, EvmTxParam,
         },
     },
     isa::evm::space::{CALLDATA, CODE, MEMORY, RETURNDATA, STORAGE, TRANSIENT},
@@ -673,6 +674,14 @@ record_effects! {
         sink.write_range(MEMORY, *copy.dst_addr(), *copy.len());
         sink.add_other(OtherEffects::OBSERVE);
     };
+    // Frame data is transaction context that no instruction writes and that is
+    // not calldata, so it has no address space. It is modeled like the other
+    // environment copies (`evm_ext_code_copy`): a memory write and an
+    // observation.
+    EvmFrameDataCopy => |copy, _, _, sink| {
+        sink.write_range(MEMORY, *copy.dst_addr(), *copy.len());
+        sink.add_other(OtherEffects::OBSERVE);
+    };
     // EIP-5656: a zero-length copy does not access or expand memory,
     // regardless of either address. Positive-length self-copies still can.
     EvmMcopy => |mcopy, dfg, _, sink| {
@@ -688,6 +697,12 @@ record_effects! {
     EvmReturn, EvmRevert => |ret, _, _, sink| {
         sink.read_range(MEMORY, *ret.addr(), *ret.len());
         sink.add_other(OtherEffects::CONTROL);
+    };
+    // Returns memory like `evm_return`, and also commits the approval to
+    // transaction state like `evm_self_destruct` mutates account state.
+    EvmApprove => |approve, _, _, sink| {
+        sink.read_range(MEMORY, *approve.addr(), *approve.len());
+        sink.add_other(OtherEffects::CONTROL | OtherEffects::MUTATE);
     };
     EvmReturnCode => |ret, _, _, sink| {
         sink.read_range(CODE, *ret.code_offset(), *ret.len());
@@ -735,6 +750,12 @@ record_effects! {
     EvmGasPrice, EvmExtCodeSize, EvmReturnDataSize, EvmExtCodeHash, EvmBlockHash, EvmCoinBase,
     EvmTimestamp, EvmNumber, EvmPrevRandao, EvmGasLimit, EvmChainId, EvmSelfBalance, EvmBaseFee,
     EvmBlobHash, EvmBlobBaseFee, EvmGas => |_, _, _, sink| sink.add_other(OtherEffects::OBSERVE);
+    // Frame transaction context readers (EIP-8141). Like the environment
+    // readers above, they read context that no instruction writes, or that only
+    // changes between frames or with gas, and touch no address space.
+    EvmTxParam, EvmFrameDataLoad, EvmFrameParam, EvmHasClaim => |_, _, _, sink| {
+        sink.add_other(OtherEffects::OBSERVE);
+    };
 }
 
 fn record_external_call_effects(
@@ -807,7 +828,7 @@ mod tests {
         inst::{
             control_flow::Return,
             data::{Alloca, BlackBox, MemAllocDynamic, ObjAlloc, ObjLoad, ObjStore},
-            evm::{EvmMalloc, EvmMload, EvmMstore, EvmSelfDestruct},
+            evm::{EvmApprove, EvmFrameDataCopy, EvmMalloc, EvmMload, EvmMstore, EvmSelfDestruct},
         },
         isa::{Isa, evm::Evm},
     };
@@ -1261,5 +1282,52 @@ mod tests {
         assert!(summary.may_mutate_state());
         assert!(summary.may_transfer_control());
         assert!(summary.may_write_memory() || summary.may_mutate_state());
+    }
+
+    #[test]
+    fn approve_returns_memory_like_return_and_also_mutates_state() {
+        let mb = test_module_builder();
+        let (evm, mut builder) = test_func_builder(&mb, &[Type::I256], Type::I256);
+        let is = evm.inst_set();
+        let block = builder.append_block();
+        builder.switch_to_block(block);
+        let arg = builder.func.arg_values[0];
+        builder.insert_inst_no_result_with(|| EvmReturn::new(is, arg, arg));
+        builder.seal_all();
+        let returned = effects_for_inst::<EvmReturn>(&builder.func);
+
+        let mb = test_module_builder();
+        let (evm, mut builder) = test_func_builder(&mb, &[Type::I256], Type::I256);
+        let is = evm.inst_set();
+        let block = builder.append_block();
+        builder.switch_to_block(block);
+        let arg = builder.func.arg_values[0];
+        builder.insert_inst_no_result_with(|| EvmApprove::new(is, arg, arg, arg));
+        builder.seal_all();
+        let approved = effects_for_inst::<EvmApprove>(&builder.func);
+
+        assert_eq!(approved.accesses, returned.accesses);
+        assert_eq!(returned.other, OtherEffects::CONTROL);
+        assert_eq!(approved.other, OtherEffects::CONTROL | OtherEffects::MUTATE);
+        assert!(has_access(&approved, MEMORY, AccessKind::Read));
+    }
+
+    #[test]
+    fn frame_data_copy_writes_memory_and_reads_no_calldata() {
+        let mb = test_module_builder();
+        let (evm, mut builder) = test_func_builder(&mb, &[Type::I256], Type::I256);
+        let is = evm.inst_set();
+        let block = builder.append_block();
+        builder.switch_to_block(block);
+        let arg = builder.func.arg_values[0];
+        builder.insert_inst_no_result_with(|| EvmFrameDataCopy::new(is, arg, arg, arg, arg));
+        builder.insert_inst_no_result_with(|| Return::new_single(is, arg));
+        builder.seal_all();
+        let effects = effects_for_inst::<EvmFrameDataCopy>(&builder.func);
+
+        assert_eq!(effects.accesses.len(), 1);
+        assert!(has_access(&effects, MEMORY, AccessKind::Write));
+        assert!(!has_access(&effects, CALLDATA, AccessKind::Read));
+        assert!(effects.other.contains(OtherEffects::OBSERVE));
     }
 }

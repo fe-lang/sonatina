@@ -266,6 +266,26 @@ fn opcode_stack_summary(op: OpCode) -> StackSummary {
             min_before: 1,
             delta: -1,
         },
+        OpCode::TXPARAM => StackSummary {
+            min_before: 1,
+            delta: 0,
+        },
+        OpCode::FRAMEDATALOAD | OpCode::FRAMEPARAM => StackSummary {
+            min_before: 2,
+            delta: -1,
+        },
+        OpCode::HASCLAIM => StackSummary {
+            min_before: 3,
+            delta: -2,
+        },
+        OpCode::APPROVE => StackSummary {
+            min_before: 3,
+            delta: -3,
+        },
+        OpCode::FRAMEDATACOPY => StackSummary {
+            min_before: 4,
+            delta: -4,
+        },
         OpCode::PUSH0
         | OpCode::PUSH1
         | OpCode::PUSH2
@@ -357,6 +377,7 @@ pub(crate) fn is_non_fallthrough_terminal(op: OpCode) -> bool {
             | OpCode::STOP
             | OpCode::INVALID
             | OpCode::SELFDESTRUCT
+            | OpCode::APPROVE
     )
 }
 

@@ -81,9 +81,9 @@ impl EvmBackend {
         assert!(
             matches!(
                 triple.operating_system,
-                OperatingSystem::Evm(EvmVersion::Osaka)
+                OperatingSystem::Evm(version) if version >= EvmVersion::Osaka
             ),
-            "EvmBackend requires evm-ethereum-osaka (got {triple})"
+            "EvmBackend requires evm-ethereum-osaka or later (got {triple})"
         );
         Self {
             isa,

@@ -188,6 +188,12 @@ define_inst_set_base! {
         evm::EvmRevertWord,
         evm::EvmSelfDestruct,
         evm::EvmMalloc,
+        evm::EvmApprove,
+        evm::EvmTxParam,
+        evm::EvmFrameDataLoad,
+        evm::EvmFrameDataCopy,
+        evm::EvmFrameParam,
+        evm::EvmHasClaim,
 
     }
 }

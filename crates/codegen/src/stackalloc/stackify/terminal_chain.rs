@@ -38,6 +38,7 @@ pub(super) fn compute_terminal_chain_blocks(
         let is_terminal =
             <&evm::EvmRevert as InstDowncast>::downcast(is, inst).is_some()
                 || <&evm::EvmReturn as InstDowncast>::downcast(is, inst).is_some()
+                || <&evm::EvmApprove as InstDowncast>::downcast(is, inst).is_some()
                 || <&evm::EvmStop as InstDowncast>::downcast(is, inst).is_some()
                 || <&evm::EvmInvalid as InstDowncast>::downcast(is, inst).is_some()
                 || <&evm::EvmSelfDestruct as InstDowncast>::downcast(is, inst).is_some()

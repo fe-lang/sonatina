@@ -135,6 +135,11 @@ impl<'a> PrivateMallocUseAnalysis<'a> {
                 Some(false)
             }
             EvmInstKind::EvmReturn(ret) if !self.derived_values.contains(ret.len()) => Some(false),
+            EvmInstKind::EvmApprove(approve)
+                if self.values_are_not_derived([*approve.len(), *approve.scope()]) =>
+            {
+                Some(false)
+            }
             EvmInstKind::EvmRevert(revert) if !self.derived_values.contains(revert.len()) => {
                 Some(false)
             }
@@ -193,6 +198,15 @@ impl<'a> PrivateMallocUseAnalysis<'a> {
             }
             EvmInstKind::EvmCalldataCopy(copy)
                 if self.values_are_not_derived([*copy.data_offset(), *copy.len()]) =>
+            {
+                self.value_addr_range_within_alloc(*copy.dst_addr(), *copy.len(), alloc_size)
+            }
+            EvmInstKind::EvmFrameDataCopy(copy)
+                if self.values_are_not_derived([
+                    *copy.data_offset(),
+                    *copy.len(),
+                    *copy.frame_idx(),
+                ]) =>
             {
                 self.value_addr_range_within_alloc(*copy.dst_addr(), *copy.len(), alloc_size)
             }
@@ -337,6 +351,11 @@ impl<'a> PrivateMallocUseAnalysis<'a> {
             }
             EvmInstKind::EvmReturn(ret) if !self.derived_values.contains(ret.len()) => {
                 self.value_addr_range_within_alloc(*ret.addr(), *ret.len(), alloc_size)
+            }
+            EvmInstKind::EvmApprove(approve)
+                if self.values_are_not_derived([*approve.len(), *approve.scope()]) =>
+            {
+                self.value_addr_range_within_alloc(*approve.addr(), *approve.len(), alloc_size)
             }
             EvmInstKind::EvmRevert(revert) if !self.derived_values.contains(revert.len()) => {
                 self.value_addr_range_within_alloc(*revert.addr(), *revert.len(), alloc_size)

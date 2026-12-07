@@ -5481,3 +5481,106 @@ block2:
         assert_eq!(addrs[&read].contains(addr), names, "{arg}");
     }
 }
+
+#[test]
+fn frame_transaction_opcode_bytes_follow_the_drafts() {
+    for (op, byte) in [
+        (OpCode::APPROVE, 0xAA),
+        (OpCode::TXPARAM, 0xB0),
+        (OpCode::FRAMEDATALOAD, 0xB1),
+        (OpCode::FRAMEDATACOPY, 0xB2),
+        (OpCode::FRAMEPARAM, 0xB3),
+        (OpCode::HASCLAIM, 0xB4),
+    ] {
+        assert_eq!(op as u8, byte, "{op:?}");
+    }
+}
+
+/// The bytes of `%entry`, whose body is `body`, lowered for `evm-ethereum-bogota`.
+fn bogota_entry_bytes(body: &str) -> Vec<u8> {
+    let source = format!(
+        "target = \"evm-ethereum-bogota\"\n\nfunc public %entry() {{\nblock0:\n{body}\n}}\n"
+    );
+    let parsed = parse_module(&source).expect("module parses");
+    let entry = find_func(&parsed.module, "entry");
+    let backend = crate::isa::evm::test_util::bogota_backend();
+    let prepared = backend
+        .prepare_section(work_module_with_entry(&parsed.module, &[entry], entry))
+        .expect("prepare should succeed");
+    let lowered = backend
+        .lower_function(&prepared, entry)
+        .expect("entry lowers");
+    lowered_bytes(&lowered)
+}
+
+#[test]
+fn frame_transaction_instructions_push_operands_top_of_stack_last() {
+    const PUSH1: u8 = OpCode::PUSH1 as u8;
+    for (name, body, expected) in [
+        (
+            "tx_param",
+            "v0.i256 = evm_tx_param 8.i256;\n evm_sstore 1.i256 v0;\n evm_stop;",
+            &[PUSH1, 0x08, OpCode::TXPARAM as u8][..],
+        ),
+        (
+            "frame_data_load",
+            "v0.i256 = evm_frame_data_load 7.i256 9.i256;\n evm_sstore 1.i256 v0;\n evm_stop;",
+            &[PUSH1, 0x09, PUSH1, 0x07, OpCode::FRAMEDATALOAD as u8][..],
+        ),
+        (
+            "frame_data_copy",
+            "evm_frame_data_copy 17.i256 34.i256 51.i256 68.i256;\n evm_stop;",
+            &[
+                PUSH1,
+                68,
+                PUSH1,
+                51,
+                PUSH1,
+                34,
+                PUSH1,
+                17,
+                OpCode::FRAMEDATACOPY as u8,
+            ][..],
+        ),
+        (
+            "frame_param",
+            "v0.i256 = evm_frame_param 3.i256 5.i256;\n evm_sstore 1.i256 v0;\n evm_stop;",
+            &[PUSH1, 0x05, PUSH1, 0x03, OpCode::FRAMEPARAM as u8][..],
+        ),
+        (
+            "has_claim",
+            "v0.i256 = evm_has_claim 17.i256 34.i256 51.i256;\n evm_sstore 1.i256 v0;\n evm_stop;",
+            &[PUSH1, 51, PUSH1, 34, PUSH1, 17, OpCode::HASCLAIM as u8][..],
+        ),
+    ] {
+        let bytes = bogota_entry_bytes(body);
+        assert!(
+            contains_subsequence(&bytes, expected),
+            "{name}: expected {expected:02x?} in {bytes:02x?}"
+        );
+    }
+}
+
+#[test]
+fn approve_pushes_scope_first_and_ends_the_function() {
+    let bytes = bogota_entry_bytes("evm_approve 0.i256 32.i256 3.i256;");
+    assert!(
+        contains_subsequence(
+            &bytes,
+            &[
+                OpCode::PUSH1 as u8,
+                0x03,
+                OpCode::PUSH1 as u8,
+                0x20,
+                OpCode::PUSH0 as u8,
+                OpCode::APPROVE as u8,
+            ],
+        ),
+        "{bytes:02x?}"
+    );
+    assert_eq!(
+        bytes.last().copied(),
+        Some(OpCode::APPROVE as u8),
+        "nothing follows evm_approve: {bytes:02x?}"
+    );
+}

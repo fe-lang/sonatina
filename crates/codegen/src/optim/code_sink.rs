@@ -145,6 +145,7 @@ fn is_normal_exit_block(func: &Function, block: BlockId) -> bool {
     func.dfg.is_return(term)
         || downcast::<&evm::EvmReturn>(func.inst_set(), inst).is_some()
         || downcast::<&evm::EvmReturnCode>(func.inst_set(), inst).is_some()
+        || downcast::<&evm::EvmApprove>(func.inst_set(), inst).is_some()
         || downcast::<&evm::EvmStop>(func.inst_set(), inst).is_some()
         || downcast::<&evm::EvmSelfDestruct>(func.inst_set(), inst).is_some()
 }

@@ -17,7 +17,11 @@ use sonatina_triple::{EvmVersion, OperatingSystem};
 use crate::cfg_edit::CfgEditor;
 
 pub(super) fn run(func: &mut Function) -> bool {
-    if func.ctx().triple.operating_system != OperatingSystem::Evm(EvmVersion::Osaka) {
+    // `CLZ` exists from Osaka onward.
+    if !matches!(
+        func.ctx().triple.operating_system,
+        OperatingSystem::Evm(version) if version >= EvmVersion::Osaka
+    ) {
         return false;
     }
     // Only build a CFG when a checked byte addition could be the update step.

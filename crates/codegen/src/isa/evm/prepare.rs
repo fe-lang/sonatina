@@ -747,7 +747,9 @@ fn machine_fixed_memory_write_ranges(
             let halts = function.layout.last_inst_of(block).is_some_and(|inst| {
                 matches!(
                     isa.inst_set().resolve_inst(function.dfg.inst(inst)),
-                    EvmMachineInstKind::EvmReturn(_) | EvmMachineInstKind::EvmRevert(_)
+                    EvmMachineInstKind::EvmReturn(_)
+                        | EvmMachineInstKind::EvmApprove(_)
+                        | EvmMachineInstKind::EvmRevert(_)
                 )
             });
             if halts
@@ -780,6 +782,9 @@ fn machine_fixed_memory_write_range(
             fixed_write_range(function, inst, *mstore8.addr(), 1)
         }
         EvmMachineInstKind::EvmCalldataCopy(copy) => {
+            fixed_write_range_from_len_value(function, inst, *copy.dst_addr(), *copy.len())
+        }
+        EvmMachineInstKind::EvmFrameDataCopy(copy) => {
             fixed_write_range_from_len_value(function, inst, *copy.dst_addr(), *copy.len())
         }
         EvmMachineInstKind::EvmCodeCopy(copy) => {

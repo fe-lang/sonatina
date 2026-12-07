@@ -4,8 +4,12 @@
 //! [`Compile`] is the generic entry point. [`EvmCompile`] preserves the
 //! existing EVM-specific convenience API.
 
-use sonatina_ir::{InstId, Module, isa::evm::Evm, module::FuncRef};
-use sonatina_triple::{Architecture, EvmVersion, OperatingSystem, TargetTriple, Vendor};
+use sonatina_ir::{
+    InstId, Module,
+    isa::evm::{Evm, min_evm_version},
+    module::FuncRef,
+};
+use sonatina_triple::{Architecture, EvmVersion, OperatingSystem, Vendor};
 
 use crate::{
     backend::{Backend, BackendOptions},
@@ -203,6 +207,7 @@ impl Backend for EvmCompiler {
     ) -> Result<Self::Artifact, Vec<Self::Error>> {
         let backend = evm_backend_for_module(module, options.opt_level)?
             .with_lowering_record(self.emit_lowering);
+        check_instruction_fork_requirements(module)?;
         let opts = CompileOptions {
             emit_symtab: self.emit_symbol_table,
             emit_observability: self.emit_observability,
@@ -311,15 +316,26 @@ impl OptLevel {
     }
 }
 
+/// The earliest fork that the EVM backend compiles.
+const MIN_EVM_FORK: EvmVersion = EvmVersion::Osaka;
+
 fn evm_backend_for_module(
     module: &Module,
     opt_level: OptLevel,
 ) -> Result<EvmBackend, Vec<ObjectCompileError>> {
     let target = module.ctx.triple;
-    if target != evm_osaka_triple() {
+    let accepted = matches!(
+        (target.architecture, target.vendor, target.operating_system),
+        (
+            Architecture::Evm,
+            Vendor::Ethereum,
+            OperatingSystem::Evm(version),
+        ) if version >= MIN_EVM_FORK
+    );
+    if !accepted {
         return Err(vec![ObjectCompileError::UnsupportedTarget {
             target,
-            message: "EVM codegen currently requires evm-ethereum-osaka".to_string(),
+            message: format!("EVM codegen requires evm-ethereum-{MIN_EVM_FORK} or later"),
         }]);
     }
 
@@ -329,19 +345,58 @@ fn evm_backend_for_module(
         .with_immediate_materialization_mode(opt_level.immediate_materialization_mode()))
 }
 
-fn evm_osaka_triple() -> TargetTriple {
-    TargetTriple::new(
-        Architecture::Evm,
-        Vendor::Ethereum,
-        OperatingSystem::Evm(EvmVersion::Osaka),
-    )
+/// Reject a module that targets a fork older than an instruction it contains
+/// requires, before any lowering. This is the one place where the fork
+/// requirement of an instruction (`min_evm_version`) is enforced. It runs after
+/// optimization, so an instruction that optimization removed does not count: only
+/// instructions that would be emitted are checked. One error is reported for each
+/// instruction kind in each function.
+fn check_instruction_fork_requirements(module: &Module) -> Result<(), Vec<ObjectCompileError>> {
+    let target = module.ctx.triple;
+    let OperatingSystem::Evm(fork) = target.operating_system else {
+        return Ok(());
+    };
+    let mut errors = Vec::new();
+    for func in module.funcs() {
+        let offenders = module.func_store.view(func, |function| {
+            let is = function.inst_set();
+            let mut offenders: Vec<(&'static str, EvmVersion)> = Vec::new();
+            for inst in function.layout.iter_all_insts() {
+                let data = function.dfg.inst(inst);
+                let required = min_evm_version(is, data);
+                let entry = (data.as_text(), required);
+                if required > fork && !offenders.contains(&entry) {
+                    offenders.push(entry);
+                }
+            }
+            offenders
+        });
+        if offenders.is_empty() {
+            continue;
+        }
+        let name = module.ctx.func_sig(func, |sig| sig.name().to_string());
+        errors.extend(offenders.into_iter().map(|(text, required)| {
+            ObjectCompileError::UnsupportedTarget {
+                target,
+                message: format!(
+                    "`{text}` in function %{name} requires evm-ethereum-{required} or later, \
+                     but the module targets evm-ethereum-{fork}"
+                ),
+            }
+        }));
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use sonatina_ir::{InstId, Module, isa::evm::Evm, module::FuncRef};
     use sonatina_parser::parse_module;
-    use sonatina_triple::{EvmVersion, OperatingSystem, TargetTriple};
+    use sonatina_triple::{Architecture, EvmVersion, OperatingSystem, TargetTriple, Vendor};
 
     use crate::{
         backend::{Backend, BackendOptions},
@@ -350,7 +405,7 @@ mod tests {
         optim::Pipeline,
     };
 
-    use super::{EvmCompile, EvmCompiler, ObjectCompileError, OptInstId, evm_osaka_triple};
+    use super::{EvmCompile, EvmCompiler, ObjectCompileError, OptInstId};
 
     struct OptionsBackend;
 
@@ -371,12 +426,45 @@ mod tests {
         }
     }
 
+    fn evm_triple(version: EvmVersion) -> TargetTriple {
+        TargetTriple::new(
+            Architecture::Evm,
+            Vendor::Ethereum,
+            OperatingSystem::Evm(version),
+        )
+    }
+
     fn module_for_evm(version: EvmVersion) -> Module {
-        let triple = evm_osaka_triple();
-        Module::new(&Evm::new(TargetTriple {
-            operating_system: OperatingSystem::Evm(version),
-            ..triple
-        }))
+        Module::new(&Evm::new(evm_triple(version)))
+    }
+
+    /// A one-function object whose runtime reads transaction context with an
+    /// instruction that needs the `bogota` fork.
+    fn frame_tx_source(target: &str) -> String {
+        format!(
+            r#"
+target = "{target}"
+
+func public %runtime() {{
+    block0:
+        v0.i256 = evm_tx_param 8.i256;
+        mstore 0.i256 v0 i256;
+        evm_return 0.i256 32.i256;
+}}
+
+object @Contract {{
+  section runtime {{
+    entry %runtime;
+  }}
+}}
+"#
+        )
+    }
+
+    fn compile_source(
+        source: &str,
+    ) -> Result<Vec<crate::object::ObjectArtifact>, Vec<ObjectCompileError>> {
+        EvmCompile::new(parse_module(source).expect("fixture parses").module).compile()
     }
 
     #[test]
@@ -401,14 +489,108 @@ mod tests {
     fn compile_uses_module_target() {
         let errors = EvmCompile::new(module_for_evm(EvmVersion::London))
             .compile()
-            .expect_err("London modules should not be compiled as Osaka");
-        let [ObjectCompileError::UnsupportedTarget { target, .. }] = errors.as_slice() else {
+            .expect_err("London modules should not be compiled");
+        let [ObjectCompileError::UnsupportedTarget { target, message }] = errors.as_slice() else {
             panic!("expected unsupported target error, got {errors:?}");
         };
         assert_eq!(
             target.operating_system,
             OperatingSystem::Evm(EvmVersion::London)
         );
+        assert!(
+            message.contains("EVM codegen requires evm-ethereum-osaka or later"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn forks_before_osaka_are_rejected() {
+        for version in [
+            EvmVersion::Frontier,
+            EvmVersion::London,
+            EvmVersion::Shanghai,
+            EvmVersion::Cancun,
+        ] {
+            let errors = EvmCompile::new(module_for_evm(version))
+                .compile()
+                .expect_err("forks before Osaka are not compiled");
+            assert!(
+                matches!(
+                    errors.as_slice(),
+                    [ObjectCompileError::UnsupportedTarget { .. }]
+                ),
+                "{version}: {errors:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn amsterdam_target_compiles_with_the_osaka_instructions() {
+        let source = frame_tx_source("evm-ethereum-amsterdam")
+            .replace("v0.i256 = evm_tx_param 8.i256;", "v0.i256 = evm_gas;");
+        let artifacts = compile_source(&source).expect("amsterdam modules compile");
+        assert_eq!(artifacts.len(), 1);
+    }
+
+    #[test]
+    fn instruction_newer_than_the_target_fork_is_rejected() {
+        let errors = compile_source(&frame_tx_source("evm-ethereum-osaka"))
+            .expect_err("evm_tx_param needs bogota");
+        let [ObjectCompileError::UnsupportedTarget { target, message }] = errors.as_slice() else {
+            panic!("expected one unsupported target error, got {errors:?}");
+        };
+        assert_eq!(
+            target.operating_system,
+            OperatingSystem::Evm(EvmVersion::Osaka)
+        );
+        for part in ["evm_tx_param", "%runtime", "bogota", "osaka"] {
+            assert!(message.contains(part), "`{part}` missing from: {message}");
+        }
+    }
+
+    #[test]
+    fn every_offending_instruction_is_reported() {
+        let source = r#"
+target = "evm-ethereum-amsterdam"
+
+func public %runtime() {
+    block0:
+        v0.i256 = evm_tx_param 8.i256;
+        v1.i256 = evm_frame_param 0.i256 4.i256;
+        v2.i256 = add v0 v1;
+        mstore 0.i256 v2 i256;
+        evm_return 0.i256 32.i256;
+}
+
+object @Contract {
+  section runtime {
+    entry %runtime;
+  }
+}
+"#;
+        let errors = compile_source(source).expect_err("both instructions need bogota");
+        let messages: Vec<_> = errors
+            .iter()
+            .map(|error| match error {
+                ObjectCompileError::UnsupportedTarget { message, .. } => message.as_str(),
+                other => panic!("unexpected error {other:?}"),
+            })
+            .collect();
+        assert_eq!(messages.len(), 2, "{messages:?}");
+        assert!(messages.iter().any(|m| m.contains("evm_tx_param")));
+        assert!(messages.iter().any(|m| m.contains("evm_frame_param")));
+    }
+
+    #[test]
+    fn instruction_is_accepted_on_its_own_fork() {
+        let artifacts =
+            compile_source(&frame_tx_source("evm-ethereum-bogota")).expect("bogota compiles");
+        let runtime = artifacts[0]
+            .sections
+            .iter()
+            .find(|(name, _)| name.0 == "runtime")
+            .expect("runtime section exists");
+        assert!(runtime.1.bytes.contains(&0xB0), "TXPARAM byte is emitted");
     }
 
     #[test]
@@ -419,7 +601,7 @@ mod tests {
             .expect_err("undefined functions must be rejected");
 
         assert!(error.contains("undefined function"));
-        assert_eq!(compile.optimize().ctx.triple, evm_osaka_triple());
+        assert_eq!(compile.optimize().ctx.triple, evm_triple(EvmVersion::Osaka));
     }
 
     #[test]
