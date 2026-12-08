@@ -249,12 +249,8 @@ fn match_addr_term(
         let inst_data = func.dfg.inst(inst);
         let is = func.inst_set();
 
-        if let Some(cast) = <&Bitcast as InstDowncast>::downcast(is, inst_data) {
-            match_addr_term(func, lpt, biv, *cast.from(), visiting)
-        } else if let Some(cast) = <&IntToPtr as InstDowncast>::downcast(is, inst_data) {
-            match_addr_term(func, lpt, biv, *cast.from(), visiting)
-        } else if let Some(cast) = <&PtrToInt as InstDowncast>::downcast(is, inst_data) {
-            match_addr_term(func, lpt, biv, *cast.from(), visiting)
+        if let Some(from) = same_width_cast_source(func, inst) {
+            match_addr_term(func, lpt, biv, from, visiting)
         } else if let Some(add) = <&Add as InstDowncast>::downcast(is, inst_data) {
             combine_add(
                 match_addr_term(func, lpt, biv, *add.lhs(), visiting)?,
@@ -349,6 +345,31 @@ fn match_gep(func: &Function, biv: AffineIv, gep: &Gep) -> Option<MatchedAffineA
     })
 }
 
+/// The operand of `inst` when it is a `bitcast`, `int_to_ptr` or `ptr_to_int` to a type
+/// of the same width, which keeps the number; a narrower or wider result does not. A
+/// pointer has the width of its integer representation.
+fn same_width_cast_source(func: &Function, inst: InstId) -> Option<ValueId> {
+    let is = func.inst_set();
+    let inst = func.dfg.inst(inst);
+    let (from, to) = <&Bitcast as InstDowncast>::downcast(is, inst)
+        .map(|cast| (*cast.from(), *cast.ty()))
+        .or_else(|| {
+            <&IntToPtr as InstDowncast>::downcast(is, inst).map(|cast| (*cast.from(), *cast.ty()))
+        })
+        .or_else(|| {
+            <&PtrToInt as InstDowncast>::downcast(is, inst).map(|cast| (*cast.from(), *cast.ty()))
+        })?;
+    let ctx = func.ctx();
+    let width = |ty: Type| {
+        if ty.is_pointer(ctx) {
+            ctx.type_layout.pointer_repl()
+        } else {
+            ty
+        }
+    };
+    (width(func.dfg.value_ty(from)) == width(to)).then_some(from)
+}
+
 fn match_index_expr(func: &Function, value: ValueId, biv: AffineIv) -> Option<(i64, i64)> {
     match_index_expr_rec(func, value, biv, &mut FxHashSet::default())
 }
@@ -372,12 +393,8 @@ fn match_index_expr_rec(
         let inst_data = func.dfg.inst(inst);
         let is = func.inst_set();
 
-        if let Some(cast) = <&Bitcast as InstDowncast>::downcast(is, inst_data) {
-            match_index_expr_rec(func, *cast.from(), biv, visiting)
-        } else if let Some(cast) = <&IntToPtr as InstDowncast>::downcast(is, inst_data) {
-            match_index_expr_rec(func, *cast.from(), biv, visiting)
-        } else if let Some(cast) = <&PtrToInt as InstDowncast>::downcast(is, inst_data) {
-            match_index_expr_rec(func, *cast.from(), biv, visiting)
+        if let Some(from) = same_width_cast_source(func, inst) {
+            match_index_expr_rec(func, from, biv, visiting)
         } else if let Some(add) = <&Add as InstDowncast>::downcast(is, inst_data) {
             let (lhs_const, lhs_coeff) = match_index_expr_rec(func, *add.lhs(), biv, visiting)?;
             let (rhs_const, rhs_coeff) = match_index_expr_rec(func, *add.rhs(), biv, visiting)?;
