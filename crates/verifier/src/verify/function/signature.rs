@@ -188,16 +188,21 @@ impl FunctionVerifier<'_> {
                             .with_note(format!("found tag {imm}, enum has {variants} variants")),
                         );
                     }
-                    if self.is_type_valid(*ty) && !is_type_inhabited(self.ctx, *ty) {
-                        self.emit(Diagnostic::error(
-                            DiagnosticCode::InvalidTypeRef,
-                            "SSA value has an uninhabited type",
-                            Location::Value {
-                                func: self.func_ref,
-                                value: value_id,
-                            },
-                        ));
-                    }
+                    let message = if !self.is_type_valid(*ty) {
+                        "immediate value has an invalid type"
+                    } else if !is_type_inhabited(self.ctx, *ty) {
+                        "SSA value has an uninhabited type"
+                    } else {
+                        continue;
+                    };
+                    self.emit(Diagnostic::error(
+                        DiagnosticCode::InvalidTypeRef,
+                        message,
+                        Location::Value {
+                            func: self.func_ref,
+                            value: value_id,
+                        },
+                    ));
                 }
                 Value::Arg { ty, idx } => {
                     if !self.is_type_valid(*ty) {

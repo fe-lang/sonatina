@@ -2484,6 +2484,43 @@ block0:
 }
 
 #[test]
+fn enum_tag_immediates_of_non_enums_are_rejected() {
+    let src = r#"
+target = "evm-ethereum-osaka"
+
+type @pair = { i256, i256 };
+
+func private %f() -> unit {
+block0:
+    return;
+}
+"#;
+
+    let module = parse_module(src).expect("module should parse").module;
+    let func_ref = module.funcs()[0];
+    let pair = module
+        .ctx
+        .with_ty_store(|store| store.lookup_struct("pair"))
+        .unwrap();
+    for enum_ty in [pair, next_missing_compound_ref(&module)] {
+        module.func_store.modify(func_ref, |func| {
+            func.dfg.make_imm_value(Immediate::EnumTag {
+                enum_ty,
+                value: I256::zero(),
+            })
+        });
+    }
+
+    let report = verify_module(&module, &VerifierConfig::for_level(VerificationLevel::Fast));
+    let invalid = report
+        .diagnostics
+        .iter()
+        .filter(|diagnostic| diagnostic.code == DiagnosticCode::InvalidTypeRef)
+        .count();
+    assert_eq!(invalid, 2, "{report}");
+}
+
+#[test]
 fn detached_dfg_block_is_reported_when_disallowed() {
     let src = r#"
 target = "evm-ethereum-london"
