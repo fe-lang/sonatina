@@ -565,6 +565,9 @@ impl<'a> FunctionLegalizer<'a> {
         self.legalize_value_types();
         self.legalize_instructions();
         self.func.rebuild_users();
+        // No instruction reads a source width any more, so constants that
+        // legalized to the same word merge.
+        self.func.dfg.rebuild_value_caches();
         AdceSolver::new().run(self.func);
     }
 
@@ -601,7 +604,16 @@ impl<'a> FunctionLegalizer<'a> {
             self.func.dfg.values[value] = replacement;
         }
 
-        self.func.dfg.rebuild_value_caches();
+        // A narrow constant now holds the same word as a wider one, but
+        // `legalize_instructions` still reads its source width. Drop the
+        // cache entries of rewritten constants; `run` merges them afterwards.
+        let dfg = &mut self.func.dfg;
+        dfg.immediates.retain(|imm, value| {
+            matches!(dfg.values[*value], Value::Immediate { imm: held, .. } if held == *imm)
+        });
+        dfg.zeros.retain(
+            |ty, value| matches!(dfg.values[*value], Value::Zero { ty: held } if held == *ty),
+        );
     }
 
     fn legalize_instructions(&mut self) {

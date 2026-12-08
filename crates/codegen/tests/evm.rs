@@ -259,6 +259,30 @@ block0:
 }
 
 #[test]
+fn narrow_zero_compares_at_its_width() {
+    // Legalized, `zero.i8` is the same word as `zero.i256`, but the signed
+    // compare must still read it as an `i8`: 0 > -1 is true, 0 > 255 is false.
+    assert_i64_cases(
+        r#"func public %compare_narrow_zero() -> i64 {
+block0:
+    v0.i256 = evm_calldata_size;
+    v1.i256 = sub v0 1.i256;
+    v2.i256 = add zero.i256 v1;
+    v3.i8 = trunc v2 i8;
+    v4.i1 = sgt zero.i8 v3;
+    v5.i1 = gt zero.i8 v3;
+    v6.i64 = zext v4 i64;
+    v7.i64 = zext v5 i64;
+    v8.i64 = shl 1.i64 v7;
+    v9.i64 = or v6 v8;
+    return v9;
+}
+"#,
+        &[("compare_narrow_zero", 1)],
+    );
+}
+
+#[test]
 fn fresh_aggregate_routes_run_and_fold_at_all_levels() {
     assert_i64_cases(alias_execution::FRESH_SOURCE, alias_execution::FRESH_CASES);
     // The optimized module, folded once more: what the final IR starts from.
