@@ -2106,7 +2106,8 @@ func public %cache() -> i32 {
         v2.i32 = ptr_to_int $G1 i32;
         v3.i32 = add v0 v1;
         v4.i32 = add v3 v2;
-        return v4;
+        v5.i32 = add v4 zero.i32;
+        return v5;
 }
 "#;
 
@@ -2115,6 +2116,10 @@ func public %cache() -> i32 {
     let func_ref = module.funcs()[0];
 
     module.func_store.modify(func_ref, |func| {
+        let zero = func.dfg.zeros[&Type::I32];
+        func.dfg.make_value(Value::Zero { ty: Type::I32 });
+        func.dfg.zeros.insert(Type::I64, zero);
+
         let imm10 = 10i32.into();
         let imm20 = 20i32.into();
         let val10 = *func
@@ -2161,6 +2166,10 @@ func public %cache() -> i32 {
     assert!(
         has_code(&report1, "IR0703"),
         "expected IR0703, got {report1}"
+    );
+    assert!(
+        has_code(&report1, "IR0704"),
+        "expected IR0704, got {report1}"
     );
     assert_eq!(
         diagnostic_fingerprint(&report1),

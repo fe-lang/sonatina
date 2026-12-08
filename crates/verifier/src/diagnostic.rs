@@ -54,6 +54,7 @@ pub enum DiagnosticCode {
     InstResultMapBroken,
     ImmediateCacheMismatch,
     GlobalCacheMismatch,
+    ZeroCacheMismatch,
 }
 
 impl DiagnosticCode {
@@ -109,6 +110,7 @@ impl DiagnosticCode {
             Self::InstResultMapBroken => 701,
             Self::ImmediateCacheMismatch => 702,
             Self::GlobalCacheMismatch => 703,
+            Self::ZeroCacheMismatch => 704,
         }
     }
 

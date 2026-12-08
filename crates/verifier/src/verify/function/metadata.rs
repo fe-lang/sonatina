@@ -276,6 +276,50 @@ impl FunctionVerifier<'_> {
                     );
                 }
             }
+
+            let mut zero_entries: Vec<_> = self
+                .func
+                .dfg
+                .zeros
+                .iter()
+                .map(|(ty, value_id)| (*ty, *value_id))
+                .collect();
+            zero_entries.sort_by_key(|(ty, value_id)| (value_id.as_u32(), format!("{ty:?}")));
+
+            for (ty, value_id) in zero_entries {
+                let holds_zero = matches!(
+                    self.func.dfg.get_value(value_id),
+                    Some(Value::Zero { ty: actual }) if *actual == ty
+                );
+                if !holds_zero {
+                    self.emit(
+                        Diagnostic::error(
+                            DiagnosticCode::ZeroCacheMismatch,
+                            "zero cache entry does not point to a zero value of its type",
+                            Location::Function(self.func_ref),
+                        )
+                        .with_note(format!("zero {ty:?} -> v{}", value_id.as_u32())),
+                    );
+                }
+            }
+
+            for (value_id, value_data) in self.func.dfg.values_iter() {
+                if let Value::Zero { ty } = value_data
+                    && self.func.dfg.zeros.get(ty) != Some(&value_id)
+                {
+                    self.emit(
+                        Diagnostic::error(
+                            DiagnosticCode::ZeroCacheMismatch,
+                            "zero value does not round-trip through zero cache",
+                            Location::Value {
+                                func: self.func_ref,
+                                value: value_id,
+                            },
+                        )
+                        .with_note(format!("zero {ty:?}")),
+                    );
+                }
+            }
         }
     }
 }
