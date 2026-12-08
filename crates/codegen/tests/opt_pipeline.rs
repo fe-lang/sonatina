@@ -91,6 +91,62 @@ func public %entry(v0.*i64) {{
 }
 
 #[test]
+fn speed_pipeline_inlines_multi_use_helpers_called_in_loops() {
+    // `%mix` has 26 instructions and two calls, both in the loop. Size code
+    // keeps it out of line for the second copy; speed code inlines a call
+    // in a loop, which pays its overhead on every iteration.
+    let steps: String = (2..27)
+        .map(|v| {
+            let op = ["xor", "mul", "add"][v % 3];
+            format!("        v{v}.i256 = {op} v{} v{};\n", v - 1, v - 2)
+        })
+        .collect();
+    let source = format!(
+        r#"
+target = "evm-ethereum-osaka"
+
+func private %mix(v0.i256, v1.i256) -> i256 {{
+    block0:
+{steps}        return v26;
+}}
+
+func public %entry(v0.i256, v1.i256) -> i256 {{
+    block0:
+        jump block1;
+    block1:
+        v2.i256 = phi (0.i256 block0) (v7 block1);
+        v3.i256 = phi (v0 block0) (v6 block1);
+        v4.i256 = call %mix v3 v2;
+        v5.i256 = add v2 1.i256;
+        v6.i256 = call %mix v4 v5;
+        v7.i256 = add v2 2.i256;
+        v8.i1 = lt v7 v1;
+        br v8 block1 block2;
+    block2:
+        return v6;
+}}
+"#
+    );
+    let optimized = |pipeline: Pipeline| {
+        let mut parsed = parse_module(&source).unwrap();
+        pipeline.run(&mut parsed.module);
+        verify_module_or_panic(
+            &parsed.module,
+            &VerifierConfig::for_level(VerificationLevel::Full),
+        );
+        ModuleWriter::new(&parsed.module).dump_string()
+    };
+    let speed = optimized(Pipeline::speed());
+    assert!(!speed.contains("call %mix"), "{speed}");
+    let size = optimized(Pipeline::size());
+    assert!(size.contains("call %mix"), "{size}");
+    let mut charged = Pipeline::speed();
+    charged.inliner_config.loop_calls_skip_multi_use_penalty = false;
+    let charged = optimized(charged);
+    assert!(charged.contains("call %mix"), "{charged}");
+}
+
+#[test]
 fn native_pipelines_keep_arguments_of_recursive_tail_callees() {
     // `halt` ignores what `step` passes it, but `step`'s calls in tail
     // position keep one signature for native code to dispatch through.
