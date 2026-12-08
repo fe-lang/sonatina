@@ -275,13 +275,13 @@ pub struct RangeFacts {
     /// remainder of the minuend or an `and` with it, or a minuend in
     /// `induction_starts` that starts at the subtrahend proves.
     pub guarded_subs: Vec<InstId>,
-    /// `(iv, start)`: the phi `iv` is at least `start`, an argument or an
-    /// instruction result, unsigned, wherever both are defined. Each incoming
-    /// value of `iv` is `start`, `iv`, or `iv` plus an immediate, by an `add`
-    /// or as the sum of a `uaddo`, that cannot wrap on its edge: the edge's
-    /// branch, or a branch into a single-predecessor block between `iv`'s
-    /// block and the edge on the dominator tree, bounds `iv` or proves the
-    /// `uaddo`'s overflow flag false.
+    /// `(iv, start)`: the phi `iv`, in a reachable block, is at least `start`,
+    /// an argument or an instruction result, unsigned, wherever both are
+    /// defined. Each incoming value of `iv` from a reachable predecessor is
+    /// `start`, `iv`, or `iv` plus an immediate, by an `add` or as the sum of a
+    /// `uaddo`, that cannot wrap on its edge: the edge's branch, or a branch
+    /// into a single-predecessor block between `iv`'s block and the edge on the
+    /// dominator tree, bounds `iv` or proves the `uaddo`'s overflow flag false.
     pub induction_starts: Vec<(ValueId, ValueId)>,
 }
 

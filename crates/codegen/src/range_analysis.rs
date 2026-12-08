@@ -332,8 +332,10 @@ impl RangeAnalysis {
 /// its edge. A bound on the phi that the edge's branch, or a branch into a
 /// block between the phi's block and the edge on the dominator tree, proves
 /// keeps the sum from wrapping, as `c < n` does for `c + 1` and `c <= 9` for
-/// `c + 7`, and so does the `uaddo`'s overflow flag being false there. A bound on the sum proves nothing: `c + 1 < n` holds when the sum
-/// wraps to zero.
+/// `c + 7`, and so does the `uaddo`'s overflow flag being false there. A bound
+/// on the sum proves nothing: `c + 1 < n` holds when the sum wraps to zero.
+/// Edges from unreachable predecessors, which never run, pass nothing, so a
+/// phi of an unreachable block has no start.
 ///
 /// Each time the phi's block runs, the phi is then at least the start, as
 /// induction over its runs shows, if the start keeps its value from one run
@@ -381,7 +383,7 @@ fn induction_starts(
                     [lhs, rhs] if rhs == iv => lhs,
                     _ => return false,
                 };
-                let Some(step) = func.dfg.value_imm(step) else {
+                let Some(step) = func.dfg.value_const_imm(step) else {
                     return false;
                 };
                 if func.dfg.inst_result_at(inst, 0) != Some(value) {
@@ -424,7 +426,7 @@ fn induction_starts(
                                 (BinaryInstKind::Le, false) if rhs == iv => (lhs, true),
                                 _ => return false,
                             };
-                            match func.dfg.value_imm(bound).map(imm_to_unsigned) {
+                            match func.dfg.value_const_imm(bound).map(imm_to_unsigned) {
                                 Some(bound) if strict => bound.saturating_sub(U256::one()) <= room,
                                 Some(bound) => bound <= room,
                                 None => strict && unsigned_max(ty) - U256::one() <= room,
@@ -436,7 +438,8 @@ fn induction_starts(
             };
             let mut start = None;
             if phi.args().iter().all(|&(value, pred)| {
-                value == iv
+                !dom.is_reachable(pred)
+                    || value == iv
                     || steps_without_wrap(value, pred)
                     || *start.get_or_insert(value) == value
             }) && let Some(start) = start
@@ -450,13 +453,14 @@ fn induction_starts(
 }
 
 /// The condition of `from`'s two-way branch, with its value on the edge to
-/// `to`.
+/// `to`, if `to` is one of its two destinations.
 fn branch_condition(func: &Function, from: BlockId, to: BlockId) -> Option<(ValueId, bool)> {
     let term = func.layout.last_inst_of(from)?;
     let BranchKind::Br(br) = func.dfg.branch_info(term)?.branch_kind() else {
         return None;
     };
-    (br.nz_dest() != br.z_dest()).then(|| (*br.cond(), *br.nz_dest() == to))
+    let (nz, z) = (*br.nz_dest(), *br.z_dest());
+    (nz != z && (nz == to || z == to)).then(|| (*br.cond(), nz == to))
 }
 
 /// The `sub` and `usubo` instructions whose `lhs >= rhs` a dominating unsigned
@@ -3338,6 +3342,104 @@ func public %f(v0.i256, v1.i256) -> i256 {
             assert!(facts.unreachable.is_empty());
             let blocks: Vec<_> = facts.entry.iter().map(|(block, _)| *block).collect();
             assert_eq!(blocks, [BlockId(0), BlockId(1), BlockId(2)]);
+        });
+    }
+
+    /// Unreachable blocks never run, and the fast verifier checks no dominance
+    /// in them: the first phi starts at a value defined after it. The
+    /// induction starts ignore the edges from unreachable predecessors, as the
+    /// fixpoint's phi joins do, so a phi of an unreachable block has none.
+    #[test]
+    fn induction_starts_ignore_unreachable_edges() {
+        let parsed = sonatina_parser::parse_module(
+            r#"
+target = "evm-ethereum-osaka"
+
+func public %dead_phi_exports_bogus_start(v0.i256) -> i256 {
+    block0:
+        return v0;
+
+    block1:
+        jump block2;
+
+    block2:
+        v1.i256 = phi (v2 block1) (v3 block3);
+        v2.i256 = sub v0 1.i256;
+        v4.i1 = lt v1 3.i256;
+        br v4 block3 block4;
+
+    block3:
+        v3.i256 = add v1 1.i256;
+        v5.i1 = lt v1 3.i256;
+        br v5 block2 block4;
+
+    block4:
+        return v1;
+}
+
+func public %dead_pred(v0.i256, v1.i256) -> i256 {
+    block0:
+        jump block1;
+
+    block1:
+        v2.i256 = phi (v0 block0) (v4 block2) (v1 block4);
+        v3.i1 = lt v2 3.i256;
+        br v3 block2 block3;
+
+    block2:
+        v4.i256 = add v2 1.i256;
+        jump block1;
+
+    block3:
+        return v2;
+
+    block4:
+        jump block1;
+}
+"#,
+        )
+        .unwrap();
+        let funcs = parsed.module.funcs();
+        parsed.module.func_store.view(funcs[0], |func| {
+            let facts = compute_analysis(func).export(func);
+            assert!(facts.induction_starts.is_empty());
+        });
+        let value = |name| parsed.debug.value(funcs[1], name).unwrap();
+        parsed.module.func_store.view(funcs[1], |func| {
+            let facts = compute_analysis(func).export(func);
+            assert_eq!(facts.induction_starts, [(value("v2"), value("v0"))]);
+        });
+    }
+
+    #[test]
+    fn branch_condition_reads_only_the_branch_edges() {
+        let parsed = sonatina_parser::parse_module(
+            r#"
+target = "evm-ethereum-osaka"
+
+func public %f(v0.i1) -> i256 {
+    block0:
+        br v0 block1 block2;
+
+    block1:
+        return 1.i256;
+
+    block2:
+        return 2.i256;
+
+    block3:
+        return 3.i256;
+}
+"#,
+        )
+        .unwrap();
+        let func_ref = parsed.module.funcs()[0];
+        let cond = parsed.debug.value(func_ref, "v0").unwrap();
+        parsed.module.func_store.view(func_ref, |func| {
+            let edge = |to| branch_condition(func, BlockId(0), BlockId(to));
+            assert_eq!(edge(1), Some((cond, true)));
+            assert_eq!(edge(2), Some((cond, false)));
+            assert_eq!(edge(3), None);
         });
     }
 
