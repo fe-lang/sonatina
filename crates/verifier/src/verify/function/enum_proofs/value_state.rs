@@ -546,20 +546,54 @@ impl ValueState {
         }
         // A sparse source summary replaces reference provenance in existing
         // concrete/symbolic cells too; stale overrides must not shadow it.
-        let keys: BTreeSet<_> = self
+        let stored: BTreeSet<_> = self
             .children
             .keys()
             .chain(source.children.keys())
             .copied()
             .collect();
+        // A cell neither side stores has its parent's completeness, which sets
+        // its provenance: unknown if complete, unwritten if not. Where the
+        // parents differ, such a cell takes the source's provenance too.
+        let mut keys = stored.clone();
+        if self.complete != source.complete {
+            match self.ty.resolve_compound(ctx) {
+                Some(CompoundType::Struct(record)) => keys.extend(
+                    record
+                        .fields
+                        .iter()
+                        .enumerate()
+                        .map(|(i, _)| Step::Index(Index::Constant(i))),
+                ),
+                Some(CompoundType::Array { len, .. }) if len != 0 => {
+                    keys.insert(Step::Index(Index::Unknown));
+                }
+                Some(CompoundType::Enum(enumeration)) => {
+                    keys.extend(enumeration.variants.iter().enumerate().flat_map(
+                        |(v, variant)| {
+                            variant
+                                .fields
+                                .iter()
+                                .enumerate()
+                                .map(move |(i, _)| Step::Payload(v as u32, i))
+                        },
+                    ));
+                }
+                _ => {}
+            }
+        }
         for step in keys {
             let (mut target, child) = if step == Step::Index(Index::Unknown) {
                 (self.array_default(ctx), source.array_default(ctx))
             } else {
                 (self.child(ctx, step), source.child(ctx, step))
             };
+            let before = target.clone();
             target.copy_references(ctx, &child);
-            self.insert_child(step, target);
+            // Cells without references stay implicit.
+            if stored.contains(&step) || !Arc::ptr_eq(&before.0, &target.0) {
+                self.insert_child(step, target);
+            }
         }
     }
 

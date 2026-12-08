@@ -98,6 +98,8 @@ fn worklist_order_does_not_change_the_solution() {
         include_str!("../../../../tests/fixtures/enum_contract/assertion-revisit.sntn"),
         include_str!("../../../../tests/fixtures/enum_contract/undefined-merge-strict-write.sntn"),
         include_str!("../../../../tests/fixtures/enum_contract/undefined-merge-guarded-view.sntn"),
+        include_str!("../../../../tests/fixtures/enum_contract/nested-enum-phi-chain.sntn"),
+        include_str!("../../../../tests/fixtures/enum_contract/nested-enum-tuple-phi-chain.sntn"),
         r#"
 target = "evm-ethereum-osaka"
 type @E = enum { #None, #Some(i256) };

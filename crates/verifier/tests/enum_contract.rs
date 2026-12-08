@@ -1482,6 +1482,45 @@ fn errors(source: &str) -> Vec<String> {
     standard
 }
 
+// A `None` inner enum stores no reference. Merged through a phi chain with a
+// `Some` holding one, it must not make that reference unknown at the read,
+// whichever arm reaches the merge first. A reference of unknown provenance
+// in either arm still reaches the read.
+#[test]
+fn nested_enum_phi_chains_keep_payload_reference_provenance() {
+    let unknown = " v60.objref<@UnknownHolder> = obj.alloc @UnknownHolder;
+ v61.objref<objref<i256>> = obj.proj v60 0.i8;
+ v62.objref<i256> = obj.load v61;
+ v63.objref<i256> = call %identity v62;
+";
+    for source in [
+        include_str!("fixtures/enum_contract/nested-enum-phi-chain.sntn"),
+        include_str!("fixtures/enum_contract/nested-enum-tuple-phi-chain.sntn"),
+    ] {
+        let run = execute(source, 128);
+        assert_eq!(run.invalid_reads(), 0);
+        assert_eq!(run.returned, 4);
+        let source = source
+            .replace(
+                "type @Inner",
+                "type @UnknownHolder = { objref<i256> };\ntype @Inner",
+            )
+            .replace(
+                "func private %entry",
+                "func private %identity(v0.objref<i256>) -> objref<i256> {\nblock0:\n return v0;\n}\nfunc private %entry",
+            );
+        for value in ["v10", "v30"] {
+            let none = format!(" {value}.@Inner = enum.make @Inner #None;");
+            let some = format!("{unknown} {value}.@Inner = enum.make @Inner #Some v63;");
+            assert_eq!(
+                errors(&source.replace(&none, &some)),
+                ["unknown local reference provenance"],
+                "{value}: {source}"
+            );
+        }
+    }
+}
+
 #[test]
 fn undefined_reference_phi_takes_defined_provenance() {
     // An undefined reference names no location, so its merge with a defined
