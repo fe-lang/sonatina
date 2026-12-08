@@ -211,10 +211,14 @@ pub(super) fn lower_tag_immediates(function: &mut Function) -> bool {
 
     let tags: Vec<_> = function
         .dfg
-        .immediates
-        .iter()
-        .filter(|(imm, _)| matches!(imm, Immediate::EnumTag { .. }))
-        .map(|(&imm, &value)| (imm, value))
+        .values_iter()
+        .filter_map(|(value, data)| match *data {
+            Value::Immediate {
+                imm: imm @ Immediate::EnumTag { .. },
+                ..
+            } => Some((imm, value)),
+            _ => None,
+        })
         .collect();
     for &(imm, value) in &tags {
         let lowered = lower_imm_tag(function.ctx(), imm);

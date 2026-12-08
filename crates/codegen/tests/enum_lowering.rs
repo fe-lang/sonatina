@@ -8,7 +8,7 @@ use sonatina_codegen::{
     transform::aggregate::{EnumTagLower, ObjectLowerToMemory},
 };
 use sonatina_ir::{
-    I256, Immediate, Linkage, Module, Signature, Type,
+    I256, Immediate, Linkage, Module, Signature, Type, Value,
     builder::{ModuleBuilder, ObjectBuilder},
     func_cursor::InstInserter,
     global_variable::{GlobalVariableData, GvInitializer},
@@ -810,4 +810,58 @@ fn enum_tags_lay_out_without_their_enums() {
             Some(1)
         );
     }
+}
+
+#[test]
+fn native_tag_lowering_merges_colliding_tags() {
+    let source = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/test_files/enum_lowering/tag_immediates.sntn"
+    ))
+    .unwrap()
+    .replace("evm-ethereum-osaka", "aarch64-unknown-native");
+    let module = sonatina_parser::parse_module(&source).unwrap().module;
+    let func = lookup_func(&module, "both_set");
+    // Move every use of `1.enumtag(@Flag)` to a value missing from the cache.
+    module.func_store.modify(func, |function| {
+        let enum_ty = function
+            .ctx()
+            .with_ty_store(|store| store.lookup_enum("Flag"))
+            .unwrap();
+        let imm = Immediate::EnumTag {
+            enum_ty,
+            value: I256::one(),
+        };
+        let uncached = function
+            .dfg
+            .make_value(Value::Immediate { imm, ty: imm.ty() });
+        function
+            .dfg
+            .change_to_alias(function.dfg.immediates[&imm], uncached);
+    });
+
+    EnumTagLower.run(&module);
+
+    // Natively `enum.tag` keeps producing the lowered tag, which type checks reject.
+    let report = verify_module(
+        &module,
+        &VerifierConfig {
+            check_value_caches: true,
+            ..VerifierConfig::for_level(VerificationLevel::Fast)
+        },
+    );
+    assert!(!report.has_errors(), "{report}");
+    // Both enums' tags and the returned constants are `0.i1` and `1.i1`.
+    let imms: Vec<_> = module.func_store.view(func, |function| {
+        function
+            .dfg
+            .values_iter()
+            .filter_map(|(_, value)| match value {
+                Value::Immediate { imm, .. } => Some(*imm),
+                _ => None,
+            })
+            .collect()
+    });
+    assert_eq!(imms.len(), 2, "{imms:?}");
+    assert!(imms.iter().all(|imm| imm.ty() == Type::I1), "{imms:?}");
 }
