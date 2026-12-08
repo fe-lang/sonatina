@@ -3230,6 +3230,36 @@ block0:
         }
     }
 
+    /// Narrow constants legalize to the words of their `i256` twins and merge
+    /// with them.
+    #[test]
+    fn legalized_narrow_constants_merge_with_their_words() {
+        let parsed = parse(
+            r#"
+target = "evm-ethereum-osaka"
+
+func public %entry(v0.i8, v1.i256) -> i256 {
+block0:
+    v2.i8 = add v0 0.i8;
+    v3.i256 = add v1 0.i256;
+    v4.i8 = sub v2 zero.i8;
+    v5.i256 = sub v3 zero.i256;
+    v6.i256 = zext v4 i256;
+    v7.i256 = add v5 v6;
+    return v7;
+}
+"#,
+        );
+        let funcs = parsed.module.funcs();
+        legalize_evm_section(&parsed.module, &funcs);
+
+        let report = verify_module(
+            &parsed.module,
+            &VerifierConfig::for_level(VerificationLevel::Full),
+        );
+        assert!(!report.has_errors(), "{report}");
+    }
+
     #[test]
     fn memory_copies_lower_to_mcopy() {
         let dumped = legalize_and_dump(
