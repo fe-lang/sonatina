@@ -48,7 +48,13 @@ pub(super) struct FunctionVerifier<'a> {
     pub(super) declared_embed_symbols: Option<&'a FxHashSet<EmbedSymbol>>,
     pub(super) cfg: &'a VerifierConfig,
     pub(super) report: VerificationReport,
-    has_errors: bool,
+    /// Error diagnostics emitted, whether or not `max_diagnostics` let the
+    /// report keep them.
+    errors: usize,
+    /// Instructions whose own type rules reported an error, and how many
+    /// errors those rules reported in all.
+    type_rejected: FxHashSet<InstId>,
+    type_errors: usize,
 
     pub(super) block_order: Vec<BlockId>,
     pub(super) block_to_insts: FxHashMap<BlockId, Vec<InstId>>,
@@ -163,7 +169,9 @@ impl<'a> FunctionVerifier<'a> {
             declared_embed_symbols,
             cfg,
             report: VerificationReport::default(),
-            has_errors: false,
+            errors: 0,
+            type_rejected: FxHashSet::default(),
+            type_errors: 0,
             block_order: Vec::new(),
             block_to_insts: FxHashMap::default(),
             inst_to_block: FxHashMap::default(),
@@ -188,7 +196,7 @@ impl<'a> FunctionVerifier<'a> {
         self.run_pass::<DominancePass>();
         self.run_pass::<MetadataPass>();
         self.run_pass::<EvmFixedMemoryPass>();
-        if self.cfg.should_check_types() && !self.has_errors {
+        if self.cfg.should_check_types() && self.errors == 0 {
             self.check_readonly_args();
             enum_proofs::verify(self);
         }
@@ -201,7 +209,7 @@ impl<'a> FunctionVerifier<'a> {
     }
 
     pub(super) fn emit(&mut self, diagnostic: Diagnostic) {
-        self.has_errors |= diagnostic.is_error();
+        self.errors += usize::from(diagnostic.is_error());
         let diagnostic = self.with_diagnostic_context(diagnostic);
         self.report.push(diagnostic, self.cfg.max_diagnostics);
     }

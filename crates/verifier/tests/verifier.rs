@@ -2695,6 +2695,67 @@ fn evm_region_check_tolerates_unstorable_memory_types() {
     }
 }
 
+/// Both instructions leave the region, and the `mload`, of a function type,
+/// fails its type rules. A module that declares a limit skips only the
+/// `mload`; one that declares none skips the function, since the payload
+/// classifier reads whole halt blocks.
+#[test]
+fn evm_region_check_skips_ill_typed_instructions() {
+    let body =
+        "v1.i256 = mload 2048.i256 i256;\n        mstore 2048.i256 v0 i256;\n        return;";
+    for (header, expected) in [("evm_fixed_memory_limit = 0x400", 1), ("", 0)] {
+        for (level, report) in verify_edited_evm_entry(header, body, set_function_type) {
+            let fixed_memory = report
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == DiagnosticCode::EvmFixedMemoryOutOfBounds)
+                .count();
+            assert!(
+                has_code(&report, "IR0605") && fixed_memory == expected,
+                "{level:?} `{header}`: expected IR0605 and {expected} IR0612, got {report}"
+            );
+        }
+    }
+}
+
+/// The deleted `evm_calldata_load` result skips the region check even when
+/// the `mload` type error has filled the report.
+#[test]
+fn evm_region_check_counts_errors_past_max_diagnostics() {
+    let src = r#"
+target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x400
+func public %entry() {
+    block0:
+        v0.i256 = mload 2048.i256 i256;
+        v1.i256 = evm_calldata_load 0.i256;
+        return;
+}
+"#;
+    let module = parse_module(src).expect("module should parse").module;
+    module.func_store.modify(module.funcs()[0], |func| {
+        let block = func.layout.entry_block().expect("entry block should exist");
+        let load = func
+            .layout
+            .first_inst_of(block)
+            .expect("mload should exist");
+        set_function_type(func, load);
+        let calldata_load = func
+            .layout
+            .next_inst_of(load)
+            .expect("evm_calldata_load should exist");
+        let result = func
+            .dfg
+            .inst_result(calldata_load)
+            .expect("result should exist");
+        func.dfg.delete_value(result);
+    });
+    let mut cfg = VerifierConfig::for_level(VerificationLevel::Standard);
+    cfg.max_diagnostics = 1;
+    let report = verify_module(&module, &cfg);
+    assert!(has_code(&report, "IR0605"), "expected IR0605, got {report}");
+}
+
 #[test]
 fn inst_diagnostic_includes_function_name_and_opcode_context() {
     let src = r#"

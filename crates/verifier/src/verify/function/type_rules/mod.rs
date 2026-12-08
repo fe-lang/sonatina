@@ -35,27 +35,37 @@ impl FunctionVerifier<'_> {
             let Some(inst) = self.func.dfg.get_inst(inst_id) else {
                 continue;
             };
+            let errors = self.errors;
             self.verify_inst_type(inst_id, inst);
+            if self.errors > errors {
+                self.type_rejected.insert(inst_id);
+                self.type_errors += self.errors - errors;
+            }
         }
     }
 
     /// Checks the fixed region a module declares, or the `[0, 0xa0)` an EVM
     /// module that declares none gets, which the payload of a halt may leave
     /// (`docs/memory.md`, E2). The rule reads instruction effects, which assume
-    /// well-formed, well-typed instructions, so it runs only on a function
-    /// that every other check has accepted.
+    /// a well-formed function and a well-typed instruction, so it skips a
+    /// function with any error outside the type rules, and an instruction
+    /// whose own type rules failed. In a module that declares no limit, the
+    /// payload classifier reads whole halt blocks, so a type error anywhere
+    /// skips the function.
     pub(super) fn check_evm_fixed_memory(&mut self) {
-        if self.has_errors {
+        if self.errors > self.type_errors {
             return;
         }
-        let insts = self.layout_insts();
         if let Some(limit) = self.ctx.evm_fixed_memory_limit() {
-            for inst_id in insts {
-                self.verify_evm_fixed_memory_access(inst_id, limit, true);
+            for inst_id in self.layout_insts() {
+                if !self.type_rejected.contains(&inst_id) {
+                    self.verify_evm_fixed_memory_access(inst_id, limit, true);
+                }
             }
-        } else if self.ctx.triple.architecture == Architecture::Evm {
+        } else if self.type_rejected.is_empty() && self.ctx.triple.architecture == Architecture::Evm
+        {
             let payload = terminal_payload_insts(self.func);
-            for inst_id in insts {
+            for inst_id in self.layout_insts() {
                 if !payload.contains(&inst_id) {
                     self.verify_evm_fixed_memory_access(inst_id, 0xa0, false);
                 }
