@@ -3,10 +3,10 @@ use cranelift_entity::entity_impl;
 use smallvec::SmallVec;
 
 use crate::{
-    DataFlowGraph, I256, Immediate, InstDowncast, InstId, Type, ValueId,
+    DataFlowGraph, I256, Immediate, InstId, Type, ValueId,
     bitset::BitSet,
     inst::{
-        SideEffect, control_flow,
+        control_flow,
         data::{self, Memcopy, Memzero},
         evm::{
             EvmAddress, EvmBalance, EvmBaseFee, EvmBlobBaseFee, EvmBlobHash, EvmBlockHash, EvmCall,
@@ -343,16 +343,19 @@ impl FuncEffectSummary {
 }
 
 pub fn summarize_inst_effects(dfg: &DataFlowGraph, inst_id: InstId) -> InstEffectSummary {
-    classify_inst_effects_with(dfg, inst_id, SummaryEffectSink::default())
+    let mut summary = InstEffectSummary::default();
+    dfg.inst(inst_id).record_effects(dfg, inst_id, &mut summary);
+    summary
 }
 
 pub fn classify_inst_effects(dfg: &DataFlowGraph, inst_id: InstId) -> InstEffects {
-    classify_inst_effects_with(dfg, inst_id, DetailedEffectSink::default())
+    let mut effects = InstEffects::default();
+    dfg.inst(inst_id).record_effects(dfg, inst_id, &mut effects);
+    effects
 }
 
-trait EffectSink {
-    type Output;
-
+/// Receives the effects an instruction records.
+pub trait EffectSink {
     fn read_exact(&mut self, space: AddressSpaceId, addr: ValueId, bytes: u32, ty: Type);
     fn write_exact(&mut self, space: AddressSpaceId, addr: ValueId, bytes: u32, ty: Type);
     fn read_exact_imm(&mut self, space: AddressSpaceId, addr: Immediate, bytes: u32, ty: Type);
@@ -367,25 +370,21 @@ trait EffectSink {
     fn read_whole(&mut self, space: AddressSpaceId);
     fn write_whole(&mut self, space: AddressSpaceId);
     fn add_other(&mut self, other: OtherEffects);
-    fn finish(self) -> Self::Output;
 }
 
-#[derive(Default)]
-struct DetailedEffectSink {
-    effects: InstEffects,
+/// The effects of one instruction kind, a supertrait of [`Inst`] so that
+/// classifying an instruction is one call on its kind. `#[derive(Inst)]`
+/// implements it, recording nothing, for every kind that declares no side
+/// effect; this module implements it for every kind that declares one.
+///
+/// [`Inst`]: crate::Inst
+pub trait RecordEffects {
+    fn record_effects(&self, dfg: &DataFlowGraph, inst_id: InstId, sink: &mut dyn EffectSink);
 }
 
-impl DetailedEffectSink {
-    fn push_access(&mut self, access: MemoryAccess) {
-        self.effects.accesses.push(access);
-    }
-}
-
-impl EffectSink for DetailedEffectSink {
-    type Output = InstEffects;
-
+impl EffectSink for InstEffects {
     fn read_exact(&mut self, space: AddressSpaceId, addr: ValueId, bytes: u32, ty: Type) {
-        self.push_access(MemoryAccess {
+        self.accesses.push(MemoryAccess {
             space,
             kind: AccessKind::Read,
             must_happen: true,
@@ -394,7 +393,7 @@ impl EffectSink for DetailedEffectSink {
     }
 
     fn write_exact(&mut self, space: AddressSpaceId, addr: ValueId, bytes: u32, ty: Type) {
-        self.push_access(MemoryAccess {
+        self.accesses.push(MemoryAccess {
             space,
             kind: AccessKind::Write,
             must_happen: true,
@@ -403,7 +402,7 @@ impl EffectSink for DetailedEffectSink {
     }
 
     fn read_exact_imm(&mut self, space: AddressSpaceId, addr: Immediate, bytes: u32, ty: Type) {
-        self.push_access(MemoryAccess {
+        self.accesses.push(MemoryAccess {
             space,
             kind: AccessKind::Read,
             must_happen: true,
@@ -412,7 +411,7 @@ impl EffectSink for DetailedEffectSink {
     }
 
     fn write_exact_imm(&mut self, space: AddressSpaceId, addr: Immediate, bytes: u32, ty: Type) {
-        self.push_access(MemoryAccess {
+        self.accesses.push(MemoryAccess {
             space,
             kind: AccessKind::Write,
             must_happen: true,
@@ -421,7 +420,7 @@ impl EffectSink for DetailedEffectSink {
     }
 
     fn read_keyed(&mut self, space: AddressSpaceId, key: ValueId, bytes: u32) {
-        self.push_access(MemoryAccess {
+        self.accesses.push(MemoryAccess {
             space,
             kind: AccessKind::Read,
             must_happen: true,
@@ -430,7 +429,7 @@ impl EffectSink for DetailedEffectSink {
     }
 
     fn write_keyed(&mut self, space: AddressSpaceId, key: ValueId, bytes: u32) {
-        self.push_access(MemoryAccess {
+        self.accesses.push(MemoryAccess {
             space,
             kind: AccessKind::Write,
             must_happen: true,
@@ -439,7 +438,7 @@ impl EffectSink for DetailedEffectSink {
     }
 
     fn read_range(&mut self, space: AddressSpaceId, addr: ValueId, len: ValueId) {
-        self.push_access(MemoryAccess {
+        self.accesses.push(MemoryAccess {
             space,
             kind: AccessKind::Read,
             must_happen: false,
@@ -448,7 +447,7 @@ impl EffectSink for DetailedEffectSink {
     }
 
     fn write_range(&mut self, space: AddressSpaceId, addr: ValueId, len: ValueId) {
-        self.push_access(MemoryAccess {
+        self.accesses.push(MemoryAccess {
             space,
             kind: AccessKind::Write,
             must_happen: true,
@@ -457,7 +456,7 @@ impl EffectSink for DetailedEffectSink {
     }
 
     fn may_write_range(&mut self, space: AddressSpaceId, addr: ValueId, len: ValueId) {
-        self.push_access(MemoryAccess {
+        self.accesses.push(MemoryAccess {
             space,
             kind: AccessKind::Write,
             must_happen: false,
@@ -466,7 +465,7 @@ impl EffectSink for DetailedEffectSink {
     }
 
     fn read_whole(&mut self, space: AddressSpaceId) {
-        self.push_access(MemoryAccess {
+        self.accesses.push(MemoryAccess {
             space,
             kind: AccessKind::Read,
             must_happen: false,
@@ -475,7 +474,7 @@ impl EffectSink for DetailedEffectSink {
     }
 
     fn write_whole(&mut self, space: AddressSpaceId) {
-        self.push_access(MemoryAccess {
+        self.accesses.push(MemoryAccess {
             space,
             kind: AccessKind::Write,
             must_happen: false,
@@ -484,20 +483,11 @@ impl EffectSink for DetailedEffectSink {
     }
 
     fn add_other(&mut self, other: OtherEffects) {
-        self.effects.other |= other;
-    }
-
-    fn finish(self) -> Self::Output {
-        self.effects
+        self.other |= other;
     }
 }
 
-#[derive(Default)]
-struct SummaryEffectSink {
-    bits: EffectBits,
-}
-
-impl SummaryEffectSink {
+impl InstEffectSummary {
     fn record_access(&mut self, kind: AccessKind) {
         match kind {
             AccessKind::Read => self.bits.insert(EffectBits::MEM_READ),
@@ -506,9 +496,7 @@ impl SummaryEffectSink {
     }
 }
 
-impl EffectSink for SummaryEffectSink {
-    type Output = InstEffectSummary;
-
+impl EffectSink for InstEffectSummary {
     fn read_exact(&mut self, _: AddressSpaceId, _: ValueId, _: u32, _: Type) {
         self.record_access(AccessKind::Read);
     }
@@ -567,370 +555,191 @@ impl EffectSink for SummaryEffectSink {
             self.bits.insert(EffectBits::ALLOC);
         }
     }
-
-    fn finish(self) -> Self::Output {
-        InstEffectSummary::from_bits(self.bits)
-    }
 }
 
-fn classify_inst_effects_with<S: EffectSink>(
-    dfg: &DataFlowGraph,
-    inst_id: InstId,
-    sink: S,
-) -> S::Output {
-    // Every instruction kind with modeled effects declares a side effect, so a
-    // declared-pure instruction matches none of them and records nothing.
-    // Most instructions are pure; skip testing them against every kind.
-    if dfg.inst(inst_id).declared_effect_hint() == SideEffect::None {
-        debug_assert_eq!(
-            classify_declared_effects_with(dfg, inst_id, DetailedEffectSink::default()),
-            InstEffects::default(),
-            "an instruction with modeled effects declares no side effect",
-        );
-        return sink.finish();
-    }
-    classify_declared_effects_with(dfg, inst_id, sink)
-}
-
-fn classify_declared_effects_with<S: EffectSink>(
-    dfg: &DataFlowGraph,
-    inst_id: InstId,
-    mut sink: S,
-) -> S::Output {
-    let inst = dfg.inst(inst_id);
-    let spaces = dfg.ctx.address_spaces();
-
-    if let Some(mload) = dfg.downcast::<&data::Mload>(inst_id) {
-        let bytes = dfg.ctx.size_of_unchecked(*mload.ty()) as u32;
-        sink.read_exact(spaces.default_space(), *mload.addr(), bytes, *mload.ty());
-        return sink.finish();
-    }
-
-    if let Some(mstore) = dfg.downcast::<&data::Mstore>(inst_id) {
-        let bytes = dfg.ctx.size_of_unchecked(*mstore.ty()) as u32;
-        sink.write_exact(spaces.default_space(), *mstore.addr(), bytes, *mstore.ty());
-        return sink.finish();
-    }
-
-    if let Some(mload) = dfg.downcast::<&EvmMload>(inst_id) {
-        sink.read_exact(MEMORY, *mload.addr(), EVM_WORD_BYTES, Type::I256);
-        return sink.finish();
-    }
-
-    if let Some(mload) = dfg.downcast::<&EvmMloadBytes>(inst_id) {
-        if let Some(imm) = dfg.value_const_imm(*mload.len())
-            && let Some(bytes) = imm.to_nonnegative_usize()
-            && bytes <= EVM_WORD_BYTES as usize
-        {
-            if bytes > 0 {
-                sink.read_exact(MEMORY, *mload.addr(), bytes as u32, Type::I256);
+/// Implements [`RecordEffects`] for each listed kind with the body after it,
+/// whose parameters bind the instruction, its DFG, its id and the sink.
+macro_rules! record_effects {
+    ($(
+        $($ty:ty),+ => |$inst:pat_param, $dfg:pat_param, $id:pat_param, $sink:pat_param| $body:expr;
+    )+) => {
+        $($(
+            impl RecordEffects for $ty {
+                fn record_effects(
+                    &self,
+                    dfg: &DataFlowGraph,
+                    inst_id: InstId,
+                    sink: &mut dyn EffectSink,
+                ) {
+                    let ($inst, $dfg, $id, $sink) = (self, dfg, inst_id, sink);
+                    $body
+                }
             }
-        } else {
-            sink.read_range(MEMORY, *mload.addr(), *mload.len());
-        }
-        return sink.finish();
-    }
+        )+)+
+    };
+}
 
-    if let Some(mstore) = dfg.downcast::<&EvmMstore>(inst_id) {
-        sink.write_exact(MEMORY, *mstore.addr(), EVM_WORD_BYTES, Type::I256);
-        return sink.finish();
-    }
-
-    if dfg.downcast::<&data::Alloca>(inst_id).is_some() {
-        sink.add_other(OtherEffects::ALLOC);
-        return sink.finish();
-    }
-
-    if dfg.downcast::<&data::ObjAlloc>(inst_id).is_some() {
-        sink.add_other(OtherEffects::ALLOC);
-        return sink.finish();
-    }
-
-    if dfg.downcast::<&data::ObjLoad>(inst_id).is_some() {
-        sink.add_other(OtherEffects::OBSERVE);
-        return sink.finish();
-    }
-
-    if dfg.downcast::<&data::ObjStore>(inst_id).is_some() {
-        sink.add_other(OtherEffects::MUTATE);
-        return sink.finish();
-    }
-
-    if dfg.downcast::<&data::BlackBox>(inst_id).is_some() {
-        sink.add_other(OtherEffects::OBSERVE | OtherEffects::MUTATE);
-        return sink.finish();
-    }
-
-    if dfg.downcast::<&data::EnumGetTag>(inst_id).is_some() {
-        sink.add_other(OtherEffects::OBSERVE);
-        return sink.finish();
-    }
-
-    if dfg.downcast::<&data::EnumAssertVariant>(inst_id).is_some() {
-        sink.add_other(OtherEffects::OBSERVE | OtherEffects::CONTROL);
-        return sink.finish();
-    }
-
-    if dfg
-        .downcast::<&data::EnumAssertVariantRef>(inst_id)
-        .is_some()
-    {
-        sink.add_other(OtherEffects::OBSERVE);
-        return sink.finish();
-    }
-
-    if dfg.downcast::<&data::EnumSetTag>(inst_id).is_some()
-        || dfg.downcast::<&data::EnumWriteVariant>(inst_id).is_some()
-    {
-        sink.add_other(OtherEffects::MUTATE);
-        return sink.finish();
-    }
-
-    if let Some(call) = dfg.call_info(inst_id) {
-        record_func_summary(&mut sink, &dfg.ctx.func_effects(call.callee()), spaces);
-        return sink.finish();
-    }
-
-    if let Some(mstore8) = dfg.downcast::<&EvmMstore8>(inst_id) {
-        sink.write_exact(MEMORY, *mstore8.addr(), 1, Type::I8);
-        return sink.finish();
-    }
-
-    if let Some(sload) = dfg.downcast::<&EvmSload>(inst_id) {
-        sink.read_keyed(STORAGE, *sload.key(), EVM_WORD_BYTES);
-        return sink.finish();
-    }
-
-    if let Some(sstore) = dfg.downcast::<&EvmSstore>(inst_id) {
-        sink.write_keyed(STORAGE, *sstore.key(), EVM_WORD_BYTES);
-        return sink.finish();
-    }
-
-    if let Some(tload) = dfg.downcast::<&EvmTload>(inst_id) {
-        sink.read_keyed(TRANSIENT, *tload.key(), EVM_WORD_BYTES);
-        return sink.finish();
-    }
-
-    if let Some(tstore) = dfg.downcast::<&EvmTstore>(inst_id) {
-        sink.write_keyed(TRANSIENT, *tstore.key(), EVM_WORD_BYTES);
-        return sink.finish();
-    }
-
-    if let Some(calldata_load) = dfg.downcast::<&EvmCalldataLoad>(inst_id) {
-        let ty = dfg
-            .inst_result(inst_id)
-            .map(|value| dfg.value_ty(value))
-            .unwrap_or(Type::I256);
-        sink.read_exact(CALLDATA, *calldata_load.data_offset(), EVM_WORD_BYTES, ty);
-        return sink.finish();
-    }
-
-    if let Some(code_load) = dfg.downcast::<&EvmCodeLoad>(inst_id) {
-        sink.read_exact(CODE, *code_load.code_offset(), EVM_WORD_BYTES, Type::I256);
-        return sink.finish();
-    }
-
-    if let Some(keccak) = dfg.downcast::<&EvmKeccak256>(inst_id) {
-        sink.read_range(MEMORY, *keccak.addr(), *keccak.len());
-        return sink.finish();
-    }
-
-    if let Some(copy) = dfg.downcast::<&EvmCalldataCopy>(inst_id) {
-        sink.read_range(CALLDATA, *copy.data_offset(), *copy.len());
-        sink.write_range(MEMORY, *copy.dst_addr(), *copy.len());
-        return sink.finish();
-    }
-
-    if let Some(copy) = dfg.downcast::<&EvmCodeCopy>(inst_id) {
-        sink.read_range(CODE, *copy.code_offset(), *copy.len());
-        sink.write_range(MEMORY, *copy.dst_addr(), *copy.len());
-        return sink.finish();
-    }
-
-    if let Some(copy) = dfg.downcast::<&EvmReturnDataCopy>(inst_id) {
-        sink.read_range(RETURNDATA, *copy.data_offset(), *copy.len());
-        sink.write_range(MEMORY, *copy.dst_addr(), *copy.len());
-        return sink.finish();
-    }
-
-    if let Some(copy) = dfg.downcast::<&EvmExtCodeCopy>(inst_id) {
-        sink.write_range(MEMORY, *copy.dst_addr(), *copy.len());
-        sink.add_other(OtherEffects::OBSERVE);
-        return sink.finish();
-    }
-
-    if let Some(mcopy) = dfg.downcast::<&EvmMcopy>(inst_id) {
-        // EIP-5656: a zero-length copy does not access or expand memory,
-        // regardless of either address. Positive-length self-copies still can.
-        if !dfg.value_imm(*mcopy.len()).is_some_and(Immediate::is_zero) {
-            sink.read_range(MEMORY, *mcopy.addr(), *mcopy.len());
-            sink.write_range(MEMORY, *mcopy.dest(), *mcopy.len());
-        }
-        return sink.finish();
-    }
-
-    if let Some(copy) = dfg.downcast::<&Memcopy>(inst_id) {
+record_effects! {
+    data::Mload => |load, dfg, _, sink| {
+        let bytes = dfg.ctx.size_of_unchecked(*load.ty()) as u32;
+        let space = dfg.ctx.address_spaces().default_space();
+        sink.read_exact(space, *load.addr(), bytes, *load.ty());
+    };
+    data::Mstore => |store, dfg, _, sink| {
+        let bytes = dfg.ctx.size_of_unchecked(*store.ty()) as u32;
+        let space = dfg.ctx.address_spaces().default_space();
+        sink.write_exact(space, *store.addr(), bytes, *store.ty());
+    };
+    Memzero => |memzero, _, _, sink| sink.write_range(MEMORY, *memzero.dest(), *memzero.len());
+    Memcopy => |copy, dfg, _, sink| {
         if !dfg.value_imm(*copy.len()).is_some_and(Immediate::is_zero) {
             sink.read_range(MEMORY, *copy.src(), *copy.len());
             sink.write_range(MEMORY, *copy.dest(), *copy.len());
         }
-        return sink.finish();
-    }
-
-    if let Some(memzero) = dfg.downcast::<&Memzero>(inst_id) {
-        sink.write_range(MEMORY, *memzero.dest(), *memzero.len());
-        return sink.finish();
-    }
-
-    if let Some(log) = dfg.downcast::<&EvmLog0>(inst_id) {
-        record_read_memory_with_other(&mut sink, *log.addr(), *log.len(), OtherEffects::MUTATE);
-        return sink.finish();
-    }
-
-    if let Some(log) = dfg.downcast::<&EvmLog1>(inst_id) {
-        record_read_memory_with_other(&mut sink, *log.addr(), *log.len(), OtherEffects::MUTATE);
-        return sink.finish();
-    }
-
-    if let Some(log) = dfg.downcast::<&EvmLog2>(inst_id) {
-        record_read_memory_with_other(&mut sink, *log.addr(), *log.len(), OtherEffects::MUTATE);
-        return sink.finish();
-    }
-
-    if let Some(log) = dfg.downcast::<&EvmLog3>(inst_id) {
-        record_read_memory_with_other(&mut sink, *log.addr(), *log.len(), OtherEffects::MUTATE);
-        return sink.finish();
-    }
-
-    if let Some(log) = dfg.downcast::<&EvmLog4>(inst_id) {
-        record_read_memory_with_other(&mut sink, *log.addr(), *log.len(), OtherEffects::MUTATE);
-        return sink.finish();
-    }
-
-    if let Some(ret) = dfg.downcast::<&EvmReturn>(inst_id) {
-        record_read_memory_with_other(&mut sink, *ret.addr(), *ret.len(), OtherEffects::CONTROL);
-        return sink.finish();
-    }
-
-    if let Some(ret) = dfg.downcast::<&EvmReturnCode>(inst_id) {
+    };
+    data::Alloca, data::ObjAlloc => |_, _, _, sink| sink.add_other(OtherEffects::ALLOC);
+    data::ObjLoad, data::EnumGetTag, data::EnumAssertVariantRef => |_, _, _, sink| {
+        sink.add_other(OtherEffects::OBSERVE);
+    };
+    data::ObjStore, data::EnumSetTag, data::EnumWriteVariant => |_, _, _, sink| {
+        sink.add_other(OtherEffects::MUTATE);
+    };
+    data::BlackBox => |_, _, _, sink| sink.add_other(OtherEffects::OBSERVE | OtherEffects::MUTATE);
+    data::EnumAssertVariant => |_, _, _, sink| {
+        sink.add_other(OtherEffects::OBSERVE | OtherEffects::CONTROL);
+    };
+    // No finer model: they may read any space and write any mutable one.
+    data::ObjMaterializeStack, data::MemAllocDynamic => |_, dfg, _, sink| {
+        for desc in dfg.ctx.address_spaces().all_spaces() {
+            sink.read_whole(desc.id);
+            if !desc.immutable {
+                sink.write_whole(desc.id);
+            }
+        }
+        sink.add_other(OtherEffects::MUTATE);
+    };
+    control_flow::Call => |call, dfg, _, sink| {
+        let summary = dfg.ctx.func_effects(*call.callee());
+        record_func_summary(sink, &summary, dfg.ctx.address_spaces());
+    };
+    control_flow::Return, control_flow::Unreachable, EvmStop, EvmInvalid => |_, _, _, sink| {
+        sink.add_other(OtherEffects::CONTROL);
+    };
+    EvmMload => |load, _, _, sink| {
+        sink.read_exact(MEMORY, *load.addr(), EVM_WORD_BYTES, Type::I256);
+    };
+    EvmMloadBytes => |load, dfg, _, sink| {
+        if let Some(imm) = dfg.value_const_imm(*load.len())
+            && let Some(bytes) = imm.to_nonnegative_usize()
+            && bytes <= EVM_WORD_BYTES as usize
+        {
+            if bytes > 0 {
+                sink.read_exact(MEMORY, *load.addr(), bytes as u32, Type::I256);
+            }
+        } else {
+            sink.read_range(MEMORY, *load.addr(), *load.len());
+        }
+    };
+    EvmMstore => |store, _, _, sink| {
+        sink.write_exact(MEMORY, *store.addr(), EVM_WORD_BYTES, Type::I256);
+    };
+    EvmMstore8 => |store, _, _, sink| sink.write_exact(MEMORY, *store.addr(), 1, Type::I8);
+    EvmSload => |load, _, _, sink| sink.read_keyed(STORAGE, *load.key(), EVM_WORD_BYTES);
+    EvmSstore => |store, _, _, sink| sink.write_keyed(STORAGE, *store.key(), EVM_WORD_BYTES);
+    EvmTload => |load, _, _, sink| sink.read_keyed(TRANSIENT, *load.key(), EVM_WORD_BYTES);
+    EvmTstore => |store, _, _, sink| sink.write_keyed(TRANSIENT, *store.key(), EVM_WORD_BYTES);
+    EvmCalldataLoad => |load, dfg, inst_id, sink| {
+        let ty = dfg
+            .inst_result(inst_id)
+            .map_or(Type::I256, |value| dfg.value_ty(value));
+        sink.read_exact(CALLDATA, *load.data_offset(), EVM_WORD_BYTES, ty);
+    };
+    EvmCodeLoad => |load, _, _, sink| {
+        sink.read_exact(CODE, *load.code_offset(), EVM_WORD_BYTES, Type::I256);
+    };
+    EvmKeccak256 => |keccak, _, _, sink| sink.read_range(MEMORY, *keccak.addr(), *keccak.len());
+    EvmCalldataCopy => |copy, _, _, sink| {
+        sink.read_range(CALLDATA, *copy.data_offset(), *copy.len());
+        sink.write_range(MEMORY, *copy.dst_addr(), *copy.len());
+    };
+    EvmCodeCopy => |copy, _, _, sink| {
+        sink.read_range(CODE, *copy.code_offset(), *copy.len());
+        sink.write_range(MEMORY, *copy.dst_addr(), *copy.len());
+    };
+    EvmReturnDataCopy => |copy, _, _, sink| {
+        sink.read_range(RETURNDATA, *copy.data_offset(), *copy.len());
+        sink.write_range(MEMORY, *copy.dst_addr(), *copy.len());
+    };
+    EvmExtCodeCopy => |copy, _, _, sink| {
+        sink.write_range(MEMORY, *copy.dst_addr(), *copy.len());
+        sink.add_other(OtherEffects::OBSERVE);
+    };
+    // EIP-5656: a zero-length copy does not access or expand memory,
+    // regardless of either address. Positive-length self-copies still can.
+    EvmMcopy => |mcopy, dfg, _, sink| {
+        if !dfg.value_imm(*mcopy.len()).is_some_and(Immediate::is_zero) {
+            sink.read_range(MEMORY, *mcopy.addr(), *mcopy.len());
+            sink.write_range(MEMORY, *mcopy.dest(), *mcopy.len());
+        }
+    };
+    EvmLog0, EvmLog1, EvmLog2, EvmLog3, EvmLog4 => |log, _, _, sink| {
+        sink.read_range(MEMORY, *log.addr(), *log.len());
+        sink.add_other(OtherEffects::MUTATE);
+    };
+    EvmReturn, EvmRevert => |ret, _, _, sink| {
+        sink.read_range(MEMORY, *ret.addr(), *ret.len());
+        sink.add_other(OtherEffects::CONTROL);
+    };
+    EvmReturnCode => |ret, _, _, sink| {
         sink.read_range(CODE, *ret.code_offset(), *ret.len());
         sink.add_other(OtherEffects::CONTROL);
-        return sink.finish();
-    }
-
-    if let Some(revert) = dfg.downcast::<&EvmRevert>(inst_id) {
-        record_read_memory_with_other(
-            &mut sink,
-            *revert.addr(),
-            *revert.len(),
-            OtherEffects::CONTROL,
-        );
-        return sink.finish();
-    }
-
-    if let Some(create) = dfg.downcast::<&EvmCreate>(inst_id) {
-        record_create_effects(&mut sink, *create.addr(), *create.len());
-        return sink.finish();
-    }
-
-    if let Some(create) = dfg.downcast::<&EvmCreate2>(inst_id) {
-        record_create_effects(&mut sink, *create.addr(), *create.len());
-        return sink.finish();
-    }
-
-    if let Some(call) = dfg.downcast::<&EvmCall>(inst_id) {
-        record_external_call_effects(
-            &mut sink,
-            *call.arg_addr(),
-            *call.arg_len(),
-            *call.ret_addr(),
-            *call.ret_len(),
-            true,
-        );
-        return sink.finish();
-    }
-
-    if let Some(call) = dfg.downcast::<&EvmCallCode>(inst_id) {
-        record_external_call_effects(
-            &mut sink,
-            *call.arg_addr(),
-            *call.arg_len(),
-            *call.ret_addr(),
-            *call.ret_len(),
-            true,
-        );
-        return sink.finish();
-    }
-
-    if let Some(call) = dfg.downcast::<&EvmDelegateCall>(inst_id) {
-        record_external_call_effects(
-            &mut sink,
-            *call.arg_addr(),
-            *call.arg_len(),
-            *call.ret_addr(),
-            *call.ret_len(),
-            true,
-        );
-        return sink.finish();
-    }
-
-    if let Some(call) = dfg.downcast::<&EvmStaticCall>(inst_id) {
-        record_external_call_effects(
-            &mut sink,
-            *call.arg_addr(),
-            *call.arg_len(),
-            *call.ret_addr(),
-            *call.ret_len(),
-            false,
-        );
-        return sink.finish();
-    }
-
-    if dfg.downcast::<&EvmMalloc>(inst_id).is_some() {
-        record_malloc_effects(&mut sink);
-        return sink.finish();
-    }
-
-    if dfg.downcast::<&EvmStop>(inst_id).is_some()
-        || dfg.downcast::<&EvmInvalid>(inst_id).is_some()
-        || dfg
-            .downcast::<&control_flow::Unreachable>(inst_id)
-            .is_some()
-        || dfg.downcast::<&control_flow::Return>(inst_id).is_some()
-    {
-        sink.add_other(OtherEffects::CONTROL);
-        return sink.finish();
-    }
-
-    if dfg.downcast::<&EvmSelfDestruct>(inst_id).is_some() {
-        sink.add_other(OtherEffects::MUTATE | OtherEffects::CONTROL);
-        return sink.finish();
-    }
-
-    if is_observe_only_evm_inst(dfg, inst_id) {
-        if dfg.downcast::<&EvmMsize>(inst_id).is_some() {
-            sink.read_whole(MEMORY);
-        }
+    };
+    EvmCreate, EvmCreate2 => |create, _, _, sink| {
+        sink.read_range(MEMORY, *create.addr(), *create.len());
+        sink.read_whole(STORAGE);
+        sink.write_whole(STORAGE);
+        sink.read_whole(TRANSIENT);
+        sink.write_whole(TRANSIENT);
+        sink.write_whole(RETURNDATA);
+        sink.add_other(OtherEffects::MUTATE);
+    };
+    EvmCall, EvmCallCode, EvmDelegateCall => |call, _, _, sink| record_external_call_effects(
+        sink,
+        *call.arg_addr(),
+        *call.arg_len(),
+        *call.ret_addr(),
+        *call.ret_len(),
+        true,
+    );
+    EvmStaticCall => |call, _, _, sink| record_external_call_effects(
+        sink,
+        *call.arg_addr(),
+        *call.arg_len(),
+        *call.ret_addr(),
+        *call.ret_len(),
+        false,
+    );
+    EvmMalloc => |_, _, _, sink| {
+        let addr = Immediate::from_i256(I256::from(EVM_FREE_PTR_SLOT), Type::I256);
+        // Conservatively model every evm_malloc as touching the free-pointer slot,
+        // even though transient malloc lowering can avoid memory[0x40].
+        sink.read_exact_imm(MEMORY, addr, EVM_WORD_BYTES, Type::I256);
+        sink.write_exact_imm(MEMORY, addr, EVM_WORD_BYTES, Type::I256);
+        sink.add_other(OtherEffects::ALLOC);
+    };
+    EvmSelfDestruct => |_, _, _, sink| sink.add_other(OtherEffects::MUTATE | OtherEffects::CONTROL);
+    EvmMsize => |_, _, _, sink| {
+        sink.read_whole(MEMORY);
         sink.add_other(OtherEffects::OBSERVE);
-        return sink.finish();
-    }
-
-    record_fallback_from_declared_effect_hint(&mut sink, inst.declared_effect_hint(), spaces);
-    sink.finish()
+    };
+    EvmAddress, EvmBalance, EvmOrigin, EvmCaller, EvmCallValue, EvmCalldataSize, EvmCodeSize,
+    EvmGasPrice, EvmExtCodeSize, EvmReturnDataSize, EvmExtCodeHash, EvmBlockHash, EvmCoinBase,
+    EvmTimestamp, EvmNumber, EvmPrevRandao, EvmGasLimit, EvmChainId, EvmSelfBalance, EvmBaseFee,
+    EvmBlobHash, EvmBlobBaseFee, EvmGas => |_, _, _, sink| sink.add_other(OtherEffects::OBSERVE);
 }
 
-fn record_read_memory_with_other<S: EffectSink>(
-    sink: &mut S,
-    addr: ValueId,
-    len: ValueId,
-    other: OtherEffects,
-) {
-    sink.read_range(MEMORY, addr, len);
-    sink.add_other(other);
-}
-
-fn record_external_call_effects<S: EffectSink>(
-    sink: &mut S,
+fn record_external_call_effects(
+    sink: &mut dyn EffectSink,
     arg_addr: ValueId,
     arg_len: ValueId,
     ret_addr: ValueId,
@@ -953,37 +762,8 @@ fn record_external_call_effects<S: EffectSink>(
     }
 }
 
-fn record_create_effects<S: EffectSink>(sink: &mut S, addr: ValueId, len: ValueId) {
-    sink.read_range(MEMORY, addr, len);
-    sink.read_whole(STORAGE);
-    sink.write_whole(STORAGE);
-    sink.read_whole(TRANSIENT);
-    sink.write_whole(TRANSIENT);
-    sink.write_whole(RETURNDATA);
-    sink.add_other(OtherEffects::MUTATE);
-}
-
-fn record_malloc_effects<S: EffectSink>(sink: &mut S) {
-    let addr = Immediate::from_i256(I256::from(EVM_FREE_PTR_SLOT), Type::I256);
-    // Conservatively model every evm_malloc as touching the free-pointer slot,
-    // even though transient malloc lowering can avoid memory[0x40].
-    sink.read_exact_imm(MEMORY, addr, EVM_WORD_BYTES, Type::I256);
-    sink.write_exact_imm(MEMORY, addr, EVM_WORD_BYTES, Type::I256);
-    sink.add_other(OtherEffects::ALLOC);
-}
-
-#[cfg(test)]
-fn inst_effects_from_func_summary(
-    summary: &FuncEffectSummary,
-    spaces: &dyn AddressSpaceInfo,
-) -> InstEffects {
-    let mut sink = DetailedEffectSink::default();
-    record_func_summary(&mut sink, summary, spaces);
-    sink.finish()
-}
-
-fn record_func_summary<S: EffectSink>(
-    sink: &mut S,
+fn record_func_summary(
+    sink: &mut dyn EffectSink,
     summary: &FuncEffectSummary,
     spaces: &dyn AddressSpaceInfo,
 ) {
@@ -1018,81 +798,16 @@ fn record_func_summary<S: EffectSink>(
 }
 
 #[cfg(test)]
-fn fallback_from_declared_effect_hint(
-    side_effect: SideEffect,
-    spaces: &dyn AddressSpaceInfo,
-) -> InstEffects {
-    let mut sink = DetailedEffectSink::default();
-    record_fallback_from_declared_effect_hint(&mut sink, side_effect, spaces);
-    sink.finish()
-}
-
-fn record_fallback_from_declared_effect_hint<S: EffectSink>(
-    sink: &mut S,
-    side_effect: SideEffect,
-    spaces: &dyn AddressSpaceInfo,
-) {
-    match side_effect {
-        SideEffect::None => {}
-        SideEffect::Read => {
-            for desc in spaces.all_spaces() {
-                sink.read_whole(desc.id);
-            }
-            sink.add_other(OtherEffects::OBSERVE);
-        }
-        SideEffect::Write => {
-            for desc in spaces.all_spaces() {
-                sink.read_whole(desc.id);
-                if !desc.immutable {
-                    sink.write_whole(desc.id);
-                }
-            }
-            sink.add_other(OtherEffects::MUTATE);
-        }
-        SideEffect::Control => sink.add_other(OtherEffects::CONTROL),
-    }
-}
-
-fn is_observe_only_evm_inst(dfg: &DataFlowGraph, inst_id: InstId) -> bool {
-    let inst = dfg.inst(inst_id);
-    let is = dfg.inst_set();
-
-    <&EvmAddress as InstDowncast>::downcast(is, inst).is_some()
-        || <&EvmBalance as InstDowncast>::downcast(is, inst).is_some()
-        || <&EvmOrigin as InstDowncast>::downcast(is, inst).is_some()
-        || <&EvmCaller as InstDowncast>::downcast(is, inst).is_some()
-        || <&EvmCallValue as InstDowncast>::downcast(is, inst).is_some()
-        || <&EvmCalldataSize as InstDowncast>::downcast(is, inst).is_some()
-        || <&EvmCodeSize as InstDowncast>::downcast(is, inst).is_some()
-        || <&EvmGasPrice as InstDowncast>::downcast(is, inst).is_some()
-        || <&EvmExtCodeSize as InstDowncast>::downcast(is, inst).is_some()
-        || <&EvmReturnDataSize as InstDowncast>::downcast(is, inst).is_some()
-        || <&EvmExtCodeHash as InstDowncast>::downcast(is, inst).is_some()
-        || <&EvmBlockHash as InstDowncast>::downcast(is, inst).is_some()
-        || <&EvmCoinBase as InstDowncast>::downcast(is, inst).is_some()
-        || <&EvmTimestamp as InstDowncast>::downcast(is, inst).is_some()
-        || <&EvmNumber as InstDowncast>::downcast(is, inst).is_some()
-        || <&EvmPrevRandao as InstDowncast>::downcast(is, inst).is_some()
-        || <&EvmGasLimit as InstDowncast>::downcast(is, inst).is_some()
-        || <&EvmChainId as InstDowncast>::downcast(is, inst).is_some()
-        || <&EvmSelfBalance as InstDowncast>::downcast(is, inst).is_some()
-        || <&EvmBaseFee as InstDowncast>::downcast(is, inst).is_some()
-        || <&EvmBlobHash as InstDowncast>::downcast(is, inst).is_some()
-        || <&EvmBlobBaseFee as InstDowncast>::downcast(is, inst).is_some()
-        || <&EvmGas as InstDowncast>::downcast(is, inst).is_some()
-        || <&EvmMsize as InstDowncast>::downcast(is, inst).is_some()
-}
-
-#[cfg(test)]
 mod tests {
     use sonatina_triple::{Architecture, EvmVersion, OperatingSystem, TargetTriple, Vendor};
 
     use super::*;
     use crate::{
+        InstDowncast,
         builder::test_util::*,
         inst::{
             control_flow::Return,
-            data::{Alloca, BlackBox, ObjAlloc, ObjLoad, ObjStore},
+            data::{Alloca, BlackBox, MemAllocDynamic, ObjAlloc, ObjLoad, ObjStore},
             evm::{EvmMalloc, EvmMload, EvmMstore, EvmSelfDestruct},
         },
         isa::{Isa, evm::Evm},
@@ -1325,17 +1040,27 @@ mod tests {
     }
 
     #[test]
-    fn legacy_write_fallback_reads_all_spaces_and_writes_only_mutable_spaces() {
-        let effects = fallback_from_declared_effect_hint(SideEffect::Write, evm_spaces());
+    fn dynamic_alloc_reads_all_spaces_and_writes_only_mutable_spaces() {
+        let mb = test_module_builder();
+        let (evm, mut builder) = test_func_builder(&mb, &[], mb.ptr_type(Type::I8));
+        let is = evm.inst_set();
+        let block = builder.append_block();
+        builder.switch_to_block(block);
+        let size = builder.make_imm_value(Immediate::from_i256(I256::from(32), Type::I256));
+        let ptr =
+            builder.insert_inst_with(|| MemAllocDynamic::new(is, size), mb.ptr_type(Type::I8));
+        builder.insert_inst_no_result_with(|| Return::new_single(is, ptr));
+        builder.seal_all();
 
-        assert!(effects.other.contains(OtherEffects::MUTATE));
+        let effects = effects_for_inst::<MemAllocDynamic>(&builder.func);
+        assert_eq!(effects.other, OtherEffects::MUTATE);
         for desc in evm_spaces().all_spaces() {
             assert!(
                 effects
                     .accesses
                     .iter()
                     .any(|access| access.space == desc.id && access.kind == AccessKind::Read),
-                "missing read fallback for {}",
+                "missing read for {}",
                 desc.name
             );
 
@@ -1345,7 +1070,7 @@ mod tests {
                     .iter()
                     .any(|access| access.space == desc.id && access.kind == AccessKind::Write),
                 !desc.immutable,
-                "unexpected write fallback for {}",
+                "unexpected write for {}",
                 desc.name
             );
         }
@@ -1359,7 +1084,8 @@ mod tests {
         };
         summary.may_read_spaces.insert(MEMORY);
 
-        let effects = inst_effects_from_func_summary(&summary, evm_spaces());
+        let mut effects = InstEffects::default();
+        record_func_summary(&mut effects, &summary, evm_spaces());
 
         for desc in evm_spaces().all_spaces() {
             let has_write = effects
