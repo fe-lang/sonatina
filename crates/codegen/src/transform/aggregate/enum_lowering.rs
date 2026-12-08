@@ -218,12 +218,14 @@ pub(super) fn lower_tag_immediates(function: &mut Function) -> bool {
         .collect();
     for &(imm, value) in &tags {
         let lowered = lower_imm_tag(function.ctx(), imm);
-        function.dfg.immediates.remove(&imm);
-        function.dfg.immediates.entry(lowered).or_insert(value);
         function.dfg.values[value] = Value::Immediate {
             imm: lowered,
             ty: lowered.ty(),
         };
+    }
+    // A lowered tag can equal another tag or an integer immediate.
+    if !tags.is_empty() {
+        function.dfg.rebuild_value_caches();
     }
     changed || !tags.is_empty()
 }

@@ -733,32 +733,27 @@ impl DataFlowGraph {
         self.insts.len()
     }
 
+    /// Rebuilds the constant caches after constants were rewritten in place.
+    /// Constants that became equal merge into the first value: every use of a
+    /// later one moves to it, so `users` must be accurate.
     pub fn rebuild_value_caches(&mut self) {
         self.immediates.clear();
         self.globals.clear();
         self.zeros.clear();
         let value_ids: Vec<_> = self.value_ids().collect();
-        let mut dup_zeros = Vec::new();
+        let mut dups = Vec::new();
         for value_id in value_ids {
-            match &self.values[value_id] {
-                Value::Immediate { imm, .. } => {
-                    self.immediates.insert(*imm, value_id);
-                }
-                Value::Global { gv, .. } => {
-                    self.globals.insert(*gv, value_id);
-                }
-                Value::Zero { ty } => {
-                    let ty = *ty;
-                    if let Some(&canonical) = self.zeros.get(&ty) {
-                        dup_zeros.push((value_id, canonical));
-                    } else {
-                        self.zeros.insert(ty, value_id);
-                    }
-                }
-                _ => {}
+            let canonical = match self.values[value_id] {
+                Value::Immediate { imm, .. } => *self.immediates.entry(imm).or_insert(value_id),
+                Value::Global { gv, .. } => *self.globals.entry(gv).or_insert(value_id),
+                Value::Zero { ty } => *self.zeros.entry(ty).or_insert(value_id),
+                Value::Inst { .. } | Value::Arg { .. } => continue,
+            };
+            if canonical != value_id {
+                dups.push((value_id, canonical));
             }
         }
-        for (dup, canonical) in dup_zeros {
+        for (dup, canonical) in dups {
             self.change_to_alias(dup, canonical);
             self.delete_value(dup);
         }
@@ -1297,5 +1292,34 @@ mod tests {
         assert_eq!(dfg.make_zero_value(Type::I8), z1);
         assert!(dfg.users(z1).any(|&inst| inst == user));
         assert_eq!(dfg.inst(user).collect_values().as_slice(), &[z1, z1]);
+    }
+
+    #[test]
+    fn rebuild_value_caches_merges_rewritten_immediates_and_globals() {
+        let isa = test_isa();
+        let mut dfg = DataFlowGraph::new(ModuleCtx::new(&isa));
+        let add = dfg.inst_set().has_add().unwrap();
+        let gv = GlobalVariableRef::from_u32(0);
+        let imm = dfg.make_imm_value(1i8);
+        let imm_dup = dfg.make_imm_value(2i8);
+        let global = dfg.make_value(Value::Global { gv, ty: Type::I8 });
+        let global_dup = dfg.make_value(Value::Global { gv, ty: Type::I8 });
+        let pairs = [(imm, imm_dup), (global, global_dup)];
+        let users = pairs.map(|(value, dup)| dfg.make_inst(Add::new(add, value, dup)));
+
+        // Simulate an in-place rewrite making two immediates equal.
+        dfg.values[imm_dup] = Value::Immediate {
+            imm: 1i8.into(),
+            ty: Type::I8,
+        };
+        dfg.rebuild_value_caches();
+
+        for ((value, dup), user) in pairs.into_iter().zip(users) {
+            assert!(!dfg.has_value(dup));
+            assert!(dfg.users(value).any(|&inst| inst == user));
+            assert_eq!(dfg.inst(user).collect_values().as_slice(), &[value, value]);
+        }
+        assert_eq!(dfg.make_imm_value(1i8), imm);
+        assert_eq!(dfg.globals.get(&gv), Some(&global));
     }
 }

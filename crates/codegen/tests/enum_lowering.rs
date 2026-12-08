@@ -42,7 +42,10 @@ fn test_enum_lowering(fixture: Fixture<&str>) {
 
     let report = verify_module(
         &parsed.module,
-        &VerifierConfig::for_level(VerificationLevel::Standard),
+        &VerifierConfig {
+            check_value_caches: true,
+            ..VerifierConfig::for_level(VerificationLevel::Standard)
+        },
     );
     assert!(
         !report.has_errors(),
