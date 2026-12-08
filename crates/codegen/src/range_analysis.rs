@@ -42,7 +42,18 @@ pub struct RangeAnalysis {
     exit_envs: SecondaryMap<BlockId, RangeEnv>,
     reachable: SecondaryMap<BlockId, bool>,
     initialized: SecondaryMap<BlockId, bool>,
+    orders: Orders,
+}
+
+/// Orders of values that the IR proves whatever their ranges.
+#[derive(Clone, Debug, Default)]
+struct Orders {
+    /// The `sub` and `usubo` instructions whose minuend is at least their
+    /// subtrahend, unsigned.
     guarded_subs: FxHashSet<InstId>,
+    /// Each induction variable `induction_starts` finds, with the value it
+    /// starts at.
+    starts: FxHashMap<ValueId, ValueId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -87,7 +98,11 @@ impl RangeAnalysis {
         self.exit_envs.clear();
         self.reachable.clear();
         self.initialized.clear();
-        self.guarded_subs = guarded_subtractions(func, cfg, dom);
+        let starts = induction_starts(func, cfg, dom);
+        self.orders = Orders {
+            guarded_subs: guarded_subtractions(func, cfg, dom, &starts),
+            starts,
+        };
 
         let Some(entry) = cfg.entry() else {
             return;
@@ -116,9 +131,15 @@ impl RangeAnalysis {
             let old_reachable = self.reachable[block];
             let old_initialized = self.initialized[block];
 
-            let Some(mut new_entry) =
-                compute_block_entry(func, cfg, block, entry, &self.exit_envs, &self.reachable)
-            else {
+            let Some(mut new_entry) = compute_block_entry(
+                func,
+                cfg,
+                block,
+                entry,
+                &self.exit_envs,
+                &self.reachable,
+                &self.orders,
+            ) else {
                 if old_reachable || old_initialized {
                     self.reachable[block] = false;
                     self.initialized[block] = false;
@@ -148,8 +169,7 @@ impl RangeAnalysis {
             self.reachable[block] = true;
             self.initialized[block] = true;
 
-            let mut new_exit =
-                simulate_block_from_entry(func, block, &new_entry, &self.guarded_subs);
+            let mut new_exit = simulate_block_from_entry(func, block, &new_entry, &self.orders);
             new_exit.retain(|value, _| keep_exit[block].contains(*value));
             let exit_changed = new_exit != self.exit_envs[block];
             if exit_changed {
@@ -174,9 +194,15 @@ impl RangeAnalysis {
                 if !self.reachable[block] {
                     continue;
                 }
-                let Some(mut new_entry) =
-                    compute_block_entry(func, cfg, block, entry, &self.exit_envs, &self.reachable)
-                else {
+                let Some(mut new_entry) = compute_block_entry(
+                    func,
+                    cfg,
+                    block,
+                    entry,
+                    &self.exit_envs,
+                    &self.reachable,
+                    &self.orders,
+                ) else {
                     self.reachable[block] = false;
                     self.initialized[block] = false;
                     self.entry_envs[block].clear();
@@ -188,8 +214,7 @@ impl RangeAnalysis {
                 if new_entry == self.entry_envs[block] {
                     continue;
                 }
-                let mut new_exit =
-                    simulate_block_from_entry(func, block, &new_entry, &self.guarded_subs);
+                let mut new_exit = simulate_block_from_entry(func, block, &new_entry, &self.orders);
                 new_exit.retain(|value, _| keep_exit[block].contains(*value));
                 self.exit_envs[block] = new_exit;
                 self.entry_envs[block] = new_entry;
@@ -220,8 +245,15 @@ impl RangeAnalysis {
             env.sort_unstable_by_key(|range| range.value);
             facts.entry.push((block, env));
         }
-        facts.guarded_subs = self.guarded_subs.iter().copied().collect();
+        facts.guarded_subs = self.orders.guarded_subs.iter().copied().collect();
         facts.guarded_subs.sort_unstable();
+        facts.induction_starts = self
+            .orders
+            .starts
+            .iter()
+            .map(|(&iv, &start)| (iv, start))
+            .collect();
+        facts.induction_starts.sort_unstable();
         facts
     }
 
@@ -243,7 +275,7 @@ impl RangeAnalysis {
         if !self.is_reachable(pred) {
             return None;
         }
-        let refined = refine_edge(func, pred, block, self.exit_env(pred))?;
+        let refined = refine_edge(func, pred, block, self.exit_env(pred), &self.orders)?;
         let mut env = refined.clone();
         let edges = [(pred, refined)];
         let index = FxHashMap::from_iter([(pred, 0)]);
@@ -256,25 +288,186 @@ impl RangeAnalysis {
     }
 
     /// Whether `inst` is a `sub` or `usubo` that cannot wrap because a
-    /// dominating unsigned comparison orders its operands, or because its
-    /// subtrahend is a remainder of its minuend or an `and` with it.
+    /// dominating unsigned comparison orders its operands, because its
+    /// subtrahend is a remainder of its minuend or an `and` with it, or
+    /// because its minuend is an induction variable that starts at its
+    /// subtrahend.
     pub fn is_guarded_sub(&self, inst: InstId) -> bool {
-        self.guarded_subs.contains(&inst)
+        self.orders.guarded_subs.contains(&inst)
     }
 
     pub(crate) fn transfer_inst(&self, func: &Function, env: &mut RangeEnv, inst: InstId) {
-        transfer_inst(func, env, inst, &self.guarded_subs);
+        transfer_inst(func, env, inst, &self.orders);
+    }
+
+    /// Whether `cond` holds in `env`, if the facts decide it.
+    pub(crate) fn condition_truth(
+        &self,
+        func: &Function,
+        env: &RangeEnv,
+        cond: ValueId,
+    ) -> Option<bool> {
+        match normalize_condition(func, env, cond) {
+            NormalizedCond::Constant(value) => Some(value),
+            NormalizedCond::Compare {
+                kind,
+                lhs,
+                rhs,
+                invert,
+            } => compare_truth_in_env(func, env, kind, lhs, rhs, &self.orders)
+                .map(|truth| truth ^ invert),
+            NormalizedCond::ZeroTest { value, invert } => {
+                zero_test_truth_in_env(func, env, value).map(|truth| truth ^ invert)
+            }
+            NormalizedCond::Value { value, invert } => {
+                exact_bool(func, env, value).map(|truth| truth ^ invert)
+            }
+        }
     }
 }
 
+/// The phis that are at least a value they start at, unsigned: every
+/// incoming value of such a phi is the start, the phi itself, or the phi plus
+/// an immediate, by an `add` or as the sum of a `uaddo`, that cannot wrap on
+/// its edge. A bound on the phi that the edge's branch, or a branch into a
+/// block between the phi's block and the edge on the dominator tree, proves
+/// keeps the sum from wrapping, as `c < n` does for `c + 1` and `c <= 9` for
+/// `c + 7`, and so does the `uaddo`'s overflow flag being false there. A bound on the sum proves nothing: `c + 1 < n` holds when the sum
+/// wraps to zero.
+///
+/// Each time the phi's block runs, the phi is then at least the start, as
+/// induction over its runs shows, if the start keeps its value from one run
+/// to the next. It does: the predecessor that first reaches the block passes
+/// the start, so the block does not dominate the start's definition, and a
+/// run of that definition after the block last ran would reach the edges
+/// back to it, and the phi's uses, on a path around the block. So the phi is
+/// at least the start wherever both are defined. A constant start is left to
+/// the phi's range.
+fn induction_starts(
+    func: &Function,
+    cfg: &ControlFlowGraph,
+    dom: &DomTree,
+) -> FxHashMap<ValueId, ValueId> {
+    let mut starts = FxHashMap::default();
+    for block in func.layout.iter_block() {
+        // The conditions of the branches that hold on the edge from a
+        // predecessor `block` dominates, with their values: the
+        // predecessor's own branch, and those entering the single-predecessor
+        // blocks on the dominator tree between it and `block`, which run each
+        // time after `block` before the edge is taken.
+        let mut edge_conds = FxHashMap::<BlockId, SmallVec<[(ValueId, bool); 4]>>::default();
+        for inst in func.layout.iter_inst(block) {
+            let Some(phi) = func.dfg.cast_phi(inst) else {
+                break;
+            };
+            let Some(iv) = func.dfg.inst_result(inst) else {
+                continue;
+            };
+            let ty = func.dfg.value_ty(iv);
+            if !ty.is_integral() {
+                continue;
+            }
+            let mut steps_without_wrap = |value: ValueId, pred: BlockId| {
+                let Some(inst) = func.dfg.value_inst(value) else {
+                    return false;
+                };
+                let InstClassKind::Binary(BinaryInstKind::Add | BinaryInstKind::Uaddo) =
+                    func.dfg.inst(inst).kind()
+                else {
+                    return false;
+                };
+                let step = match *func.dfg.inst(inst).collect_values().as_slice() {
+                    [lhs, rhs] if lhs == iv => rhs,
+                    [lhs, rhs] if rhs == iv => lhs,
+                    _ => return false,
+                };
+                let Some(step) = func.dfg.value_imm(step) else {
+                    return false;
+                };
+                if func.dfg.inst_result_at(inst, 0) != Some(value) {
+                    return false;
+                }
+                // The sum cannot wrap where `iv` is at most `room`.
+                let room = unsigned_max(ty) - imm_to_unsigned(step);
+                let overflow = func.dfg.inst_result_at(inst, 1);
+                let conds = edge_conds.entry(pred).or_insert_with(|| {
+                    let mut conds: SmallVec<_> =
+                        branch_condition(func, pred, block).into_iter().collect();
+                    let mut child = pred;
+                    while child != block
+                        && let Some(parent) = dom.idom_of(child)
+                    {
+                        if cfg.preds_of(child).eq([&parent])
+                            && let Some(cond) = branch_condition(func, parent, child)
+                        {
+                            conds.push(cond);
+                        }
+                        child = parent;
+                    }
+                    conds
+                });
+                conds.iter().any(|&(cond, taken)| {
+                    match normalize_condition(func, &RangeEnv::default(), cond) {
+                        NormalizedCond::Value { value, invert } => {
+                            Some(value) == overflow && taken == invert
+                        }
+                        NormalizedCond::Compare {
+                            kind,
+                            lhs,
+                            rhs,
+                            invert,
+                        } => {
+                            let (bound, strict) = match (kind, taken != invert) {
+                                (BinaryInstKind::Lt, true) if lhs == iv => (rhs, true),
+                                (BinaryInstKind::Le, true) if lhs == iv => (rhs, false),
+                                (BinaryInstKind::Lt, false) if rhs == iv => (lhs, false),
+                                (BinaryInstKind::Le, false) if rhs == iv => (lhs, true),
+                                _ => return false,
+                            };
+                            match func.dfg.value_imm(bound).map(imm_to_unsigned) {
+                                Some(bound) if strict => bound.saturating_sub(U256::one()) <= room,
+                                Some(bound) => bound <= room,
+                                None => strict && unsigned_max(ty) - U256::one() <= room,
+                            }
+                        }
+                        _ => false,
+                    }
+                })
+            };
+            let mut start = None;
+            if phi.args().iter().all(|&(value, pred)| {
+                value == iv
+                    || steps_without_wrap(value, pred)
+                    || *start.get_or_insert(value) == value
+            }) && let Some(start) = start
+                && func.dfg.value_const_imm(start).is_none()
+            {
+                starts.insert(iv, start);
+            }
+        }
+    }
+    starts
+}
+
+/// The condition of `from`'s two-way branch, with its value on the edge to
+/// `to`.
+fn branch_condition(func: &Function, from: BlockId, to: BlockId) -> Option<(ValueId, bool)> {
+    let term = func.layout.last_inst_of(from)?;
+    let BranchKind::Br(br) = func.dfg.branch_info(term)?.branch_kind() else {
+        return None;
+    };
+    (br.nz_dest() != br.z_dest()).then(|| (*br.cond(), *br.nz_dest() == to))
+}
+
 /// The `sub` and `usubo` instructions whose `lhs >= rhs` a dominating unsigned
-/// comparison or `rhs`'s definition proves, walking each dominator subtree
-/// once. Reference counts retain repeated facts established by both an
-/// ancestor and a nested branch.
+/// comparison, `rhs`'s definition, or an induction variable `lhs` that starts
+/// at `rhs` proves, walking each dominator subtree once. Reference counts
+/// retain repeated facts established by both an ancestor and a nested branch.
 fn guarded_subtractions(
     func: &Function,
     cfg: &ControlFlowGraph,
     dom: &DomTree,
+    starts: &FxHashMap<ValueId, ValueId>,
 ) -> FxHashSet<InstId> {
     let mut guarded = FxHashSet::default();
     let Some(entry) = func.layout.entry_block() else {
@@ -313,7 +506,9 @@ fn guarded_subtractions(
         for inst in func.layout.iter_inst(block) {
             if is_sub(func, inst)
                 && let [lhs, rhs] = func.dfg.inst(inst).collect_values().as_slice()
-                && (guards.contains_key(&(*lhs, *rhs)) || is_bounded_by(func, *rhs, *lhs))
+                && (guards.contains_key(&(*lhs, *rhs))
+                    || is_bounded_by(func, *rhs, *lhs)
+                    || starts.get(lhs) == Some(rhs))
             {
                 guarded.insert(inst);
             }
@@ -359,21 +554,11 @@ fn edge_relations(
     child: BlockId,
 ) -> Option<EdgeRelations> {
     let parent = dom.idom_of(child)?;
-    let mut predecessors = cfg.preds_of(child).copied();
-    if predecessors.next() != Some(parent) || predecessors.next().is_some() {
+    if !cfg.preds_of(child).eq([&parent]) {
         return None;
     }
-    let branch = func
-        .layout
-        .last_inst_of(parent)
-        .and_then(|term| func.dfg.branch_info(term))?;
-    let BranchKind::Br(br) = branch.branch_kind() else {
-        return None;
-    };
-    if br.nz_dest() == br.z_dest() {
-        return None;
-    }
-    let inst = func.dfg.value_inst(*br.cond())?;
+    let (cond, taken) = branch_condition(func, parent, child)?;
+    let inst = func.dfg.value_inst(cond)?;
     let InstClassKind::Binary(kind) = func.dfg.inst(inst).kind() else {
         return None;
     };
@@ -383,7 +568,7 @@ fn edge_relations(
     };
     // Deliberately unsigned and pairwise, with exact SSA operand identity.
     // No transitivity, signed reinterpretation or changed loop operands.
-    let relations = match (kind, *br.nz_dest() == child) {
+    let relations = match (kind, taken) {
         (BinaryInstKind::Lt | BinaryInstKind::Le, true)
         | (BinaryInstKind::Gt | BinaryInstKind::Ge, false) => smallvec![(*b, *a)],
         (BinaryInstKind::Lt | BinaryInstKind::Le, false)
@@ -585,24 +770,19 @@ fn simulate_block_from_entry(
     func: &Function,
     block: BlockId,
     entry: &RangeEnv,
-    guarded_subs: &FxHashSet<InstId>,
+    orders: &Orders,
 ) -> RangeEnv {
     let mut env = entry.clone();
     for inst in func.layout.iter_inst(block) {
         if func.dfg.is_phi(inst) {
             continue;
         }
-        transfer_inst(func, &mut env, inst, guarded_subs);
+        transfer_inst(func, &mut env, inst, orders);
     }
     env
 }
 
-fn transfer_inst(
-    func: &Function,
-    env: &mut RangeEnv,
-    inst: InstId,
-    guarded_subs: &FxHashSet<InstId>,
-) {
+fn transfer_inst(func: &Function, env: &mut RangeEnv, inst: InstId, orders: &Orders) {
     let kind = func.dfg.inst(inst).kind();
     match kind {
         InstClassKind::Cast(kind) => transfer_cast_inst(func, env, inst, kind),
@@ -618,9 +798,7 @@ fn transfer_inst(
             let fact = unsigned_fact(U256::zero(), type_bits(ty).into(), ty);
             set_env_fact(func, env, result, fact);
         }
-        InstClassKind::Binary(kind) => {
-            transfer_binary_inst(func, env, inst, kind, guarded_subs.contains(&inst))
-        }
+        InstClassKind::Binary(kind) => transfer_binary_inst(func, env, inst, kind, orders),
         // A selected value is one of its two.
         _ if let Some(select) = func.dfg.downcast::<&Select>(inst)
             && let Some(result) = func.dfg.inst_result(inst)
@@ -728,28 +906,6 @@ pub(crate) fn checked_value_fact(
     }
 }
 
-pub(crate) fn condition_truth_in_env(
-    func: &Function,
-    env: &RangeEnv,
-    cond: ValueId,
-) -> Option<bool> {
-    match normalize_condition(func, env, cond) {
-        NormalizedCond::Constant(value) => Some(value),
-        NormalizedCond::Compare {
-            kind,
-            lhs,
-            rhs,
-            invert,
-        } => compare_truth_in_env(func, env, kind, lhs, rhs).map(|truth| truth ^ invert),
-        NormalizedCond::ZeroTest { value, invert } => {
-            zero_test_truth_in_env(func, env, value).map(|truth| truth ^ invert)
-        }
-        NormalizedCond::Value { value, invert } => {
-            exact_bool(func, env, value).map(|truth| truth ^ invert)
-        }
-    }
-}
-
 fn checked_binary_value_fact(
     kind: BinaryInstKind,
     lhs: RangeFact,
@@ -806,7 +962,7 @@ fn is_loop_header(lpt: &LoopTree, block: BlockId) -> bool {
 /// The values whose facts each block's entry and exit environments keep:
 /// those live into or out of it, the arguments it passes to successors'
 /// phis, the values its branch condition is read through, and the bases a
-/// kept value is a constant offset of (`unsigned_base_offset` reads their
+/// kept value is a constant offset of (`unsigned_base_offsets` reads their
 /// facts). A fact about any other value cannot matter later, and keeping
 /// every value's fact in every environment took memory in blocks times
 /// values: gigabytes for one large function.
@@ -914,6 +1070,7 @@ fn compute_block_entry(
     entry: BlockId,
     exit_envs: &SecondaryMap<BlockId, RangeEnv>,
     reachable: &SecondaryMap<BlockId, bool>,
+    orders: &Orders,
 ) -> Option<RangeEnv> {
     // Every invocation reaches entry without traversing a CFG predecessor.
     // Joining that unconstrained edge with any backedges leaves no entry facts.
@@ -927,7 +1084,7 @@ fn compute_block_entry(
         if !reachable[pred] {
             continue;
         }
-        let Some(refined) = refine_edge(func, pred, block, &exit_envs[pred]) else {
+        let Some(refined) = refine_edge(func, pred, block, &exit_envs[pred], orders) else {
             continue;
         };
         edge_envs.push((pred, refined));
@@ -1004,7 +1161,13 @@ fn apply_phi_entry_facts(
     }
 }
 
-fn refine_edge(func: &Function, pred: BlockId, succ: BlockId, env: &RangeEnv) -> Option<RangeEnv> {
+fn refine_edge(
+    func: &Function,
+    pred: BlockId,
+    succ: BlockId,
+    env: &RangeEnv,
+    orders: &Orders,
+) -> Option<RangeEnv> {
     let term = func.layout.last_inst_of(pred)?;
     let branch = func.dfg.branch_info(term)?;
 
@@ -1014,7 +1177,7 @@ fn refine_edge(func: &Function, pred: BlockId, succ: BlockId, env: &RangeEnv) ->
             // Both outcomes reach the same block, so neither constrains the edge.
             (*br.nz_dest() == succ).then(|| env.clone())
         }
-        BranchKind::Br(br) => refine_br_edge(func, env, *br.cond(), succ == *br.nz_dest()),
+        BranchKind::Br(br) => refine_br_edge(func, env, *br.cond(), succ == *br.nz_dest(), orders),
         BranchKind::BrTable(_) => Some(env.clone()),
     }
 }
@@ -1024,6 +1187,7 @@ fn refine_br_edge(
     env: &RangeEnv,
     cond: ValueId,
     take_true_edge: bool,
+    orders: &Orders,
 ) -> Option<RangeEnv> {
     match normalize_condition(func, env, cond) {
         NormalizedCond::Constant(value) => (value == take_true_edge).then(|| env.clone()),
@@ -1049,7 +1213,7 @@ fn refine_br_edge(
             lhs,
             rhs,
             invert,
-        } => refine_compare_edge(func, env, kind, lhs, rhs, take_true_edge ^ invert),
+        } => refine_compare_edge(func, env, kind, lhs, rhs, take_true_edge ^ invert, orders),
         NormalizedCond::ZeroTest { value, invert } => {
             refine_zero_test_edge(func, env, value, take_true_edge ^ invert)
         }
@@ -1254,20 +1418,21 @@ fn refine_compare_edge(
     lhs: ValueId,
     rhs: ValueId,
     compare_truth: bool,
+    orders: &Orders,
 ) -> Option<RangeEnv> {
     if !compare_truth {
         return match kind {
             BinaryInstKind::Eq => {
-                refine_compare_edge(func, env, BinaryInstKind::Ne, lhs, rhs, true)
+                refine_compare_edge(func, env, BinaryInstKind::Ne, lhs, rhs, true, orders)
             }
             BinaryInstKind::Ne => {
-                refine_compare_edge(func, env, BinaryInstKind::Eq, lhs, rhs, true)
+                refine_compare_edge(func, env, BinaryInstKind::Eq, lhs, rhs, true, orders)
             }
-            _ => refine_compare_edge_impl(func, env, kind, lhs, rhs, compare_truth),
+            _ => refine_compare_edge_impl(func, env, kind, lhs, rhs, compare_truth, orders),
         };
     }
 
-    refine_compare_edge_impl(func, env, kind, lhs, rhs, compare_truth)
+    refine_compare_edge_impl(func, env, kind, lhs, rhs, compare_truth, orders)
 }
 
 fn refine_compare_edge_impl(
@@ -1277,8 +1442,9 @@ fn refine_compare_edge_impl(
     lhs: ValueId,
     rhs: ValueId,
     compare_truth: bool,
+    orders: &Orders,
 ) -> Option<RangeEnv> {
-    if let Some(value) = compare_truth_in_env(func, env, kind, lhs, rhs) {
+    if let Some(value) = compare_truth_in_env(func, env, kind, lhs, rhs, orders) {
         return (value == compare_truth).then(|| env.clone());
     }
 
@@ -1545,6 +1711,7 @@ fn compare_truth_in_env(
     kind: BinaryInstKind,
     lhs: ValueId,
     rhs: ValueId,
+    orders: &Orders,
 ) -> Option<bool> {
     let ty = func.dfg.value_ty(lhs);
     if !supports_range_facts(ty) || func.dfg.value_ty(rhs) != ty {
@@ -1553,13 +1720,41 @@ fn compare_truth_in_env(
 
     // Offsets of one base that cannot wrap order the values themselves, as
     // `len - 1 < len` once `len >= 1`, if both uses see the same base.
-    let (lhs_base, lhs_offset) = unsigned_base_offset(func, env, lhs);
-    let (rhs_base, rhs_offset) = unsigned_base_offset(func, env, rhs);
+    let lhs_offsets = unsigned_base_offsets(func, env, lhs);
+    let rhs_offsets = unsigned_base_offsets(func, env, rhs);
+    let (&(lhs_base, lhs_offset), &(rhs_base, rhs_offset)) =
+        (lhs_offsets.last()?, rhs_offsets.last()?);
     if lhs_base == rhs_base {
         match kind {
             BinaryInstKind::Lt => return Some(lhs_offset < rhs_offset),
             BinaryInstKind::Le => return Some(lhs_offset <= rhs_offset),
             BinaryInstKind::Eq => return Some(lhs_offset == rhs_offset),
+            _ => {}
+        }
+    }
+
+    // An induction variable is at least its start, so `a - b` is at least
+    // `a`'s offset from the variable less `b`'s offset from the start, as
+    // `c + 1 > lo` for a `c` that starts at `lo`.
+    let gap = |a: &[(ValueId, i128)], b: &[(ValueId, i128)]| {
+        a.iter().find_map(|(iv, a_offset)| {
+            let start = orders.starts.get(iv)?;
+            let (_, b_offset) = b.iter().find(|(value, _)| value == start)?;
+            a_offset.checked_sub(*b_offset)
+        })
+    };
+    if let Some(gap) = gap(&lhs_offsets, &rhs_offsets) {
+        match kind {
+            BinaryInstKind::Lt if gap >= 0 => return Some(false),
+            BinaryInstKind::Le | BinaryInstKind::Eq if gap > 0 => return Some(false),
+            _ => {}
+        }
+    }
+    if let Some(gap) = gap(&rhs_offsets, &lhs_offsets) {
+        match kind {
+            BinaryInstKind::Lt if gap > 0 => return Some(true),
+            BinaryInstKind::Le if gap >= 0 => return Some(true),
+            BinaryInstKind::Eq if gap > 0 => return Some(false),
             _ => {}
         }
     }
@@ -1621,23 +1816,28 @@ fn compare_truth_in_env(
             }
         }
         BinaryInstKind::Ne => {
-            compare_truth_in_env(func, env, BinaryInstKind::Eq, lhs, rhs).map(|v| !v)
+            compare_truth_in_env(func, env, BinaryInstKind::Eq, lhs, rhs, orders).map(|v| !v)
         }
         _ => None,
     }
 }
 
-/// `value` as `base + offset`, following adds and subtracts of immediates
-/// that their operand's range keeps from wrapping, such as `(len - 1) - 2`;
-/// otherwise `value` itself at offset zero.
-fn unsigned_base_offset(func: &Function, env: &RangeEnv, value: ValueId) -> (ValueId, i128) {
-    let (mut base, mut offset) = (value, 0i128);
-    while let Some((next, step)) = unsigned_offset_step(func, env, base)
+/// `value` as `base + offset` for each base it reaches, following adds and
+/// subtracts of immediates that their operand's range keeps from wrapping,
+/// such as `(len - 1) - 2`: `value` itself at offset zero, then each operand.
+fn unsigned_base_offsets(
+    func: &Function,
+    env: &RangeEnv,
+    value: ValueId,
+) -> SmallVec<[(ValueId, i128); 4]> {
+    let mut offsets: SmallVec<[(ValueId, i128); 4]> = smallvec![(value, 0)];
+    while let Some(&(base, offset)) = offsets.last()
+        && let Some((next, step)) = unsigned_offset_step(func, env, base)
         && let Some(sum) = offset.checked_add(step)
     {
-        (base, offset) = (next, sum);
+        offsets.push((next, sum));
     }
-    (base, offset)
+    offsets
 }
 
 /// `value` as `operand + step` when it adds or subtracts an immediate that
@@ -1812,8 +2012,9 @@ fn transfer_binary_inst(
     env: &mut RangeEnv,
     inst: InstId,
     kind: BinaryInstKind,
-    guarded_sub: bool,
+    orders: &Orders,
 ) {
+    let guarded_sub = orders.guarded_subs.contains(&inst);
     match kind {
         BinaryInstKind::Add => transfer_plain_binary(func, env, inst, plain_add_fact),
         BinaryInstKind::Sub if guarded_sub => {
@@ -1840,7 +2041,7 @@ fn transfer_binary_inst(
         | BinaryInstKind::EvmUmodo
         | BinaryInstKind::EvmSdivo
         | BinaryInstKind::EvmSmodo => transfer_checked_binary(func, env, inst, kind, guarded_sub),
-        kind if is_compare(kind) => transfer_compare_inst(func, env, inst, kind),
+        kind if is_compare(kind) => transfer_compare_inst(func, env, inst, kind, orders),
         _ => clear_inst_results(func, env, inst),
     }
 }
@@ -1909,7 +2110,13 @@ fn transfer_checked_binary(
     }
 }
 
-fn transfer_compare_inst(func: &Function, env: &mut RangeEnv, inst: InstId, kind: BinaryInstKind) {
+fn transfer_compare_inst(
+    func: &Function,
+    env: &mut RangeEnv,
+    inst: InstId,
+    kind: BinaryInstKind,
+    orders: &Orders,
+) {
     let Some(result) = func.dfg.inst_result(inst) else {
         return;
     };
@@ -1920,7 +2127,7 @@ fn transfer_compare_inst(func: &Function, env: &mut RangeEnv, inst: InstId, kind
 
     // In the result's type: a machine-IR compare gives a word 0 or 1, whose true is 1 when
     // read as signed, not the `i1` true's -1.
-    if let Some(value) = compare_truth_in_env(func, env, kind, *lhs, *rhs) {
+    if let Some(value) = compare_truth_in_env(func, env, kind, *lhs, *rhs, orders) {
         let ty = func.dfg.value_ty(result);
         let imm = if value {
             Immediate::one(ty)

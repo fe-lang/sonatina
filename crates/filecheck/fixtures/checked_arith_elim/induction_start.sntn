@@ -1,0 +1,75 @@
+#! A counter that starts at a value and steps up without wrapping is at least
+#! that value, so subtracting the value from it cannot wrap.
+
+target = "evm-ethereum-osaka"
+
+# check: func public %counter_minus_start(v0.i256, v1.i256) -> i256 {
+# check: sub v3 v0;
+# not: usubo
+# not: 999.i256
+func public %counter_minus_start(v0.i256, v1.i256) -> i256 {
+block0:
+    jump block1;
+block1:
+    v2.i256 = phi (0.i256 block0) (v7 block3);
+    v3.i256 = phi (v0 block0) (v8 block3);
+    v4.i1 = lt v3 v1;
+    br v4 block2 block5;
+block2:
+    (v5.i256, v6.i1) = usubo v3 v0;
+    br v6 block4 block3;
+block3:
+    v7.i256 = xor v2 v5;
+    (v8.i256, v9.i1) = uaddo v3 1.i256;
+    br v9 block4 block1;
+block4:
+    return 999.i256;
+block5:
+    return v2;
+}
+
+# check: func public %counter_minus_other_value(v0.i256, v1.i256, v10.i256) -> i256 {
+# check: usubo v3 v10;
+func public %counter_minus_other_value(v0.i256, v1.i256, v10.i256) -> i256 {
+block0:
+    jump block1;
+block1:
+    v2.i256 = phi (0.i256 block0) (v7 block3);
+    v3.i256 = phi (v0 block0) (v8 block3);
+    v4.i1 = lt v3 v1;
+    br v4 block2 block5;
+block2:
+    (v5.i256, v6.i1) = usubo v3 v10;
+    br v6 block4 block3;
+block3:
+    v7.i256 = xor v2 v5;
+    (v8.i256, v9.i1) = uaddo v3 1.i256;
+    br v9 block4 block1;
+block4:
+    return 999.i256;
+block5:
+    return v2;
+}
+
+# check: func public %wrapping_counter_minus_start(v0.i256, v1.i256) -> i256 {
+# check: usubo v3 v0;
+func public %wrapping_counter_minus_start(v0.i256, v1.i256) -> i256 {
+block0:
+    jump block1;
+block1:
+    v2.i256 = phi (0.i256 block0) (v7 block3);
+    v3.i256 = phi (v0 block0) (v8 block3);
+    v4.i1 = eq v3 v1;
+    br v4 block5 block2;
+block2:
+    (v5.i256, v6.i1) = usubo v3 v0;
+    br v6 block4 block3;
+block3:
+    v7.i256 = xor v2 v5;
+    v8.i256 = add v3 1.i256;
+    jump block1;
+block4:
+    return 999.i256;
+block5:
+    return v2;
+}

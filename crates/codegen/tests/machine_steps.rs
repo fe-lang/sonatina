@@ -245,6 +245,12 @@ fn check_facts(input: &FuncSnap, output: &FuncSnap, facts: &StepFacts, machine: 
         );
         let insts: BTreeSet<_> = input.insts.iter().flatten().collect();
         assert!(ranges.guarded_subs.iter().all(|inst| insts.contains(inst)));
+        assert!(
+            ranges.induction_starts.iter().all(
+                |(iv, start)| values.contains(&iv.as_u32()) && values.contains(&start.as_u32())
+            ),
+            "{name}: an induction start of a value not in the step input"
+        );
     }
     let gvn_edges = gvn.flat_map(|gvn| {
         let preds = gvn.preds.iter().map(|&(block, slot, ..)| (block, slot));

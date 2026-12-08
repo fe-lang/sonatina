@@ -2506,6 +2506,74 @@ func public %shifted_high(v0.i64, v1.i64) -> i64 {{
 }
 
 #[test]
+fn speed_pipeline_drops_checks_of_counters_against_their_start() {
+    // `for i in start..3` tests `start > i` before `i < 3`, and a counter
+    // stepping up from `start` under `i < 3` stays at least `start`: only
+    // `i < 3` remains. In `while i < end { acc ^= i - start; i += 1 }` the
+    // checked `i - start` cannot wrap for the same reason.
+    let source = r#"
+target = "evm-ethereum-osaka"
+
+func public %range_from(v0.i256, v1.i256) -> i256 {
+    block0:
+        v2.i256 = and v1 3.i256;
+        jump block1;
+    block1:
+        v3.i256 = phi (v0 block0) (v8 block6);
+        v4.i256 = phi (v2 block0) (v10 block6);
+        v5.i1 = gt v2 v4;
+        br v5 block7 block2;
+    block2:
+        v6.i1 = lt v4 3.i256;
+        br v6 block3 block7;
+    block3:
+        (v7.i256, v11.i1) = umulo v3 31.i256;
+        br v11 block4 block5;
+    block4:
+        evm_revert 0.i256 0.i256;
+    block5:
+        (v8.i256, v9.i1) = uaddo v7 v4;
+        br v9 block4 block6;
+    block6:
+        v10.i256 = add v4 1.i256;
+        jump block1;
+    block7:
+        return v3;
+}
+
+func public %while_minus_start(v0.i256, v1.i256, v2.i256) -> i256 {
+    block0:
+        jump block1;
+    block1:
+        v3.i256 = phi (v0 block0) (v7 block3);
+        v4.i256 = phi (v1 block0) (v8 block3);
+        v5.i1 = lt v4 v2;
+        br v5 block2 block5;
+    block2:
+        (v6.i256, v9.i1) = usubo v4 v1;
+        br v9 block4 block3;
+    block3:
+        v7.i256 = xor v3 v6;
+        (v8.i256, v10.i1) = uaddo v4 1.i256;
+        br v10 block4 block1;
+    block4:
+        evm_revert 0.i256 0.i256;
+    block5:
+        return v3;
+}
+"#;
+    let mut parsed = parse_module(source).unwrap();
+    Pipeline::speed().run(&mut parsed.module);
+    verify_module_or_panic(
+        &parsed.module,
+        &VerifierConfig::for_level(VerificationLevel::Full),
+    );
+    let optimized = ModuleWriter::new(&parsed.module).dump_string();
+    assert!(!optimized.contains(" gt "), "{optimized}");
+    assert!(!optimized.contains("usubo"), "{optimized}");
+}
+
+#[test]
 fn native_calls_inline_callees_their_immediates_reduce_to_small_helpers() {
     // With a zero capacity `%with_capacity` is the empty vector: its
     // allocation and failure paths go once the constant propagates. Called
