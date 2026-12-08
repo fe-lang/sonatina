@@ -7,7 +7,6 @@ use sonatina_ir::{
     visitor::Visitor,
 };
 
-use rustc_hash::FxHashSet;
 use sonatina_triple::Architecture;
 
 use crate::diagnostic::{Diagnostic, DiagnosticCode, Location};
@@ -42,29 +41,31 @@ impl FunctionVerifier<'_> {
             insts.extend(detached);
         }
 
-        // The fixed region a module declares, or the `[0, 0xa0)` an EVM module
-        // that declares none gets, which the payload of a halt may leave
-        // (`docs/memory.md`, E2). That rule needs a sound function, so it is
-        // skipped once an earlier pass has reported errors.
-        let limit = self.ctx.evm_fixed_memory_limit();
-        let undeclared_evm = limit.is_none()
-            && !self.has_errors
-            && self.ctx.triple.architecture == Architecture::Evm;
-        let payload = if undeclared_evm {
-            terminal_payload_insts(self.func)
-        } else {
-            FxHashSet::default()
-        };
-        for inst_id in insts {
+        for &inst_id in &insts {
             let Some(inst) = self.func.dfg.get_inst(inst_id) else {
                 continue;
             };
-
             self.verify_inst_type(inst_id, inst);
-            if let Some(limit) = limit {
+        }
+
+        // The fixed region a module declares, or the `[0, 0xa0)` an EVM module
+        // that declares none gets, which the payload of a halt may leave
+        // (`docs/memory.md`, E2). The rule reads instruction effects, which
+        // assume well-formed, well-typed instructions, so it runs only on a
+        // function that every check so far has accepted.
+        if self.has_errors {
+            return;
+        }
+        if let Some(limit) = self.ctx.evm_fixed_memory_limit() {
+            for inst_id in insts {
                 self.verify_evm_fixed_memory_access(inst_id, limit, true);
-            } else if undeclared_evm && !payload.contains(&inst_id) {
-                self.verify_evm_fixed_memory_access(inst_id, 0xa0, false);
+            }
+        } else if self.ctx.triple.architecture == Architecture::Evm {
+            let payload = terminal_payload_insts(self.func);
+            for inst_id in insts {
+                if !payload.contains(&inst_id) {
+                    self.verify_evm_fixed_memory_access(inst_id, 0xa0, false);
+                }
             }
         }
     }

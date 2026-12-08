@@ -1,7 +1,11 @@
 use sonatina_ir::{
-    InstDowncastMut, Linkage, Signature, Type, Value, ValueId,
+    Function, InstDowncastMut, InstId, Linkage, Signature, Type, Value, ValueId,
     builder::ModuleBuilder,
-    inst::{arith::Add, control_flow::BrTable, data::Gep, evm::EvmReturn},
+    inst::{
+        arith::Add,
+        control_flow::BrTable,
+        data::{Gep, Mload, Mstore},
+    },
     ir_writer::ModuleWriter,
     isa::{evm::Evm, wasm32::Wasm32},
     module::{FuncRef, ModuleCtx},
@@ -10,26 +14,26 @@ use sonatina_ir::{
 use sonatina_parser::parse_module;
 use sonatina_triple::TargetTriple;
 use sonatina_verifier::{
-    DiagnosticCode, ModuleBuilderVerifyExt, ParseVerifyError, VerificationLevel, VerifierConfig,
-    build_and_verify, parse_and_verify_module, verify_function_signature, verify_module,
-    verify_module_invariants,
+    DiagnosticCode, ModuleBuilderVerifyExt, ParseVerifyError, VerificationLevel,
+    VerificationReport, VerifierConfig, build_and_verify, parse_and_verify_module,
+    verify_function_signature, verify_module, verify_module_invariants,
 };
 
-fn has_code(report: &sonatina_verifier::VerificationReport, code: &str) -> bool {
+fn has_code(report: &VerificationReport, code: &str) -> bool {
     report
         .diagnostics
         .iter()
         .any(|diagnostic| diagnostic.code.as_str() == code)
 }
 
-fn has_message(report: &sonatina_verifier::VerificationReport, message: &str) -> bool {
+fn has_message(report: &VerificationReport, message: &str) -> bool {
     report
         .diagnostics
         .iter()
         .any(|diagnostic| diagnostic.message == message)
 }
 
-fn diagnostic_fingerprint(report: &sonatina_verifier::VerificationReport) -> Vec<String> {
+fn diagnostic_fingerprint(report: &VerificationReport) -> Vec<String> {
     report
         .diagnostics
         .iter()
@@ -2567,54 +2571,86 @@ func public %entry(v0.i32, v1.i32) -> i32 {
     assert!(has_code(&report, "IR0001"), "expected IR0001, got {report}");
 }
 
-/// A module with the EVM `header` lines whose `evm_return` has an address
-/// operand outside the DFG value table.
-fn evm_return_with_missing_address(header: &str) -> sonatina_ir::Module {
+/// Verifies an EVM module with the `header` lines whose `%entry(v0.i256)`
+/// runs `body`, after `edit` has changed the first instruction of `body`.
+fn verify_edited_evm_entry(
+    header: &str,
+    body: &str,
+    edit: impl FnOnce(&mut Function, InstId),
+) -> VerificationReport {
     let src = format!(
         r#"
 target = "evm-ethereum-osaka"
 {header}
-func public %entry() {{
+func public %entry(v0.i256) {{
     block0:
-        evm_return 0.i256 32.i256;
+        {body}
 }}
 "#
     );
     let module = parse_module(&src).expect("module should parse").module;
-    let func_ref = module.funcs()[0];
-
-    module.func_store.modify(func_ref, |func| {
+    module.func_store.modify(module.funcs()[0], |func| {
         let block = func.layout.entry_block().expect("entry block should exist");
-        let halt = func
-            .layout
-            .last_inst_of(block)
-            .expect("evm_return should exist");
-        let missing = ValueId::from_u32(func.dfg.values.len() as u32 + 1000);
-        let inst_set = func.inst_set();
-        let ret =
-            <&mut EvmReturn as InstDowncastMut>::downcast_mut(inst_set, func.dfg.inst_mut(halt))
-                .expect("the last instruction should be evm_return");
-        *ret.addr_mut() = missing;
+        let inst = func.layout.first_inst_of(block).expect("body should exist");
+        edit(func, inst);
     });
-    module
+    verify_module(&module, &VerifierConfig::for_level(VerificationLevel::Full))
+}
+
+const EVM_REGION_HEADERS: [&str; 2] = ["", "evm_fixed_memory_limit = 0x400"];
+
+#[test]
+fn evm_region_check_tolerates_missing_operands() {
+    for header in EVM_REGION_HEADERS {
+        for body in [
+            "evm_return 0.i256 32.i256;",
+            "evm_revert 0.i256 32.i256;",
+            "evm_mcopy 0.i256 32.i256 32.i256;\n        return;",
+            "v1.i256 = evm_mload_bytes 0.i256 32.i256;\n        return;",
+        ] {
+            let report = verify_edited_evm_entry(header, body, |func, inst| {
+                let missing = ValueId::from_u32(func.dfg.values.len() as u32 + 1000);
+                func.dfg
+                    .inst_mut(inst)
+                    .for_each_value_mut(&mut |value| *value = missing);
+            });
+            assert!(
+                has_code(&report, "IR0001"),
+                "`{header}` `{body}`: expected IR0001, got {report}"
+            );
+        }
+    }
 }
 
 #[test]
-fn undeclared_evm_region_check_tolerates_a_halt_with_a_missing_operand() {
-    let module = evm_return_with_missing_address("");
-    let cfg = VerifierConfig::for_level(VerificationLevel::Full);
-    let report = verify_module(&module, &cfg);
-
-    assert!(has_code(&report, "IR0001"), "expected IR0001, got {report}");
-}
-
-#[test]
-fn declared_evm_region_check_tolerates_a_halt_with_a_missing_operand() {
-    let module = evm_return_with_missing_address("evm_fixed_memory_limit = 0x400");
-    let cfg = VerifierConfig::for_level(VerificationLevel::Full);
-    let report = verify_module(&module, &cfg);
-
-    assert!(has_code(&report, "IR0001"), "expected IR0001, got {report}");
+fn evm_region_check_tolerates_unstorable_memory_types() {
+    for header in EVM_REGION_HEADERS {
+        for body in [
+            "v1.i256 = mload 0.i256 i256;\n        return;",
+            "mstore 0.i256 v0 i256;\n        evm_return 0.i256 32.i256;",
+        ] {
+            let report = verify_edited_evm_entry(header, body, |func, inst| {
+                let func_ty = func
+                    .ctx()
+                    .with_ty_store_mut(|store| store.make_func(&[], &[]));
+                let is = func.inst_set();
+                if let Some(load) =
+                    <&mut Mload as InstDowncastMut>::downcast_mut(is, func.dfg.inst_mut(inst))
+                {
+                    *load.ty_mut() = func_ty;
+                } else {
+                    let store =
+                        <&mut Mstore as InstDowncastMut>::downcast_mut(is, func.dfg.inst_mut(inst))
+                            .expect("the first instruction should be mload or mstore");
+                    *store.ty_mut() = func_ty;
+                }
+            });
+            assert!(
+                has_code(&report, "IR0605"),
+                "`{header}` `{body}`: expected IR0605, got {report}"
+            );
+        }
+    }
 }
 
 #[test]
