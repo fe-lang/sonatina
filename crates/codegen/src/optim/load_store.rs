@@ -30,7 +30,8 @@ use crate::analysis::memory_access::{
 struct AvailState {
     exact: ExactAvailState,
     /// Storage keys whose fact may come from a load on some path. A write of
-    /// such a fact is not redundant: see `store_is_removable`.
+    /// such a fact is not redundant: see `store_is_removable`. A key matters
+    /// only while `exact` holds its fact, and a meet keeps no other.
     loaded: FxHashSet<TrackedLocKey>,
 }
 
@@ -569,9 +570,12 @@ fn meet_forward(states: impl Iterator<Item = AvailState>) -> AvailState {
             .iter()
             .all(|state| state.exact.get(loc).copied() == Some(*value))
     });
-    for state in &states[1..] {
-        out.loaded.extend(state.loaded.iter().cloned());
-    }
+    out.loaded = states
+        .iter()
+        .flat_map(|state| &state.loaded)
+        .filter(|key| out.exact.get(key).is_some())
+        .cloned()
+        .collect();
     out
 }
 
@@ -1386,6 +1390,8 @@ fn remove_inst(func: &mut Function, inst: InstId) {
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
+
     use super::*;
     use sonatina_ir::{
         Type,
@@ -1677,6 +1683,59 @@ block0:
             "func public %f(v1.i1) {\nblock0:\n    v0.i256 = evm_sload 0.i256;\n    br v1 block1 block2;\n\nblock1:\n    evm_sstore 0.i256 v0;\n    evm_stop;\n\nblock2:\n    evm_stop;\n}",
         );
         assert!(dumped.contains("evm_sstore"), "{dumped}");
+    }
+
+    /// At `block3` the fact for slot 0 comes from the write in `block1` on one
+    /// path and from the load on the other, where the write in `block3` is the
+    /// first: it stays.
+    #[test]
+    fn keeps_a_write_of_a_value_loaded_on_one_path() {
+        let dumped = solve(
+            "func public %f(v1.i1) {\nblock0:\n    v0.i256 = evm_sload 0.i256;\n    br v1 block1 block2;\n\nblock1:\n    evm_sstore 0.i256 v0;\n    jump block3;\n\nblock2:\n    jump block3;\n\nblock3:\n    evm_sstore 0.i256 v0;\n    evm_stop;\n}",
+        );
+        let join = dumped.find("block3:").expect("block3 should stay");
+        assert!(dumped[join..].contains("evm_sstore"), "{dumped}");
+    }
+
+    /// `%f` is a chain of blocks that each load their own storage slot and call
+    /// `%g`, which writes storage and kills the fact. The forward solver keeps
+    /// the entry and exit state of every block; in a chain the entry state is
+    /// the meet of the one predecessor's exit state. A killed fact keeps no
+    /// provenance across that meet, so the states hold one entry per block, not
+    /// one per earlier block.
+    #[test]
+    fn loaded_keys_do_not_outlive_their_facts() {
+        const BLOCKS: usize = 32;
+        let chain: String = (0..BLOCKS)
+            .map(|i| {
+                format!(
+                    "block{i}:\n    v{i}.i256 = evm_sload {i}.i256;\n    call %g;\n    jump block{};\n\n",
+                    i + 1
+                )
+            })
+            .collect();
+        let module = crate::test_support::parse_test_module(&format!(
+            "target = \"evm-ethereum-osaka\"\nfunc private %g() {{\nblock0:\n    evm_sstore 0.i256 1.i256;\n    return;\n}}\n\nfunc public %f() {{\n{chain}block{BLOCKS}:\n    evm_stop;\n}}"
+        ));
+        crate::analysis::func_behavior::analyze_module(&module);
+        let func_ref = crate::test_support::lookup_func(&module, "f");
+        module.func_store.modify(func_ref, |func| {
+            let mut analysis = MemoryAccessAnalysis::new();
+            let objects = RawObjectAccesses::default();
+            let mut state = AvailState::default();
+            let mut retained = 0;
+            let blocks: Vec<_> = func.layout.iter_block().collect();
+            for block in blocks {
+                state = meet_forward(iter::once(state));
+                retained += state.loaded.len();
+                let insts: Vec<_> = func.layout.iter_inst(block).collect();
+                for inst in insts {
+                    transfer_forward(func, inst, &mut analysis, &objects, &mut state, false);
+                }
+                retained += state.loaded.len();
+            }
+            assert!(retained <= BLOCKS, "{retained} provenance entries");
+        });
     }
 
     #[test]
