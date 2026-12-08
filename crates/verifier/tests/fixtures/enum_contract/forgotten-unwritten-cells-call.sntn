@@ -1,0 +1,45 @@
+target = "evm-ethereum-osaka"
+type @E = enum { #A, #B(i256) };
+type @Box = { objref<@E> };
+type @W = { objref<@Box> };
+
+func private %publish(v0.objref<@W>, v1.@Box) {
+block0:
+ return;
+}
+
+func private %clobber(v0.objref<@Box>) {
+block0:
+ v1.objref<objref<@E>> = obj.proj v0 0.i8;
+ v2.objref<@E> = obj.load v1;
+ enum.set_tag v2 #A;
+ return;
+}
+
+func private %entry() -> i256 {
+block0:
+ v0.objref<@Box> = obj.alloc @Box;
+ v1.objref<@W> = obj.alloc @W;
+ v2.objref<objref<@Box>> = obj.proj v1 0.i8;
+ obj.store v2 v0;
+ call %publish v1 zero.@Box;
+ v3.objref<@Box> = obj.load v2;
+ v4.objref<@W> = obj.alloc @W;
+ v5.@W = obj.load v4;
+ obj.store v1 v5;
+ v6.objref<@Box> = obj.alloc @Box;
+ v7.@Box = obj.load v6;
+ obj.store v0 v7;
+ obj.store v2 v0;
+ obj.store v3 v7;
+ v8.objref<@Box> = obj.load v2;
+ obj.store v1 v5;
+ v9.objref<@E> = obj.alloc @E;
+ v10.@Box = agg.make @Box v9;
+ obj.store v8 v10;
+ enum.write_variant v9 #B 5.i256;
+ call %clobber v0;
+ v11.@E = obj.load v9;
+ v12.i256 = enum.extract v11 #B 0.i8;
+ return v12;
+}

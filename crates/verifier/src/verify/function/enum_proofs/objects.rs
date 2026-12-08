@@ -136,13 +136,8 @@ impl State {
         self.values.get(&id).cloned().unwrap_or_else(|| {
             let ty = verifier.func.dfg.value_ty(id);
             match verifier.func.dfg.value(id) {
-                // A null object reference names no location.
-                Value::Zero { .. } if ty.is_obj_ref(verifier.ctx) => {
-                    ValueState::reference(ty, References::undefined())
-                }
-                Value::Immediate { .. } | Value::Zero { .. } | Value::Arg { .. } => {
-                    ValueState::new(ty, true)
-                }
+                Value::Zero { .. } => ValueState::zero(ty),
+                Value::Immediate { .. } | Value::Arg { .. } => ValueState::new(ty, true),
                 _ => ValueState::new(ty, false),
             }
         })

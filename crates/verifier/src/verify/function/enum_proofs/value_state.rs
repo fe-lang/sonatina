@@ -33,10 +33,39 @@ pub(super) struct ValueStateFacts {
     pub tag_initialized: bool,
     pub tags: Option<BTreeSet<u32>>,
     pub children: RedBlackTreeMapSync<Step, ValueState>,
-    /// A reference's provenance. For an aggregate, the provenance of every
-    /// reference cell below it that no child stores: unknown or unwritten,
-    /// independent of `complete`.
+    /// A reference's provenance.
     pub references: References,
+    /// What the reference cells below this node that no child stores hold,
+    /// independent of `complete`.
+    unstored: Unstored,
+}
+
+/// The contents of reference cells that no node stores. A join takes the
+/// greater.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Unstored {
+    /// Null references, as in `zero`: the bottom of reference alternatives.
+    Null,
+    /// Never written.
+    Unwritten,
+    /// Any reference.
+    Unknown,
+}
+
+impl Unstored {
+    fn references(self) -> References {
+        match self {
+            Self::Null => References::undefined(),
+            Self::Unwritten => References::default(),
+            Self::Unknown => References::unknown(),
+        }
+    }
+
+    /// Whether such cells can hold a reference that a capture must include.
+    /// A complete unwritten cell is one whose provenance is lost.
+    fn captured(self, complete: bool) -> bool {
+        self == Self::Unknown || self == Self::Unwritten && complete
+    }
 }
 
 #[derive(Debug)]
@@ -87,6 +116,23 @@ impl DerefMut for ValueState {
 
 impl ValueState {
     pub fn new(ty: Type, complete: bool) -> Self {
+        Self::without_children(
+            ty,
+            complete,
+            if complete {
+                Unstored::Unknown
+            } else {
+                Unstored::Unwritten
+            },
+        )
+    }
+
+    /// The value `zero`, whose reference cells are all null.
+    pub fn zero(ty: Type) -> Self {
+        Self::without_children(ty, true, Unstored::Null)
+    }
+
+    fn without_children(ty: Type, complete: bool, unstored: Unstored) -> Self {
         Self(Arc::new(ValueStateData {
             facts: ValueStateFacts {
                 ty,
@@ -94,15 +140,16 @@ impl ValueState {
                 tag_initialized: complete,
                 tags: None,
                 children: RedBlackTreeMapSync::new_sync(),
-                references: if complete {
-                    References::unknown()
-                } else {
-                    References::default()
-                },
+                references: unstored.references(),
+                unstored,
             },
             subtree_absences: AtomicU8::new(
                 NO_SYMBOLIC_INDICES
-                    | if complete { 0 } else { NO_CAPTURED_REFERENCES }
+                    | if unstored.captured(complete) {
+                        0
+                    } else {
+                        NO_CAPTURED_REFERENCES
+                    }
                     | if matches!(ty, Type::Compound(_)) {
                         0
                     } else {
@@ -192,17 +239,19 @@ impl ValueState {
         }
     }
 
-    /// The implicit cell at `step`, which no child stores: as complete as this
-    /// node, and its reference cells have this node's provenance.
+    /// The cell at `step`, which no child stores: as complete as this node,
+    /// and its reference cells hold what this node's unstored cells hold.
     fn implicit(&self, ctx: &ModuleCtx, step: Step) -> Self {
-        debug_assert!(
-            self.references == References::unknown() || self.references == References::default()
-        );
-        let mut value = Self::new(self.child_ty(ctx, step), self.complete);
-        if value.references != self.references {
-            value.references = self.references.clone();
-        }
-        value
+        Self::without_children(self.child_ty(ctx, step), self.complete, self.unstored)
+    }
+
+    /// Whether a child stores each of an array's `len` cells, which leaves
+    /// none for the default to stand for.
+    fn stores_every_cell(&self, len: usize) -> bool {
+        self.children
+            .range(Step::Index(Index::Constant(0))..Step::Index(Index::Constant(len)))
+            .count()
+            == len
     }
 
     fn array_default(&self, ctx: &ModuleCtx) -> Self {
@@ -213,28 +262,34 @@ impl ValueState {
     }
 
     pub fn child(&self, ctx: &ModuleCtx, step: Step) -> Self {
-        if matches!(
-            self.ty.resolve_compound(ctx),
-            Some(CompoundType::Array { .. })
-        ) {
+        if let Some(CompoundType::Array { len, .. }) = self.ty.resolve_compound(ctx) {
             if step != Step::Index(Index::Unknown)
                 && let Some(child) = self.children.get(&step)
             {
                 return child.clone();
             }
-            let default = self.array_default(ctx);
             if matches!(step, Step::Index(Index::Constant(_))) {
-                return default;
+                return self.array_default(ctx);
             }
             // Symbolic entries are guarantees about selected views, not write
             // footprints. The default summary and constant cells describe the
             // physical array; treating another symbol's failed query as a write
-            // would make joins depend on when that query was materialized.
-            return self
+            // would make joins depend on when that query was materialized. The
+            // default stands for the cells no constant child stores, if any.
+            let mut constants = self
                 .children
                 .iter()
                 .filter(|(step, _)| matches!(step, Step::Index(Index::Constant(_))))
-                .fold(default, |value, (_, child)| value.join(ctx, child));
+                .map(|(_, child)| child)
+                .peekable();
+            let first = if self.stores_every_cell(len)
+                && let Some(&first) = constants.peek()
+            {
+                first.clone()
+            } else {
+                self.array_default(ctx)
+            };
+            return constants.fold(first, |value, child| value.join(ctx, child));
         }
         self.children
             .get(&step)
@@ -379,14 +434,11 @@ impl ValueState {
                     .readable(ctx)
             }),
             Some(CompoundType::Array { len, .. }) => {
-                let cells: Vec<_> = self
-                    .children
-                    .iter()
-                    .filter(|(step, _)| matches!(step, Step::Index(Index::Constant(i)) if *i < len))
-                    .map(|(_, value)| value)
-                    .collect();
-                (cells.len() == len || self.array_default(ctx).readable(ctx))
-                    && cells.iter().all(|value| value.readable(ctx))
+                (self.stores_every_cell(len) || self.array_default(ctx).readable(ctx))
+                    && self
+                        .children
+                        .range(Step::Index(Index::Constant(0))..Step::Index(Index::Constant(len)))
+                        .all(|(_, value)| value.readable(ctx))
             }
             Some(CompoundType::Enum(enumeration)) => {
                 self.tag_initialized
@@ -414,16 +466,19 @@ impl ValueState {
             _ => None,
         };
         let references = self.references.join(&other.references);
+        let unstored = self.unstored.max(other.unstored);
         if result.complete != complete
             || result.tag_initialized != tag_initialized
             || result.tags != tags
             || result.references != references
+            || result.unstored != unstored
         {
             let data = Arc::make_mut(&mut result.0).facts_mut();
             data.complete = complete;
             data.tag_initialized = tag_initialized;
             data.tags = tags;
             data.references = references;
+            data.unstored = unstored;
         }
         // A child equal on both sides joins and merges its own references
         // unchanged, so it is already the result's child. Fixpoint passes
@@ -482,6 +537,9 @@ impl ValueState {
                 Step::Payload(v, _) if self.possible(v) && !other.possible(v) => a.clone(),
                 _ => a.join(ctx, &b),
             };
+            // Conditional readability cannot discard references in physically
+            // retained inactive payload cells. Reference alternatives always
+            // join by union.
             child.merge_references(ctx, &a);
             child.merge_references(ctx, &b);
             // Keep the finite union of queried cells, selected-view guarantees
@@ -522,9 +580,11 @@ impl ValueState {
 
     pub fn forget(&mut self, ctx: &ModuleCtx) {
         let reference = self.ty.is_obj_ref(ctx);
+        // Replaced cells, the unstored ones too, may now hold any reference.
         if self.complete
             || self.tag_initialized
             || self.tags.is_some()
+            || self.unstored != Unstored::Unknown
             || reference
                 && (!self.references.unknown
                     || self.references.cache.is_some()
@@ -533,6 +593,7 @@ impl ValueState {
             self.complete = false;
             self.tag_initialized = false;
             self.tags = None;
+            self.unstored = Unstored::Unknown;
             if reference {
                 // A replaced null cell may now hold any reference.
                 self.references.unknown = true;
@@ -545,11 +606,17 @@ impl ValueState {
     }
 
     pub fn copy_references(&mut self, ctx: &ModuleCtx, source: &Self) {
-        // For an aggregate, this gives the cells neither side stores the
-        // source's provenance.
-        if self.references != source.references {
-            self.references = source.references.clone();
-        }
+        self.combine_references(ctx, source, false);
+    }
+
+    fn merge_references(&mut self, ctx: &ModuleCtx, source: &Self) {
+        self.combine_references(ctx, source, true);
+    }
+
+    /// Replaces the reference provenance in every cell with `source`'s, or
+    /// with `merge` joins the two. The cells neither side stores combine as
+    /// both sides' unstored cells do, so only stored cells need a walk.
+    fn combine_references(&mut self, ctx: &ModuleCtx, source: &Self, merge: bool) {
         // A sparse source summary replaces reference provenance in existing
         // concrete/symbolic cells too; stale overrides must not shadow it.
         let keys: BTreeSet<_> = self
@@ -558,14 +625,35 @@ impl ValueState {
             .chain(source.children.keys())
             .copied()
             .collect();
-        for step in keys {
-            let (mut target, child) = if step == Step::Index(Index::Unknown) {
-                (self.array_default(ctx), source.array_default(ctx))
-            } else {
-                (self.child(ctx, step), source.child(ctx, step))
-            };
-            target.copy_references(ctx, &child);
+        // Read every cell before this node's unstored cells change.
+        let cells: Vec<_> = keys
+            .into_iter()
+            .map(|step| {
+                let (mut target, child) = if step == Step::Index(Index::Unknown) {
+                    (self.array_default(ctx), source.array_default(ctx))
+                } else {
+                    (self.child(ctx, step), source.child(ctx, step))
+                };
+                target.combine_references(ctx, &child, merge);
+                (step, target)
+            })
+            .collect();
+        for (step, target) in cells {
             self.insert_child(step, target);
+        }
+        let (references, unstored) = if merge {
+            (
+                self.references.join(&source.references),
+                self.unstored.max(source.unstored),
+            )
+        } else {
+            (source.references.clone(), source.unstored)
+        };
+        if self.ty.is_obj_ref(ctx) && self.references != references {
+            self.references = references;
+        }
+        if self.unstored != unstored {
+            self.unstored = unstored;
         }
     }
 
@@ -584,20 +672,6 @@ impl ValueState {
             self.references = references;
         }
         self.update_children(.., |_, child| child.visit_references(ctx, f));
-    }
-
-    // Conditional readability cannot discard references in physically retained
-    // inactive payload cells. Reference alternatives always join by union.
-    fn merge_references(&mut self, ctx: &ModuleCtx, source: &Self) {
-        let references = self.references.join(&source.references);
-        if self.references != references {
-            self.references = references;
-        }
-        for (&step, child) in &source.children {
-            let mut target = self.child(ctx, step);
-            target.merge_references(ctx, child);
-            self.insert_child(step, target);
-        }
     }
 
     pub fn forget_index(&mut self, ctx: &ModuleCtx, id: ValueId) {
@@ -642,16 +716,14 @@ impl ValueState {
                 }
             }
             Some(CompoundType::Array { len, .. }) => {
-                for child in self.children.values() {
-                    references.join_with(&child.captured(ctx));
+                // The default stands for the cells no constant child stores.
+                let default = Step::Index(Index::Unknown);
+                for (&step, child) in &self.children {
+                    if step != default {
+                        references.join_with(&child.captured(ctx));
+                    }
                 }
-                if self
-                    .children
-                    .keys()
-                    .filter(|step| matches!(step, Step::Index(Index::Constant(i)) if *i < len))
-                    .count()
-                    < len
-                {
+                if !self.stores_every_cell(len) {
                     references.join_with(&self.array_default(ctx).captured(ctx));
                 }
             }

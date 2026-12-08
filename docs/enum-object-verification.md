@@ -33,10 +33,11 @@ Scalar SSA results follow the existing contract after their source
 read is checked. Aggregate snapshots retain their source subtree facts. The
 concrete tests use defined scalar inputs for claims about executed reads.
 
-A null object reference names no location (`Value::Zero`). Copying,
-merging, projecting, passing, returning or storing it as a value is defined; a
-load, store, tag read or write, constant initialization, materialization or
-trusted variant assumption that needs its location has no defined behavior.
+A null object reference names no location (`Value::Zero`), and neither does a
+reference cell of a `zero` aggregate. Copying, merging, projecting, passing,
+returning or storing it as a value is defined; a load, store, tag read or
+write, constant initialization, materialization or trusted variant assumption
+that needs its location has no defined behavior.
 The verifier therefore takes no facts from a null alternative of a
 reference: a merge of a null alternative with a defined one has the
 defined one's provenance and view certificate. A strict use of a reference that
@@ -245,9 +246,12 @@ The finite vocabulary is derived from the validated function and its types:
 
 Type-shaped initialization uses whole-subtree certificates plus sparse child
 overrides. A certificate establishes readability, not a particular nested tag.
-Each node also records the provenance of the reference cells below it that no
-override stores, unknown or unwritten, separately from its certificate, so
-neither an assertion nor a join expands the cells it does not store.
+Each node also records what the reference cells below it that no override
+stores hold, separately from its certificate: null references, as in `zero`,
+unwritten cells, or any reference, ordered so that a join takes the greater.
+Neither an assertion nor a join expands the cells it does not store. A write
+through a reference of unknown provenance leaves every cell of the objects it
+may reach holding any reference, the cells no override stores included.
 Partial writes invalidate/refine affected ancestors and rederive completeness.
 At a join of `Some(initialized)` with `None`, both alternatives remain readable;
 the Some payload guarantee is conditional on Some, not discarded because None

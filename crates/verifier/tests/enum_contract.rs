@@ -1806,3 +1806,67 @@ block5:
     assert_eq!(run.invalid_reads(), 0);
     assert_eq!(run.returned, 2);
 }
+
+// A phi of three enum values joins them two at a time, in an order set by the
+// worklist, and a chain of two phis in an association set by the CFG. Each
+// pair below differs only in that association; the verdict must not depend on
+// it. The cells of `zero`
+// hold null references, which add nothing to a merge: in the first pair, those
+// of an inactive payload; in the second, a struct field neither other side
+// stores. In the last pair, an imported argument's inactive payload retains its
+// references, which reach the read in either order.
+#[test]
+fn joins_do_not_depend_on_their_association() {
+    for source in [
+        include_str!("fixtures/enum_contract/zero-payload-merge-three.sntn"),
+        include_str!("fixtures/enum_contract/zero-payload-merge-left.sntn"),
+        include_str!("fixtures/enum_contract/zero-payload-merge-right.sntn"),
+        include_str!("fixtures/enum_contract/zero-field-merge-left.sntn"),
+        include_str!("fixtures/enum_contract/zero-field-merge-right.sntn"),
+    ] {
+        let run = execute(source, 128);
+        assert_eq!(run.invalid_reads(), 0);
+        assert!(run.returned > 0);
+    }
+    assert_eq!(
+        errors(include_str!(
+            "fixtures/enum_contract/imported-array-payload-merge-left.sntn"
+        )),
+        errors(include_str!(
+            "fixtures/enum_contract/imported-array-payload-merge-right.sntn"
+        )),
+    );
+}
+
+// Valid programs: `agg.make` writes every element of an array, so a phi with
+// it adds no unknown element to a dynamic read; a payload of `zero` holds null
+// references, whichever tag is set, so a call captures none of them.
+#[test]
+fn fully_written_arrays_and_zero_payloads_hold_no_unknown_reference() {
+    let payload = include_str!("fixtures/enum_contract/zero-payload-set-tag-call.sntn");
+    for source in [
+        include_str!("fixtures/enum_contract/agg-make-array-phi.sntn"),
+        payload,
+        &payload.replace("enum.set_tag v1 #Some;", "enum.set_tag v1 #None;"),
+    ] {
+        let run = execute(source, 128);
+        assert_eq!(run.invalid_reads(), 0);
+        assert!(run.returned > 0);
+    }
+}
+
+// A store through a reference of unknown provenance may put a private
+// object's reference in any cell, including those of a `zero` or unwritten
+// aggregate that no child stores. A call given that aggregate's object, or
+// external code given it after a `set_tag` leaves the cell unreadable, can
+// then retag the private object, so its proof must not survive.
+#[test]
+fn forgotten_cells_hold_unknown_references() {
+    for source in [
+        include_str!("fixtures/enum_contract/forgotten-zero-cells-call.sntn"),
+        include_str!("fixtures/enum_contract/forgotten-unwritten-cells-call.sntn"),
+        include_str!("fixtures/enum_contract/forgotten-payload-set-tag-exposure.sntn"),
+    ] {
+        assert_eq!(execute(source, 128).invalid_reads(), 1);
+    }
+}

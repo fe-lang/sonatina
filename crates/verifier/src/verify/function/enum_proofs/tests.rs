@@ -5,6 +5,7 @@ use crate::VerifierConfig;
 use sonatina_ir::{
     Type, ValueId,
     inst::{data, downcast},
+    types::CompoundType,
 };
 use sonatina_parser::parse_module;
 
@@ -77,6 +78,183 @@ block0:
     }
 }
 
+// Joins of reference-holding values, compared by what reads observe at every
+// cell rather than by which cells a value stores.
+#[test]
+fn reference_joins_obey_lattice_laws_by_meaning() {
+    let parsed = parse_module(
+        r#"
+target = "evm-ethereum-osaka"
+type @Pair = { objref<i256>, i256 };
+type @Outer = enum { #None, #Some(@Pair) };
+type @List = enum { #None, #Some([objref<i256>; 2]) };
+func private %entry(v0.@Outer, v1.@List, v2.objref<i256>) {
+block0:
+ return;
+}
+"#,
+    )
+    .unwrap();
+    let ctx = &parsed.module.ctx;
+    let [outer, list, reference] = ctx.func_sig(parsed.module.funcs()[0], |sig| {
+        [0, 1, 2].map(|i| sig.args()[i])
+    });
+    let Type::Compound(reference_ref) = reference else {
+        unreachable!()
+    };
+    let some = Step::Payload(1, 0);
+    let cell = |index| Step::Index(Index::Constant(index));
+    let recent = |id| References::root(Root::Recent(ValueId::from_u32(id)));
+    let anchored = {
+        let mut refs = recent(2);
+        refs.cache = Some(ValueId::from_u32(20));
+        refs.anchors.insert(Anchor {
+            value: ValueId::from_u32(21),
+            path: vec![],
+        });
+        refs
+    };
+    // As `agg.make` builds it, with every field written.
+    let made = |ty: Type, fields: &[ValueState]| {
+        let mut value = ValueState::new(ty, true);
+        for (index, field) in fields.iter().enumerate() {
+            value.update(ctx, &[cell(index)], true, &|target| *target = field.clone());
+        }
+        value
+    };
+    // As `enum.make` builds it.
+    let variant = |ty: Type, tag: u32, payload: Option<ValueState>| {
+        let mut value = ValueState::new(ty, false);
+        value.refine(tag);
+        if let Some(payload) = payload {
+            value.insert_child(Step::Payload(tag, 0), payload);
+        }
+        value
+    };
+    let with = |value: &ValueState, change: &dyn Fn(&mut ValueState)| {
+        let mut value = value.clone();
+        change(&mut value);
+        value
+    };
+    let pair_ty = ValueState::new(outer, false).child_ty(ctx, some);
+    let array_ty = ValueState::new(list, false).child_ty(ctx, some);
+    let pair = |refs: References| {
+        made(
+            pair_ty,
+            &[
+                ValueState::reference(reference, refs),
+                ValueState::new(Type::I256, true),
+            ],
+        )
+    };
+    let array = |refs: References| {
+        let element = ValueState::reference(reference, refs);
+        made(array_ty, &[element.clone(), element])
+    };
+    let common = |ty: Type| {
+        let zero = ValueState::zero(ty);
+        let fresh = ValueState::new(ty, false);
+        vec![
+            zero.clone(),
+            fresh.clone(),
+            ValueState::new(ty, true),
+            variant(ty, 0, None),
+            with(&zero, &|value| value.refine(0)),
+            with(&zero, &|value| value.set_tag(ctx, 1)),
+            with(&zero, &|value| value.forget(ctx)),
+            with(&fresh, &|value| value.assert_variant(ctx, 1)),
+        ]
+    };
+    let mut outers = common(outer);
+    for refs in [recent(0), anchored.clone(), References::undefined()] {
+        let value = variant(outer, 1, Some(pair(refs)));
+        outers.push(with(&value, &|value| value.set_tag(ctx, 0)));
+        outers.push(value);
+    }
+    let mut lists = common(list);
+    let mut imported = ValueState::new(array_ty, true);
+    imported.insert_child(
+        Step::Index(Index::Unknown),
+        ValueState::reference(
+            reference,
+            References::root(Root::IncomingNested(ValueId::from_u32(9), reference_ref)),
+        ),
+    );
+    lists.push(variant(list, 1, Some(imported.clone())));
+    // An argument, as `State::boundary` imports it, and refined to `#None`.
+    let argument = with(&ValueState::new(list, true), &|value| {
+        value.insert_child(some, imported.clone())
+    });
+    lists.push(with(&argument, &|value| value.refine(0)));
+    lists.push(argument);
+    for refs in [recent(0), anchored] {
+        let value = variant(list, 1, Some(array(refs)));
+        lists.push(with(&value, &|value| value.set_tag(ctx, 0)));
+        lists.push(value);
+    }
+    let mut partial = ValueState::new(array_ty, false);
+    partial.insert_child(cell(0), ValueState::reference(reference, recent(1)));
+    lists.push(variant(list, 1, Some(partial)));
+
+    // Every cell by path, with the facts a read of it observes.
+    let meaning = |value: &ValueState| {
+        let mut cells = vec![];
+        let mut pending = vec![(vec![], value.clone())];
+        while let Some((path, node)) = pending.pop() {
+            let steps: Vec<_> = match node.ty.resolve_compound(ctx) {
+                Some(CompoundType::Struct(record)) => (0..record.fields.len()).map(cell).collect(),
+                Some(CompoundType::Array { len, .. }) => (0..len)
+                    .map(cell)
+                    .chain([
+                        Step::Index(Index::Unknown),
+                        Step::Index(Index::Symbol(ValueId::from_u32(30))),
+                    ])
+                    .collect(),
+                Some(CompoundType::Enum(enumeration)) => enumeration
+                    .variants
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(v, variant)| {
+                        (0..variant.fields.len()).map(move |i| Step::Payload(v as u32, i))
+                    })
+                    .collect(),
+                _ => vec![],
+            };
+            for step in steps {
+                let mut path = path.clone();
+                path.push(step);
+                pending.push((path, node.child(ctx, step)));
+            }
+            cells.push((
+                path,
+                node.complete,
+                node.tag_initialized,
+                node.tags.clone(),
+                node.readable(ctx),
+                node.captured(ctx),
+                node.ty.is_obj_ref(ctx).then(|| node.references.clone()),
+            ));
+        }
+        cells
+    };
+    for cases in [outers, lists] {
+        for a in &cases {
+            assert_eq!(meaning(&a.join(ctx, a)), meaning(a), "{a:?}");
+            for b in &cases {
+                let joined = a.join(ctx, b);
+                assert_eq!(meaning(&joined), meaning(&b.join(ctx, a)), "{a:?}\n{b:?}");
+                for c in &cases {
+                    assert_eq!(
+                        meaning(&joined.join(ctx, c)),
+                        meaning(&a.join(ctx, &b.join(ctx, c))),
+                        "{a:?}\n{b:?}\n{c:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn may_targets_do_not_establish_view_equality() {
     let a = References::root(Root::Recent(ValueId::from_u32(1)));
@@ -100,6 +278,18 @@ fn worklist_order_does_not_change_the_solution() {
         include_str!("../../../../tests/fixtures/enum_contract/undefined-merge-guarded-view.sntn"),
         include_str!("../../../../tests/fixtures/enum_contract/nested-enum-phi-chain.sntn"),
         include_str!("../../../../tests/fixtures/enum_contract/nested-enum-tuple-phi-chain.sntn"),
+        include_str!("../../../../tests/fixtures/enum_contract/zero-payload-merge-three.sntn"),
+        include_str!("../../../../tests/fixtures/enum_contract/zero-payload-merge-left.sntn"),
+        include_str!("../../../../tests/fixtures/enum_contract/zero-payload-merge-right.sntn"),
+        include_str!(
+            "../../../../tests/fixtures/enum_contract/imported-array-payload-merge-left.sntn"
+        ),
+        include_str!(
+            "../../../../tests/fixtures/enum_contract/imported-array-payload-merge-right.sntn"
+        ),
+        include_str!("../../../../tests/fixtures/enum_contract/zero-field-merge-left.sntn"),
+        include_str!("../../../../tests/fixtures/enum_contract/zero-field-merge-right.sntn"),
+        include_str!("../../../../tests/fixtures/enum_contract/agg-make-array-phi.sntn"),
         r#"
 target = "evm-ethereum-osaka"
 type @E = enum { #None, #Some(i256) };
