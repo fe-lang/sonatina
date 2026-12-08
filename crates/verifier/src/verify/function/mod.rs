@@ -79,6 +79,7 @@ struct PhiPass;
 struct TypePass;
 struct DominancePass;
 struct MetadataPass;
+struct EvmFixedMemoryPass;
 
 impl FunctionPass for SignaturePass {
     fn run(verifier: &mut FunctionVerifier<'_>) {
@@ -136,6 +137,16 @@ impl FunctionPass for MetadataPass {
     }
 }
 
+impl FunctionPass for EvmFixedMemoryPass {
+    fn enabled(cfg: &VerifierConfig) -> bool {
+        cfg.should_check_types()
+    }
+
+    fn run(verifier: &mut FunctionVerifier<'_>) {
+        verifier.check_evm_fixed_memory();
+    }
+}
+
 impl<'a> FunctionVerifier<'a> {
     fn new(
         ctx: &'a ModuleCtx,
@@ -176,6 +187,7 @@ impl<'a> FunctionVerifier<'a> {
         self.run_pass::<TypePass>();
         self.run_pass::<DominancePass>();
         self.run_pass::<MetadataPass>();
+        self.run_pass::<EvmFixedMemoryPass>();
         if self.cfg.should_check_types() && !self.has_errors {
             self.check_readonly_args();
             enum_proofs::verify(self);
@@ -370,6 +382,20 @@ impl<'a> FunctionVerifier<'a> {
             Some(Value::Immediate { imm, .. }) => Some(*imm),
             _ => None,
         }
+    }
+
+    /// The instructions of the layout, block by block.
+    pub(super) fn layout_insts(&self) -> Vec<InstId> {
+        self.block_order
+            .iter()
+            .flat_map(|block| {
+                self.block_to_insts
+                    .get(block)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+            })
+            .collect()
     }
 
     pub(super) fn inst_location(&self, inst: InstId) -> Location {

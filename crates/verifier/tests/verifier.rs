@@ -2655,6 +2655,30 @@ fn evm_region_check_tolerates_missing_operands() {
 }
 
 #[test]
+fn evm_region_check_tolerates_deleted_results() {
+    for header in EVM_REGION_HEADERS {
+        for body in [
+            "v1.i256 = evm_calldata_load 0.i256;\n        return;",
+            "v1.i256 = evm_calldata_load 0.i256;\n        evm_return 0.i256 32.i256;",
+        ] {
+            let reports = verify_edited_evm_entry(header, body, |func, inst| {
+                let result = func
+                    .dfg
+                    .inst_result(inst)
+                    .expect("evm_calldata_load should have a result");
+                func.dfg.delete_value(result);
+            });
+            for (level, report) in reports {
+                assert!(
+                    has_code(&report, "IR0701"),
+                    "{level:?} `{header}` `{body}`: expected IR0701, got {report}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn evm_region_check_tolerates_unstorable_memory_types() {
     for header in EVM_REGION_HEADERS {
         for body in [

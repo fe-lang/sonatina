@@ -18,17 +18,7 @@ mod dispatch;
 
 impl FunctionVerifier<'_> {
     pub(super) fn check_type_rules(&mut self) {
-        let mut insts: Vec<_> = self
-            .block_order
-            .iter()
-            .flat_map(|block| {
-                self.block_to_insts
-                    .get(block)
-                    .into_iter()
-                    .flatten()
-                    .copied()
-            })
-            .collect();
+        let mut insts = self.layout_insts();
 
         if !self.cfg.allow_detached_entities {
             let mut detached: Vec<_> = self
@@ -41,21 +31,24 @@ impl FunctionVerifier<'_> {
             insts.extend(detached);
         }
 
-        for &inst_id in &insts {
+        for inst_id in insts {
             let Some(inst) = self.func.dfg.get_inst(inst_id) else {
                 continue;
             };
             self.verify_inst_type(inst_id, inst);
         }
+    }
 
-        // The fixed region a module declares, or the `[0, 0xa0)` an EVM module
-        // that declares none gets, which the payload of a halt may leave
-        // (`docs/memory.md`, E2). The rule reads instruction effects, which
-        // assume well-formed, well-typed instructions, so it runs only on a
-        // function that every check so far has accepted.
+    /// Checks the fixed region a module declares, or the `[0, 0xa0)` an EVM
+    /// module that declares none gets, which the payload of a halt may leave
+    /// (`docs/memory.md`, E2). The rule reads instruction effects, which assume
+    /// well-formed, well-typed instructions, so it runs only on a function
+    /// that every other check has accepted.
+    pub(super) fn check_evm_fixed_memory(&mut self) {
         if self.has_errors {
             return;
         }
+        let insts = self.layout_insts();
         if let Some(limit) = self.ctx.evm_fixed_memory_limit() {
             for inst_id in insts {
                 self.verify_evm_fixed_memory_access(inst_id, limit, true);
