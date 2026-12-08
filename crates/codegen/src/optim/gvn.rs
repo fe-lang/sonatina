@@ -237,7 +237,7 @@ impl GvnSolver {
 
         // Constants get classes through the caches below. A constant missing
         // from them stays in `INITIAL_CLASS`, congruent to nothing.
-        debug_assert!(
+        assert!(
             func.dfg.values_iter().all(|(value, data)| match *data {
                 Value::Immediate { imm, .. } => func.dfg.immediates.get(&imm) == Some(&value),
                 Value::Global { gv, .. } => func.dfg.globals.get(&gv) == Some(&value),
