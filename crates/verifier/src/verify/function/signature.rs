@@ -9,7 +9,8 @@ use sonatina_ir::{
 use crate::{
     diagnostic::{Diagnostic, DiagnosticCode, Location},
     verify::{
-        module_invariants::has_by_value_function_type_in_signature, type_utils::is_type_inhabited,
+        module_invariants::has_by_value_function_type_in_signature,
+        type_utils::{enum_tag_out_of_range, is_type_inhabited},
     },
 };
 
@@ -172,6 +173,19 @@ impl FunctionVerifier<'_> {
                                 imm.ty(),
                                 ty
                             )),
+                        );
+                    }
+                    if let Some(variants) = enum_tag_out_of_range(self.ctx, *imm) {
+                        self.emit(
+                            Diagnostic::error(
+                                DiagnosticCode::EnumTagOutOfRange,
+                                "enum tag immediate is not a variant index",
+                                Location::Value {
+                                    func: self.func_ref,
+                                    value: value_id,
+                                },
+                            )
+                            .with_note(format!("found tag {imm}, enum has {variants} variants")),
                         );
                     }
                     if self.is_type_valid(*ty) && !is_type_inhabited(self.ctx, *ty) {

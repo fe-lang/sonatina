@@ -1,6 +1,6 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use sonatina_ir::{
-    Type,
+    Immediate, Type,
     module::ModuleCtx,
     types::{CompoundType, CompoundTypeRef},
 };
@@ -218,6 +218,18 @@ pub(super) fn is_const_ref_ty(ctx: &ModuleCtx, ty: Type) -> bool {
             .get_compound(cmpd_ref)
             .is_some_and(|cmpd| matches!(cmpd, CompoundType::ConstRef(_)))
     })
+}
+
+/// The variant count of `imm`'s enum, if `imm` is an enum tag that is not a
+/// variant index.
+pub(super) fn enum_tag_out_of_range(ctx: &ModuleCtx, imm: Immediate) -> Option<usize> {
+    let Immediate::EnumTag { enum_ty, .. } = imm else {
+        return None;
+    };
+    let variants = ctx.with_ty_store(|store| Some(store.enum_data(enum_ty)?.variants.len()))?;
+    imm.to_nonnegative_usize()
+        .is_none_or(|idx| idx >= variants)
+        .then_some(variants)
 }
 
 pub(super) fn is_integral_or_pointer(ctx: &ModuleCtx, ty: Type) -> bool {

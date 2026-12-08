@@ -1,6 +1,7 @@
 use sonatina_ir::{
-    InstDowncastMut, Linkage, Signature, Type, Value, ValueId,
+    GlobalVariableData, I256, Immediate, InstDowncastMut, Linkage, Signature, Type, Value, ValueId,
     builder::ModuleBuilder,
+    global_variable::GvInitializer,
     inst::{arith::Add, control_flow::BrTable, data::Gep},
     ir_writer::ModuleWriter,
     isa::{evm::Evm, wasm32::Wasm32},
@@ -3937,6 +3938,61 @@ func public %f(v0.*i8, v1.i256) -> i256 {{
             "length {len} expected IR0614, got:\n{report}"
         );
     }
+}
+
+#[test]
+fn enum_tag_immediates_must_be_variant_indices() {
+    // Enum lowering truncates a tag to its enum's tag type, so `2.enumtag(@E)`
+    // would become a second `0.i1` key.
+    let cfg = VerifierConfig::for_level(VerificationLevel::Fast);
+    let source = |tag: &str| {
+        format!(
+            r#"
+target = "evm-ethereum-osaka"
+type @E = enum {{ #A, #B }};
+func private %f(v0.enumtag(@E)) -> i256 {{
+    block0:
+        br_table v0 block3 (0.enumtag(@E) block1) ({tag}.enumtag(@E) block2);
+    block1:
+        return 1.i256;
+    block2:
+        return 2.i256;
+    block3:
+        return 3.i256;
+}}
+"#
+        )
+    };
+    assert!(parse_and_verify_module(&source("1"), &cfg).is_ok());
+    for tag in ["2", "-1"] {
+        let Err(ParseVerifyError::Verify(report)) = parse_and_verify_module(&source(tag), &cfg)
+        else {
+            panic!("tag {tag} must be rejected");
+        };
+        assert!(
+            has_code(&report, "IR0615"),
+            "tag {tag} expected IR0615, got:\n{report}"
+        );
+    }
+
+    let module = parse_module(&source("1")).unwrap().module;
+    let enum_ty = module
+        .ctx
+        .with_ty_store(|store| store.lookup_enum("E"))
+        .unwrap();
+    module.ctx.with_gv_store_mut(|store| {
+        store.make_gv(GlobalVariableData::constant(
+            "tag".to_string(),
+            Type::EnumTag(enum_ty),
+            Linkage::Private,
+            GvInitializer::Immediate(Immediate::EnumTag {
+                enum_ty,
+                value: I256::from(2),
+            }),
+        ))
+    });
+    let report = verify_module(&module, &cfg);
+    assert!(has_code(&report, "IR0615"), "{report}");
 }
 
 #[test]
