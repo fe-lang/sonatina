@@ -734,14 +734,14 @@ impl DataFlowGraph {
     }
 
     /// Rebuilds the constant caches after constants were rewritten in place.
-    /// Constants that became equal merge into the first value: every use of a
-    /// later one moves to it, so `users` must be accurate.
+    /// Constants that became equal merge into the first value: every live
+    /// instruction that used a later one uses the first instead.
     pub fn rebuild_value_caches(&mut self) {
         self.immediates.clear();
         self.globals.clear();
         self.zeros.clear();
         let value_ids: Vec<_> = self.value_ids().collect();
-        let mut dups = Vec::new();
+        let mut dups = FxHashMap::default();
         for value_id in value_ids {
             let canonical = match self.values[value_id] {
                 Value::Immediate { imm, .. } => *self.immediates.entry(imm).or_insert(value_id),
@@ -750,11 +750,25 @@ impl DataFlowGraph {
                 Value::Inst { .. } | Value::Arg { .. } => continue,
             };
             if canonical != value_id {
-                dups.push((value_id, canonical));
+                dups.insert(value_id, canonical);
             }
         }
-        for (dup, canonical) in dups {
-            self.change_to_alias(dup, canonical);
+        if dups.is_empty() {
+            return;
+        }
+        // Scan the instructions rather than trust `users`: a use missing from
+        // it would keep a deleted value.
+        let live_insts = &self.live_insts;
+        for (inst, slot) in self.insts.iter_mut().filter(|(inst, _)| live_insts[*inst]) {
+            slot.inst.for_each_value_mut(&mut |value| {
+                if let Some(&canonical) = dups.get(value) {
+                    *value = canonical;
+                    self.users[canonical].insert(inst);
+                }
+            });
+        }
+        for dup in dups.into_keys() {
+            self.users[dup] = ValueUsers::default();
             self.delete_value(dup);
         }
     }
@@ -1045,7 +1059,7 @@ mod tests {
         builder::test_util::test_isa,
         inst::{
             arith::{Add, Uaddo},
-            control_flow::Phi,
+            control_flow::{BrTable, Phi},
         },
         module::ModuleCtx,
     };
@@ -1321,5 +1335,59 @@ mod tests {
         }
         assert_eq!(dfg.make_imm_value(1i8), imm);
         assert_eq!(dfg.globals.get(&gv), Some(&global));
+    }
+
+    #[test]
+    fn rebuild_value_caches_rewrites_phi_and_br_table_uses() {
+        let isa = test_isa();
+        let mut dfg = DataFlowGraph::new(ModuleCtx::new(&isa));
+        let [block0, block1, block2] = [(); 3].map(|()| dfg.make_block());
+        let one = dfg.make_imm_value(1i8);
+        let dup = dfg.make_imm_value(2i8);
+        let three = dfg.make_imm_value(3i8);
+        let phi = dfg.make_inst(Phi::new(
+            dfg.inst_set().has_phi().unwrap(),
+            smallvec![(dup, block0), (dup, block1)],
+        ));
+        let br_table = dfg.make_inst(BrTable::new(
+            dfg.inst_set().has_br_table().unwrap(),
+            three,
+            Some(block0),
+            vec![(dup, block1), (three, block2)],
+        ));
+
+        dfg.values[dup] = Value::Immediate {
+            imm: 1i8.into(),
+            ty: Type::I8,
+        };
+        dfg.rebuild_value_caches();
+
+        assert!(!dfg.has_value(dup));
+        assert_eq!(dfg.inst(phi).collect_values().as_slice(), &[one, one]);
+        assert_eq!(
+            dfg.inst(br_table).collect_values().as_slice(),
+            &[three, one, three]
+        );
+        assert_eq!(dfg.users(one).copied().collect::<Vec<_>>(), [phi, br_table]);
+    }
+
+    #[test]
+    fn rebuild_value_caches_rewrites_uses_missing_from_users() {
+        let isa = test_isa();
+        let mut dfg = DataFlowGraph::new(ModuleCtx::new(&isa));
+        let one = dfg.make_imm_value(1i8);
+        let dup = dfg.make_imm_value(2i8);
+        let user = dfg.make_inst(Add::new(dfg.inst_set().has_add().unwrap(), dup, dup));
+        dfg.remove_user(dup, user);
+
+        dfg.values[dup] = Value::Immediate {
+            imm: 1i8.into(),
+            ty: Type::I8,
+        };
+        dfg.rebuild_value_caches();
+
+        assert!(!dfg.has_value(dup));
+        assert_eq!(dfg.inst(user).collect_values().as_slice(), &[one, one]);
+        assert!(dfg.users(one).any(|&inst| inst == user));
     }
 }
