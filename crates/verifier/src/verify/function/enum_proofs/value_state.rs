@@ -3,7 +3,7 @@ use std::{
     ops::{Bound, Deref, DerefMut, RangeBounds},
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicU8, Ordering},
     },
 };
 
@@ -11,7 +11,6 @@ use rpds::RedBlackTreeMapSync;
 use sonatina_ir::{Type, ValueId, module::ModuleCtx, types::CompoundType};
 
 use super::views::{Index, References, Step};
-use crate::verify::type_utils::contains_obj_ref;
 
 const NO_REFERENCES: u8 = 1;
 const NO_SYMBOLIC_INDICES: u8 = 2;
@@ -28,19 +27,21 @@ pub(super) struct ValueState(Arc<ValueStateData>);
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct ValueStateFacts {
     pub ty: Type,
+    /// Whether this node is initialized, and with it every cell below it that
+    /// no child stores.
     pub complete: bool,
     pub tag_initialized: bool,
     pub tags: Option<BTreeSet<u32>>,
     pub children: RedBlackTreeMapSync<Step, ValueState>,
+    /// A reference's provenance. For an aggregate, the provenance of every
+    /// reference cell below it that no child stores: unknown or unwritten,
+    /// independent of `complete`.
     pub references: References,
 }
 
 #[derive(Debug)]
 struct ValueStateData {
     facts: ValueStateFacts,
-    // A self-join may first materialize implicit enum payload facts. Record an
-    // identity only after evaluating it and comparing the exact result.
-    self_join_identity: AtomicBool,
     // Stored-node absence and captured-reference absence are distinct: capture
     // also inspects implicit typed children, including inactive enum payloads.
     subtree_absences: AtomicU8,
@@ -48,7 +49,6 @@ struct ValueStateData {
 
 impl ValueStateData {
     fn facts_mut(&mut self) -> &mut ValueStateFacts {
-        *self.self_join_identity.get_mut() = false;
         *self.subtree_absences.get_mut() = 0;
         &mut self.facts
     }
@@ -58,7 +58,6 @@ impl Clone for ValueStateData {
     fn clone(&self) -> Self {
         Self {
             facts: self.facts.clone(),
-            self_join_identity: AtomicBool::new(false),
             subtree_absences: AtomicU8::new(0),
         }
     }
@@ -101,7 +100,6 @@ impl ValueState {
                     References::default()
                 },
             },
-            self_join_identity: AtomicBool::new(false),
             subtree_absences: AtomicU8::new(
                 NO_SYMBOLIC_INDICES
                     | if complete { 0 } else { NO_CAPTURED_REFERENCES }
@@ -194,16 +192,24 @@ impl ValueState {
         }
     }
 
+    /// The implicit cell at `step`, which no child stores: as complete as this
+    /// node, and its reference cells have this node's provenance.
+    fn implicit(&self, ctx: &ModuleCtx, step: Step) -> Self {
+        debug_assert!(
+            self.references == References::unknown() || self.references == References::default()
+        );
+        let mut value = Self::new(self.child_ty(ctx, step), self.complete);
+        if value.references != self.references {
+            value.references = self.references.clone();
+        }
+        value
+    }
+
     fn array_default(&self, ctx: &ModuleCtx) -> Self {
         self.children
             .get(&Step::Index(Index::Unknown))
             .cloned()
-            .unwrap_or_else(|| {
-                Self::new(
-                    self.child_ty(ctx, Step::Index(Index::Unknown)),
-                    self.complete,
-                )
-            })
+            .unwrap_or_else(|| self.implicit(ctx, Step::Index(Index::Unknown)))
     }
 
     pub fn child(&self, ctx: &ModuleCtx, step: Step) -> Self {
@@ -233,7 +239,7 @@ impl ValueState {
         self.children
             .get(&step)
             .cloned()
-            .unwrap_or_else(|| Self::new(self.child_ty(ctx, step), self.complete))
+            .unwrap_or_else(|| self.implicit(ctx, step))
     }
 
     pub fn at(&self, ctx: &ModuleCtx, path: &[Step]) -> Self {
@@ -395,16 +401,9 @@ impl ValueState {
         }
     }
 
-    /// Whether joining this state with itself is known to return it. A scalar
-    /// has no children or implicit payloads, so its self-join always does.
-    fn joins_to_itself(&self) -> bool {
-        !matches!(self.ty, Type::Compound(_)) || self.0.self_join_identity.load(Ordering::Relaxed)
-    }
-
     pub fn join(&self, ctx: &ModuleCtx, other: &Self) -> Self {
         debug_assert_eq!(self.ty, other.ty);
-        let same = Arc::ptr_eq(&self.0, &other.0);
-        if same && self.joins_to_itself() {
+        if Arc::ptr_eq(&self.0, &other.0) {
             return self.clone();
         }
         let mut result = self.clone();
@@ -426,11 +425,11 @@ impl ValueState {
             data.tags = tags;
             data.references = references;
         }
-        // A child equal on both sides that joins to itself also merges its own
-        // references unchanged, so it is already the result's child. Fixpoint
-        // passes re-derive equal children in new allocations, and joins of
-        // large aggregates usually differ in a few; walk both sorted maps
-        // together rather than looking up every step.
+        // A child equal on both sides joins and merges its own references
+        // unchanged, so it is already the result's child. Fixpoint passes
+        // re-derive equal children in new allocations, and joins of large
+        // aggregates usually differ in a few; walk both sorted maps together
+        // rather than looking up every step.
         let mut keys = Vec::new();
         let mut theirs = other.children.iter().peekable();
         for (&step, a) in &self.children {
@@ -439,29 +438,38 @@ impl ValueState {
             }
             if theirs
                 .next_if(|&(&their, _)| their == step)
-                .is_none_or(|(_, b)| a != b || !a.joins_to_itself())
+                .is_none_or(|(_, b)| a != b)
             {
                 keys.push(step);
             }
         }
         keys.extend(theirs.map(|(&step, _)| step));
+        // A payload neither side stores needs no child: the result's implicit
+        // cell joins both sides' implicit cells. Only where one side alone can
+        // be in the variant does the payload take that side's completeness
+        // alone, which needs a child where that side is complete.
         if let Some(CompoundType::Enum(enumeration)) = self.ty.resolve_compound(ctx) {
-            keys.extend(
-                enumeration
-                    .variants
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(v, variant)| {
+            for (v, variant) in enumeration.variants.iter().enumerate() {
+                let v = v as u32;
+                let alone = match (self.possible(v), other.possible(v)) {
+                    (true, false) => self.complete && !other.complete,
+                    (false, true) => other.complete && !self.complete,
+                    _ => false,
+                };
+                if alone {
+                    keys.extend(
                         variant
                             .fields
                             .iter()
                             .enumerate()
-                            .map(move |(i, _)| Step::Payload(v as u32, i))
-                    })
-                    .filter(|step| {
-                        !self.children.contains_key(step) && !other.children.contains_key(step)
-                    }),
-            );
+                            .map(|(i, _)| Step::Payload(v, i))
+                            .filter(|step| {
+                                !self.children.contains_key(step)
+                                    && !other.children.contains_key(step)
+                            }),
+                    );
+                }
+            }
         }
         for step in keys {
             let (a, b) = if step == Step::Index(Index::Unknown) {
@@ -479,11 +487,6 @@ impl ValueState {
             // Keep the finite union of queried cells, selected-view guarantees
             // and physical default summaries distinct through the join.
             result.insert_child(step, child);
-        }
-        if same && self == &result {
-            // Facts are immutable while shared. This cache publishes no data
-            // and owns no values; every mutation invalidates it via facts_mut.
-            self.0.self_join_identity.store(true, Ordering::Relaxed);
         }
         result
     }
@@ -542,51 +545,19 @@ impl ValueState {
     }
 
     pub fn copy_references(&mut self, ctx: &ModuleCtx, source: &Self) {
-        if self.ty.is_obj_ref(ctx) && self.references != source.references {
+        // For an aggregate, this gives the cells neither side stores the
+        // source's provenance.
+        if self.references != source.references {
             self.references = source.references.clone();
         }
         // A sparse source summary replaces reference provenance in existing
         // concrete/symbolic cells too; stale overrides must not shadow it.
-        let mut keys: BTreeSet<_> = self
+        let keys: BTreeSet<_> = self
             .children
             .keys()
             .chain(source.children.keys())
             .copied()
             .collect();
-        // A cell neither side stores has its parent's completeness, which sets
-        // its provenance: unknown if complete, unwritten if not. Where the
-        // parents differ, such a cell takes the source's provenance too, if
-        // its type can hold a reference.
-        if self.complete != source.complete {
-            match self.ty.resolve_compound(ctx) {
-                Some(CompoundType::Struct(record)) => keys.extend(
-                    record
-                        .fields
-                        .iter()
-                        .enumerate()
-                        .filter(|&(_, &ty)| contains_obj_ref(ctx, ty))
-                        .map(|(i, _)| Step::Index(Index::Constant(i))),
-                ),
-                Some(CompoundType::Array { elem, len })
-                    if len != 0 && contains_obj_ref(ctx, elem) =>
-                {
-                    keys.insert(Step::Index(Index::Unknown));
-                }
-                Some(CompoundType::Enum(enumeration)) => {
-                    keys.extend(enumeration.variants.iter().enumerate().flat_map(
-                        |(v, variant)| {
-                            variant
-                                .fields
-                                .iter()
-                                .enumerate()
-                                .filter(|&(_, &ty)| contains_obj_ref(ctx, ty))
-                                .map(move |(i, _)| Step::Payload(v as u32, i))
-                        },
-                    ));
-                }
-                _ => {}
-            }
-        }
         for step in keys {
             let (mut target, child) = if step == Step::Index(Index::Unknown) {
                 (self.array_default(ctx), source.array_default(ctx))
@@ -618,11 +589,9 @@ impl ValueState {
     // Conditional readability cannot discard references in physically retained
     // inactive payload cells. Reference alternatives always join by union.
     fn merge_references(&mut self, ctx: &ModuleCtx, source: &Self) {
-        if self.ty.is_obj_ref(ctx) {
-            let references = self.references.join(&source.references);
-            if self.references != references {
-                self.references = references;
-            }
+        let references = self.references.join(&source.references);
+        if self.references != references {
+            self.references = references;
         }
         for (&step, child) in &source.children {
             let mut target = self.child(ctx, step);
@@ -701,20 +670,21 @@ impl ValueState {
 
 #[cfg(test)]
 mod tests {
-    use std::ptr;
+    use std::{iter, ptr};
 
     use super::*;
     use crate::verify::function::enum_proofs::views::{Anchor, Root};
     use sonatina_parser::parse_module;
 
     #[test]
-    fn self_join_reuse_preserves_enum_materialization_and_invalidates_on_mutation() {
+    fn joins_store_a_payload_only_where_one_side_alone_completes_it() {
         let parsed = parse_module(
             r#"
 target = "evm-ethereum-osaka"
-type @Inner = enum { #None, #Some(i256) };
+type @Inner = enum { #None, #Some(objref<i256>) };
 type @Outer = enum { #None, #Some(@Inner) };
-func private %entry(v0.@Outer, v1.objref<i256>) {
+type @Pair = { i256, objref<i256> };
+func private %entry(v0.@Outer, v1.@Pair) {
 block0:
  return;
 }
@@ -723,38 +693,146 @@ block0:
         .unwrap();
         let ctx = &parsed.module.ctx;
         let args = ctx.func_sig(parsed.module.funcs()[0], |sig| sig.args().to_vec());
-        let initial = ValueState::new(args[0], true);
-        let canonical = initial.join(ctx, &initial);
-        assert_ne!(
-            initial, canonical,
-            "self-join materializes implicit payloads"
+        let some = Step::Payload(1, 0);
+        let complete = ValueState::new(args[0], true);
+        let incomplete = ValueState::new(args[0], false);
+        assert!(Arc::ptr_eq(&complete.0, &complete.join(ctx, &complete).0));
+        assert_eq!(
+            complete.join(ctx, &ValueState::new(args[0], true)),
+            complete
         );
-        assert!(!initial.0.self_join_identity.load(Ordering::Relaxed));
-        assert!(canonical.readable(ctx));
-        assert_eq!(canonical.join(ctx, &canonical), canonical);
-        assert!(canonical.0.self_join_identity.load(Ordering::Relaxed));
-        assert!(Arc::ptr_eq(
-            &canonical.0,
-            &canonical.join(ctx, &canonical).0
+
+        // Cells neither side stores join as both sides' implicit cells do:
+        // unknown provenance absorbs unwritten, in payloads and fields alike.
+        for (ty, path) in [
+            (args[0], vec![some, some]),
+            (args[1], vec![Step::Index(Index::Constant(1))]),
+        ] {
+            let complete = ValueState::new(ty, true);
+            let incomplete = ValueState::new(ty, false);
+            for joined in [
+                complete.join(ctx, &incomplete),
+                incomplete.join(ctx, &complete),
+            ] {
+                assert!(joined.children.is_empty());
+                let cell = joined.at(ctx, &path);
+                assert!(!cell.complete && cell.references.unknown);
+            }
+        }
+
+        // A payload only one side can hold keeps that side's completeness.
+        for (alone, other) in [(&complete, &incomplete), (&incomplete, &complete)] {
+            let mut alone = alone.clone();
+            alone.refine(1);
+            let mut other = other.clone();
+            other.refine(0);
+            for joined in [alone.join(ctx, &other), other.join(ctx, &alone)] {
+                let payload = joined.child(ctx, some);
+                assert_eq!(payload.readable(ctx), alone.complete);
+                assert!(payload.children.is_empty());
+                assert_eq!(joined.children.contains_key(&some), alone.complete);
+            }
+        }
+    }
+
+    #[test]
+    fn assertions_and_joins_leave_nested_payloads_unstored() {
+        // `@T1` holds a reference in either variant, and `@Tk` a `@Tk-1`. A
+        // `@T16` has 2^16 reference cells by path, in a layout linear in 16.
+        const DEPTH: usize = 16;
+        let mut source = String::from(
+            "target = \"evm-ethereum-osaka\"\ntype @T1 = enum { #A(objref<i256>), #B(objref<i256>) };\n",
+        );
+        for k in 2..=DEPTH {
+            let inner = k - 1;
+            source.push_str(&format!(
+                "type @T{k} = enum {{ #A(@T{inner}), #B(@T{inner}) }};\n"
+            ));
+        }
+        source.push_str(&format!(
+            "type @Inner = enum {{ #None, #Some(@T{DEPTH}) }};
+type @Outer = enum {{ #None, #Some(@Inner) }};
+func private %entry(v0.@Outer) {{
+block0:
+ return;
+}}
+"
         ));
+        let parsed = parse_module(&source).unwrap();
+        let ctx = &parsed.module.ctx;
+        let some = Step::Payload(1, 0);
+        let path: Vec<_> = [some, some]
+            .into_iter()
+            .chain(iter::repeat_n(Step::Payload(0, 0), DEPTH))
+            .collect();
+        let mut types = vec![ctx.func_sig(parsed.module.funcs()[0], |sig| sig.args()[0])];
+        for &step in &path {
+            let parent = ValueState::new(*types.last().unwrap(), false);
+            types.push(parent.child_ty(ctx, step));
+        }
+        let stored = |value: &ValueState| {
+            let mut pending = vec![value.clone()];
+            let mut count = 0;
+            while let Some(node) = pending.pop() {
+                count += 1;
+                pending.extend(node.children.values().cloned());
+            }
+            count
+        };
+        // As `enum.make` builds them: `#Some(#None)`, and `#Some(#Some(#A(...
+        // #A(r))))` with a reference `r`.
+        let mut inner = ValueState::new(types[1], false);
+        inner.refine(0);
+        let mut none = ValueState::new(types[0], false);
+        none.refine(1);
+        none.insert_child(some, inner);
+        let reference = References::root(Root::Recent(ValueId::from_u32(7)));
+        let held = types[..path.len()].iter().zip(&path).rev().fold(
+            ValueState::reference(types[path.len()], reference.clone()),
+            |payload, (&ty, &step)| {
+                let Step::Payload(variant, _) = step else {
+                    unreachable!()
+                };
+                let mut value = ValueState::new(ty, false);
+                value.refine(variant);
+                value.insert_child(step, payload);
+                value
+            },
+        );
+        let other_leaf: Vec<_> = [some, some]
+            .into_iter()
+            .chain(iter::repeat_n(Step::Payload(1, 0), DEPTH))
+            .collect();
 
-        let mut changed = canonical.clone();
-        changed.children.remove_mut(&Step::Payload(1, 0));
-        assert!(!changed.0.self_join_identity.load(Ordering::Relaxed));
-        assert!(canonical.0.self_join_identity.load(Ordering::Relaxed));
-        assert_eq!(changed.join(ctx, &changed), canonical);
-        assert!(!changed.0.self_join_identity.load(Ordering::Relaxed));
+        // Certifying `#Some(#None)` stores no inactive payload, and leaves its
+        // reference cells readable but unwritten.
+        let mut asserted = none.clone();
+        asserted.assert_variant(ctx, 1);
+        assert_eq!(stored(&asserted), 2);
+        let leaf = asserted.at(ctx, &other_leaf);
+        assert!(leaf.complete && leaf.references == References::default());
 
-        let mut reference = ValueState::reference(args[1], References::unknown());
-        assert_eq!(reference.join(ctx, &reference), reference);
-        assert!(reference.0.self_join_identity.load(Ordering::Relaxed));
-        reference.visit_references(ctx, &mut |refs| {
-            let mut rewritten = refs.clone();
-            rewritten.unknown = false;
-            Some(rewritten)
-        });
-        assert!(!reference.0.self_join_identity.load(Ordering::Relaxed));
-        assert!(!reference.references.unknown);
+        // A phi of both, the phi asserted, and the asserted state merged with
+        // the unasserted one, as at a loop head, store the path to `r` and at
+        // most one cell beside each node on it.
+        let joined = none.join(ctx, &held);
+        let mut asserted = joined.clone();
+        asserted.assert_variant(ctx, 1);
+        let merged = asserted.join(ctx, &joined);
+        for value in [&joined, &asserted, &merged] {
+            assert!(stored(value) <= 2 * path.len(), "{}", stored(value));
+        }
+        let leaf = asserted.at(ctx, &path);
+        assert!(leaf.complete && leaf.references == reference);
+        let leaf = asserted.at(ctx, &other_leaf);
+        assert!(leaf.complete && leaf.references == References::default());
+
+        let complete = ValueState::new(types[2], true);
+        let incomplete = ValueState::new(types[2], false);
+        let joined = complete.join(ctx, &incomplete);
+        assert_eq!(stored(&joined), 1);
+        let leaf = joined.at(ctx, &path[2..]);
+        assert!(!leaf.complete && leaf.references.unknown);
     }
 
     #[test]

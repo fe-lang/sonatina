@@ -208,35 +208,6 @@ pub(super) fn is_obj_ref_ty(ctx: &ModuleCtx, ty: Type) -> bool {
     })
 }
 
-/// Whether a value of `ty` holds an object reference by value: itself or in a
-/// field, array element or enum payload, not behind a pointer.
-pub(super) fn contains_obj_ref(ctx: &ModuleCtx, ty: Type) -> bool {
-    let mut pending = vec![ty];
-    let mut seen = FxHashSet::default();
-    while let Some(ty) = pending.pop() {
-        let Type::Compound(id) = ty else { continue };
-        if !seen.insert(id) {
-            continue;
-        }
-        let Some(compound) = ctx.with_ty_store(|store| store.get_compound(id).cloned()) else {
-            continue;
-        };
-        match compound {
-            CompoundType::ObjRef(_) => return true,
-            CompoundType::Array { elem, .. } => pending.push(elem),
-            CompoundType::Struct(record) => pending.extend(record.fields),
-            CompoundType::Enum(enumeration) => pending.extend(
-                enumeration
-                    .variants
-                    .into_iter()
-                    .flat_map(|variant| variant.fields),
-            ),
-            _ => {}
-        }
-    }
-    false
-}
-
 pub(super) fn is_const_ref_ty(ctx: &ModuleCtx, ty: Type) -> bool {
     let Type::Compound(cmpd_ref) = ty else {
         return false;

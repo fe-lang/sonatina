@@ -245,6 +245,9 @@ The finite vocabulary is derived from the validated function and its types:
 
 Type-shaped initialization uses whole-subtree certificates plus sparse child
 overrides. A certificate establishes readability, not a particular nested tag.
+Each node also records the provenance of the reference cells below it that no
+override stores, unknown or unwritten, separately from its certificate, so
+neither an assertion nor a join expands the cells it does not store.
 Partial writes invalidate/refine affected ancestors and rederive completeness.
 At a join of `Some(initialized)` with `None`, both alternatives remain readable;
 the Some payload guarantee is conditional on Some, not discarded because None
