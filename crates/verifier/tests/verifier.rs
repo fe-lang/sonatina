@@ -2571,13 +2571,14 @@ func public %entry(v0.i32, v1.i32) -> i32 {
     assert!(has_code(&report, "IR0001"), "expected IR0001, got {report}");
 }
 
-/// Verifies an EVM module with the `header` lines whose `%entry(v0.i256)`
-/// runs `body`, after `edit` has changed the first instruction of `body`.
+/// Verifies, at `Standard` and at `Full`, an EVM module with the `header`
+/// lines whose `%entry(v0.i256)` runs `body`, after `edit` has changed the
+/// first instruction of `body`.
 fn verify_edited_evm_entry(
     header: &str,
     body: &str,
     edit: impl FnOnce(&mut Function, InstId),
-) -> VerificationReport {
+) -> [(VerificationLevel, VerificationReport); 2] {
     let src = format!(
         r#"
 target = "evm-ethereum-osaka"
@@ -2594,7 +2595,27 @@ func public %entry(v0.i256) {{
         let inst = func.layout.first_inst_of(block).expect("body should exist");
         edit(func, inst);
     });
-    verify_module(&module, &VerifierConfig::for_level(VerificationLevel::Full))
+    [VerificationLevel::Standard, VerificationLevel::Full].map(|level| {
+        (
+            level,
+            verify_module(&module, &VerifierConfig::for_level(level)),
+        )
+    })
+}
+
+/// Gives the `mload` or `mstore` `inst` a function type, which has no size.
+fn set_function_type(func: &mut Function, inst: InstId) {
+    let func_ty = func
+        .ctx()
+        .with_ty_store_mut(|store| store.make_func(&[], &[]));
+    let is = func.inst_set();
+    if let Some(load) = <&mut Mload as InstDowncastMut>::downcast_mut(is, func.dfg.inst_mut(inst)) {
+        *load.ty_mut() = func_ty;
+    } else {
+        let store = <&mut Mstore as InstDowncastMut>::downcast_mut(is, func.dfg.inst_mut(inst))
+            .expect("the instruction should be mload or mstore");
+        *store.ty_mut() = func_ty;
+    }
 }
 
 const EVM_REGION_HEADERS: [&str; 2] = ["", "evm_fixed_memory_limit = 0x400"];
@@ -2602,22 +2623,33 @@ const EVM_REGION_HEADERS: [&str; 2] = ["", "evm_fixed_memory_limit = 0x400"];
 #[test]
 fn evm_region_check_tolerates_missing_operands() {
     for header in EVM_REGION_HEADERS {
-        for body in [
-            "evm_return 0.i256 32.i256;",
-            "evm_revert 0.i256 32.i256;",
-            "evm_mcopy 0.i256 32.i256 32.i256;\n        return;",
-            "v1.i256 = evm_mload_bytes 0.i256 32.i256;\n        return;",
+        // The operand at `index` becomes a value outside the DFG.
+        for (body, index) in [
+            ("evm_return 0.i256 32.i256;", 0),
+            ("evm_revert 0.i256 32.i256;", 1),
+            ("evm_mcopy 0.i256 32.i256 32.i256;\n        return;", 2),
+            ("memcopy 0.i256 32.i256 32.i256;\n        return;", 2),
+            (
+                "v1.i256 = evm_mload_bytes 0.i256 32.i256;\n        return;",
+                1,
+            ),
         ] {
-            let report = verify_edited_evm_entry(header, body, |func, inst| {
+            let reports = verify_edited_evm_entry(header, body, |func, inst| {
                 let missing = ValueId::from_u32(func.dfg.values.len() as u32 + 1000);
-                func.dfg
-                    .inst_mut(inst)
-                    .for_each_value_mut(&mut |value| *value = missing);
+                let mut operand = 0;
+                func.dfg.inst_mut(inst).for_each_value_mut(&mut |value| {
+                    if operand == index {
+                        *value = missing;
+                    }
+                    operand += 1;
+                });
             });
-            assert!(
-                has_code(&report, "IR0001"),
-                "`{header}` `{body}`: expected IR0001, got {report}"
-            );
+            for (level, report) in reports {
+                assert!(
+                    has_code(&report, "IR0001"),
+                    "{level:?} `{header}` `{body}`: expected IR0001, got {report}"
+                );
+            }
         }
     }
 }
@@ -2629,26 +2661,12 @@ fn evm_region_check_tolerates_unstorable_memory_types() {
             "v1.i256 = mload 0.i256 i256;\n        return;",
             "mstore 0.i256 v0 i256;\n        evm_return 0.i256 32.i256;",
         ] {
-            let report = verify_edited_evm_entry(header, body, |func, inst| {
-                let func_ty = func
-                    .ctx()
-                    .with_ty_store_mut(|store| store.make_func(&[], &[]));
-                let is = func.inst_set();
-                if let Some(load) =
-                    <&mut Mload as InstDowncastMut>::downcast_mut(is, func.dfg.inst_mut(inst))
-                {
-                    *load.ty_mut() = func_ty;
-                } else {
-                    let store =
-                        <&mut Mstore as InstDowncastMut>::downcast_mut(is, func.dfg.inst_mut(inst))
-                            .expect("the first instruction should be mload or mstore");
-                    *store.ty_mut() = func_ty;
-                }
-            });
-            assert!(
-                has_code(&report, "IR0605"),
-                "`{header}` `{body}`: expected IR0605, got {report}"
-            );
+            for (level, report) in verify_edited_evm_entry(header, body, set_function_type) {
+                assert!(
+                    has_code(&report, "IR0605"),
+                    "{level:?} `{header}` `{body}`: expected IR0605, got {report}"
+                );
+            }
         }
     }
 }
