@@ -15,8 +15,8 @@ use crate::{
     verify::{
         module_invariants::{has_enum_in_signature, has_obj_ref_in_signature},
         type_utils::{
-            is_const_ref_ty, is_integral_or_pointer, is_obj_ref_ty, is_pointer_ty,
-            is_variadic_arg_ty,
+            contains_obj_ref, is_const_ref_ty, is_integral_or_pointer, is_obj_ref_ty,
+            is_pointer_ty, is_variadic_arg_ty,
         },
     },
 };
@@ -891,36 +891,7 @@ impl VerifyInst for cast::Bitcast {
         }
         // Object references have no implicit raw representation. Applying this
         // only at the top level lets an aggregate wrapper bypass the rule.
-        let contains_object_reference = |ty| {
-            let mut pending = vec![ty];
-            let mut seen = FxHashSet::default();
-            while let Some(ty) = pending.pop() {
-                let Type::Compound(id) = ty else { continue };
-                if !seen.insert(id) {
-                    continue;
-                }
-                let Some(compound) = verifier
-                    .ctx
-                    .with_ty_store(|store| store.get_compound(id).cloned())
-                else {
-                    continue;
-                };
-                match compound {
-                    CompoundType::ObjRef(_) => return true,
-                    CompoundType::Array { elem, .. } => pending.push(elem),
-                    CompoundType::Struct(record) => pending.extend(record.fields),
-                    CompoundType::Enum(enumeration) => pending.extend(
-                        enumeration
-                            .variants
-                            .into_iter()
-                            .flat_map(|variant| variant.fields),
-                    ),
-                    _ => {}
-                }
-            }
-            false
-        };
-        if contains_object_reference(from_ty) || contains_object_reference(to_ty) {
+        if contains_obj_ref(verifier.ctx, from_ty) || contains_obj_ref(verifier.ctx, to_ty) {
             verifier.emit(Diagnostic::error(
                 DiagnosticCode::InstOperandTypeMismatch,
                 "bitcast does not allow object-reference types",

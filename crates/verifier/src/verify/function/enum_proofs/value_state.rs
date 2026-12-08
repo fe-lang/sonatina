@@ -11,6 +11,7 @@ use rpds::RedBlackTreeMapSync;
 use sonatina_ir::{Type, ValueId, module::ModuleCtx, types::CompoundType};
 
 use super::views::{Index, References, Step};
+use crate::verify::type_utils::contains_obj_ref;
 
 const NO_REFERENCES: u8 = 1;
 const NO_SYMBOLIC_INDICES: u8 = 2;
@@ -546,7 +547,7 @@ impl ValueState {
         }
         // A sparse source summary replaces reference provenance in existing
         // concrete/symbolic cells too; stale overrides must not shadow it.
-        let stored: BTreeSet<_> = self
+        let mut keys: BTreeSet<_> = self
             .children
             .keys()
             .chain(source.children.keys())
@@ -554,8 +555,8 @@ impl ValueState {
             .collect();
         // A cell neither side stores has its parent's completeness, which sets
         // its provenance: unknown if complete, unwritten if not. Where the
-        // parents differ, such a cell takes the source's provenance too.
-        let mut keys = stored.clone();
+        // parents differ, such a cell takes the source's provenance too, if
+        // its type can hold a reference.
         if self.complete != source.complete {
             match self.ty.resolve_compound(ctx) {
                 Some(CompoundType::Struct(record)) => keys.extend(
@@ -563,9 +564,12 @@ impl ValueState {
                         .fields
                         .iter()
                         .enumerate()
+                        .filter(|&(_, &ty)| contains_obj_ref(ctx, ty))
                         .map(|(i, _)| Step::Index(Index::Constant(i))),
                 ),
-                Some(CompoundType::Array { len, .. }) if len != 0 => {
+                Some(CompoundType::Array { elem, len })
+                    if len != 0 && contains_obj_ref(ctx, elem) =>
+                {
                     keys.insert(Step::Index(Index::Unknown));
                 }
                 Some(CompoundType::Enum(enumeration)) => {
@@ -575,6 +579,7 @@ impl ValueState {
                                 .fields
                                 .iter()
                                 .enumerate()
+                                .filter(|&(_, &ty)| contains_obj_ref(ctx, ty))
                                 .map(move |(i, _)| Step::Payload(v as u32, i))
                         },
                     ));
@@ -588,12 +593,8 @@ impl ValueState {
             } else {
                 (self.child(ctx, step), source.child(ctx, step))
             };
-            let before = target.clone();
             target.copy_references(ctx, &child);
-            // Cells without references stay implicit.
-            if stored.contains(&step) || !Arc::ptr_eq(&before.0, &target.0) {
-                self.insert_child(step, target);
-            }
+            self.insert_child(step, target);
         }
     }
 
