@@ -1,3 +1,5 @@
+#[cfg(test)]
+use std::cell::Cell;
 use std::{
     collections::BTreeSet,
     ops::{Bound, Deref, DerefMut, RangeBounds},
@@ -10,11 +12,21 @@ use std::{
 use rpds::RedBlackTreeMapSync;
 use sonatina_ir::{Type, ValueId, module::ModuleCtx, types::CompoundType};
 
-use super::views::{Index, References, Step};
+use super::{
+    Ctx,
+    views::{Index, References, Step},
+};
 
 const NO_REFERENCES: u8 = 1;
 const NO_SYMBOLIC_INDICES: u8 = 2;
 const NO_CAPTURED_REFERENCES: u8 = 4;
+
+#[cfg(test)]
+thread_local! {
+    /// The nodes built on this thread, which tests use to bound the work of
+    /// an operation.
+    static BUILT: Cell<usize> = const { Cell::new(0) };
+}
 
 /// A whole-subtree certificate plus sparse typed overrides. References carry
 /// locations/guards; they never recursively contain their mutable pointee state.
@@ -133,6 +145,8 @@ impl ValueState {
     }
 
     fn without_children(ty: Type, complete: bool, unstored: Unstored) -> Self {
+        #[cfg(test)]
+        BUILT.with(|built| built.set(built.get() + 1));
         Self(Arc::new(ValueStateData {
             facts: ValueStateFacts {
                 ty,
@@ -302,13 +316,7 @@ impl ValueState {
             .fold(self.clone(), |node, &step| node.child(ctx, step))
     }
 
-    pub fn update(
-        &mut self,
-        ctx: &ModuleCtx,
-        path: &[Step],
-        strong: bool,
-        write: &impl Fn(&mut Self),
-    ) {
+    pub fn update(&mut self, ctx: &Ctx, path: &[Step], strong: bool, write: &impl Fn(&mut Self)) {
         let Some((&step, rest)) = path.split_first() else {
             if strong {
                 write(self);
@@ -427,14 +435,22 @@ impl ValueState {
         }
     }
 
-    pub fn readable(&self, ctx: &ModuleCtx) -> bool {
+    pub fn readable(&self, ctx: &Ctx) -> bool {
+        // A cell no child stores is as complete as this node.
+        let cell = |step, ty| {
+            self.children.get(&step).map_or_else(
+                || self.complete || !ctx.holds_data(ty),
+                |child| child.readable(ctx),
+            )
+        };
         match self.ty.resolve_compound(ctx) {
-            Some(CompoundType::Struct(record)) => record.fields.iter().enumerate().all(|(i, _)| {
-                self.child(ctx, Step::Index(Index::Constant(i)))
-                    .readable(ctx)
-            }),
-            Some(CompoundType::Array { len, .. }) => {
-                (self.stores_every_cell(len) || self.array_default(ctx).readable(ctx))
+            Some(CompoundType::Struct(record)) => record
+                .fields
+                .iter()
+                .enumerate()
+                .all(|(i, &ty)| cell(Step::Index(Index::Constant(i)), ty)),
+            Some(CompoundType::Array { elem, len }) => {
+                (self.stores_every_cell(len) || cell(Step::Index(Index::Unknown), elem))
                     && self
                         .children
                         .range(Step::Index(Index::Constant(0))..Step::Index(Index::Constant(len)))
@@ -444,9 +460,11 @@ impl ValueState {
                 self.tag_initialized
                     && enumeration.variants.iter().enumerate().all(|(v, variant)| {
                         !self.possible(v as u32)
-                            || variant.fields.iter().enumerate().all(|(i, _)| {
-                                self.child(ctx, Step::Payload(v as u32, i)).readable(ctx)
-                            })
+                            || variant
+                                .fields
+                                .iter()
+                                .enumerate()
+                                .all(|(i, &ty)| cell(Step::Payload(v as u32, i), ty))
                     })
             }
             _ => self.complete,
@@ -687,11 +705,19 @@ impl ValueState {
         self.update_children(.., |_, child| child.forget_index(ctx, id));
     }
 
-    pub fn captured(&self, ctx: &ModuleCtx) -> References {
+    pub fn captured(&self, ctx: &Ctx) -> References {
         if self.0.subtree_absences.load(Ordering::Relaxed) & NO_CAPTURED_REFERENCES != 0 {
             return References::default();
         }
         let mut references = References::default();
+        // A cell no child stores holds a reference only if its type can.
+        let mut cell = |child: Option<&Self>, ty| match child {
+            Some(child) => references.join_with(&child.captured(ctx)),
+            None => {
+                references.unknown |=
+                    self.unstored.captured(self.complete) && ctx.holds_reference(ty);
+            }
+        };
         match self.ty.resolve_compound(ctx) {
             // An undefined reference names no location and captures nothing.
             Some(CompoundType::ObjRef(_)) if !self.references.undefined => {
@@ -699,32 +725,27 @@ impl ValueState {
                 references.unknown |= self.complete && references.views.is_empty();
             }
             Some(CompoundType::Struct(record)) => {
-                for (i, _) in record.fields.iter().enumerate() {
-                    references.join_with(
-                        &self
-                            .child(ctx, Step::Index(Index::Constant(i)))
-                            .captured(ctx),
-                    );
+                for (i, &ty) in record.fields.iter().enumerate() {
+                    cell(self.children.get(&Step::Index(Index::Constant(i))), ty);
                 }
             }
             Some(CompoundType::Enum(enumeration)) => {
                 for (v, variant) in enumeration.variants.iter().enumerate() {
-                    for (i, _) in variant.fields.iter().enumerate() {
-                        references
-                            .join_with(&self.child(ctx, Step::Payload(v as u32, i)).captured(ctx));
+                    for (i, &ty) in variant.fields.iter().enumerate() {
+                        cell(self.children.get(&Step::Payload(v as u32, i)), ty);
                     }
                 }
             }
-            Some(CompoundType::Array { len, .. }) => {
+            Some(CompoundType::Array { elem, len }) => {
                 // The default stands for the cells no constant child stores.
                 let default = Step::Index(Index::Unknown);
                 for (&step, child) in &self.children {
                     if step != default {
-                        references.join_with(&child.captured(ctx));
+                        cell(Some(child), elem);
                     }
                 }
                 if !self.stores_every_cell(len) {
-                    references.join_with(&self.array_default(ctx).captured(ctx));
+                    cell(self.children.get(&default), elem);
                 }
             }
             _ => {}
@@ -763,7 +784,7 @@ block0:
 "#,
         )
         .unwrap();
-        let ctx = &parsed.module.ctx;
+        let ctx = &Ctx::new(&parsed.module.ctx);
         let args = ctx.func_sig(parsed.module.funcs()[0], |sig| sig.args().to_vec());
         let some = Step::Payload(1, 0);
         let complete = ValueState::new(args[0], true);
@@ -831,7 +852,7 @@ block0:
 "
         ));
         let parsed = parse_module(&source).unwrap();
-        let ctx = &parsed.module.ctx;
+        let ctx = &Ctx::new(&parsed.module.ctx);
         let some = Step::Payload(1, 0);
         let path: Vec<_> = [some, some]
             .into_iter()
@@ -908,6 +929,68 @@ block0:
     }
 
     #[test]
+    fn implicit_cells_answer_without_building_their_subtrees() {
+        // `@T0` holds a reference and `@R0` none; `@Tk` and `@Rk` hold two of
+        // the previous. A `@T16` has 2^16 reference cells by path.
+        const DEPTH: usize = 16;
+        let mut source = String::from(
+            "target = \"evm-ethereum-osaka\"\ntype @T0 = { objref<i256>, i256 };\ntype @R0 = { i256, i256 };\n",
+        );
+        for k in 1..=DEPTH {
+            let inner = k - 1;
+            source.push_str(&format!(
+                "type @T{k} = {{ @T{inner}, @T{inner} }};\ntype @R{k} = {{ @R{inner}, @R{inner} }};\n"
+            ));
+        }
+        source.push_str(&format!(
+            "type @Outer = enum {{ #None, #Some(@T{DEPTH}) }};
+type @Plain = enum {{ #None, #Some(@R{DEPTH}) }};
+func private %entry(v0.@Outer, v1.@Plain) {{
+block0:
+ return;
+}}
+"
+        ));
+        let parsed = parse_module(&source).unwrap();
+        let ctx = &Ctx::new(&parsed.module.ctx);
+        let args = ctx.func_sig(parsed.module.funcs()[0], |sig| sig.args().to_vec());
+        let built = || BUILT.with(Cell::get);
+        let bounded = |what: &str, operation: &dyn Fn()| {
+            let before = built();
+            operation();
+            let count = built() - before;
+            assert!(count <= 4 * DEPTH, "{what} built {count} nodes");
+        };
+        // The scalar in the first field of every level.
+        let path: Vec<_> = iter::once(Step::Payload(1, 0))
+            .chain(iter::repeat_n(Step::Index(Index::Constant(0)), DEPTH))
+            .chain([Step::Index(Index::Constant(1))])
+            .collect();
+        for ty in args {
+            let complete = ValueState::new(ty, true);
+            // The join of a complete and an incomplete side is incomplete,
+            // with unknown provenance in the cells neither side stores, as is
+            // a forgotten value.
+            let joined = complete.join(ctx, &ValueState::new(ty, false));
+            let mut forgotten = ValueState::zero(ty);
+            forgotten.forget(ctx);
+            for value in [&complete, &joined, &forgotten] {
+                bounded("captured", &|| {
+                    value.captured(ctx);
+                });
+                bounded("readable", &|| {
+                    value.readable(ctx);
+                });
+                bounded("update", &|| {
+                    value.clone().update(ctx, &path, true, &|cell| {
+                        *cell = ValueState::new(cell.ty, true)
+                    });
+                });
+            }
+        }
+    }
+
+    #[test]
     fn join_walks_both_children_and_keeps_equal_unshared_ones() {
         let parsed = parse_module(
             r#"
@@ -919,7 +1002,7 @@ block0:
 "#,
         )
         .unwrap();
-        let ctx = &parsed.module.ctx;
+        let ctx = &Ctx::new(&parsed.module.ctx);
         let ty = ctx.func_sig(parsed.module.funcs()[0], |sig| sig.args()[0]);
         let cell = |index| Step::Index(Index::Constant(index));
         // Each side builds its own cells, as a fixpoint pass re-deriving an
@@ -965,7 +1048,7 @@ block0:
 "#,
         )
         .unwrap();
-        let ctx = &parsed.module.ctx;
+        let ctx = &Ctx::new(&parsed.module.ctx);
         let ty = ctx.func_sig(parsed.module.funcs()[0], |sig| sig.args()[0]);
         let mut value = ValueState::new(ty, false);
         assert!(!value.has_symbolic_indices());
@@ -1041,7 +1124,7 @@ block0:
 "#,
         )
         .unwrap();
-        let ctx = &parsed.module.ctx;
+        let ctx = &Ctx::new(&parsed.module.ctx);
         let ty = ctx.func_sig(parsed.module.funcs()[0], |sig| sig.args()[0]);
         let payload = Step::Payload(1, 0);
         let mut value = ValueState::new(ty, false);
@@ -1115,7 +1198,7 @@ block0:
 "#,
         )
         .unwrap();
-        let ctx = &parsed.module.ctx;
+        let ctx = &Ctx::new(&parsed.module.ctx);
         let ty = ctx.func_sig(parsed.module.funcs()[0], |sig| sig.args()[0]);
         let mut value = ValueState::new(ty, false);
         assert_eq!(value.captured(ctx), References::default());
@@ -1168,7 +1251,7 @@ block0:
 "#,
         )
         .unwrap();
-        let ctx = &parsed.module.ctx;
+        let ctx = &Ctx::new(&parsed.module.ctx);
         let ty = ctx.func_sig(parsed.module.funcs()[0], |sig| sig.args()[0]);
         let symbols = [ValueId::from_u32(10), ValueId::from_u32(11)];
         let indices = [
@@ -1261,7 +1344,7 @@ block0:
 "#,
         )
         .unwrap();
-        let ctx = &parsed.module.ctx;
+        let ctx = &Ctx::new(&parsed.module.ctx);
         let ty = ctx.func_sig(parsed.module.funcs()[0], |sig| sig.args()[0]);
         let left = Step::Index(Index::Constant(0));
         let first = ValueId::from_u32(10);
@@ -1334,7 +1417,7 @@ block0:
 "#,
         )
         .unwrap();
-        let ctx = &parsed.module.ctx;
+        let ctx = &Ctx::new(&parsed.module.ctx);
         let ty = ctx.func_sig(parsed.module.funcs()[0], |sig| sig.args()[0]);
         let left = Step::Index(Index::Constant(0));
         let right = Step::Index(Index::Constant(1));

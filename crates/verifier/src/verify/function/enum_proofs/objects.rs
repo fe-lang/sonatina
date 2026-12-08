@@ -4,6 +4,7 @@ use sonatina_ir::{Type, Value, ValueId, module::ModuleCtx, types::CompoundType};
 
 use super::{
     super::FunctionVerifier,
+    Ctx,
     imports::{ImportSources, Source},
     value_state::ValueState,
     view_index::ViewIndex,
@@ -30,7 +31,7 @@ pub(super) struct State {
 }
 
 impl State {
-    pub fn boundary(verifier: &FunctionVerifier<'_>) -> Self {
+    pub fn boundary(verifier: &FunctionVerifier<'_>, ctx: &Ctx) -> Self {
         let mut state = Self::default();
         for &arg in &verifier.func.arg_values {
             let ty = verifier.func.dfg.value_ty(arg);
@@ -43,14 +44,14 @@ impl State {
                 };
                 state
                     .objects
-                    .insert(root, Self::imported(verifier.ctx, arg, elem, false));
+                    .insert(root, Self::imported(ctx, arg, elem, false));
                 // A `noalias` argument is exposed once the function publishes it.
                 if !noalias {
                     state.exposed.insert(root);
                 }
                 ValueState::reference(ty, References::root(root))
             } else {
-                Self::imported(verifier.ctx, arg, ty, true)
+                Self::imported(ctx, arg, ty, true)
             };
             state.bind(verifier, arg, value, None);
         }
@@ -60,7 +61,7 @@ impl State {
             .chain(state.objects.values())
             .flat_map(|value| {
                 value
-                    .captured(verifier.ctx)
+                    .captured(ctx)
                     .views
                     .into_iter()
                     .map(|view| view.place.root)
@@ -71,15 +72,14 @@ impl State {
                 continue;
             }
             if let Root::IncomingNested(owner, ty) = root {
-                let Some(CompoundType::ObjRef(elem)) =
-                    Type::Compound(ty).resolve_compound(verifier.ctx)
+                let Some(CompoundType::ObjRef(elem)) = Type::Compound(ty).resolve_compound(ctx)
                 else {
                     unreachable!("imported reference type")
                 };
-                let value = Self::imported(verifier.ctx, owner, elem, false);
+                let value = Self::imported(ctx, owner, elem, false);
                 pending.extend(
                     value
-                        .captured(verifier.ctx)
+                        .captured(ctx)
                         .views
                         .into_iter()
                         .map(|view| view.place.root),
@@ -373,7 +373,7 @@ impl State {
         References::root(recent)
     }
 
-    pub fn join(&self, ctx: &ModuleCtx, other: &Self) -> Self {
+    pub fn join(&self, ctx: &Ctx, other: &Self) -> Self {
         let mut result = Self {
             objects: self.objects.clone(),
             bound: self.bound.union(&other.bound).copied().collect(),
@@ -436,7 +436,7 @@ impl State {
         result
     }
 
-    pub fn expose(&mut self, ctx: &ModuleCtx, refs: &References) {
+    pub fn expose(&mut self, ctx: &Ctx, refs: &References) {
         self.exposed
             .extend(refs.views.iter().map(|view| view.place.root));
         if refs.unknown {
@@ -445,7 +445,7 @@ impl State {
         self.close_exposure(ctx);
     }
 
-    pub fn close_exposure(&mut self, ctx: &ModuleCtx) {
+    pub fn close_exposure(&mut self, ctx: &Ctx) {
         let mut pending: Vec<_> = self.exposed.iter().copied().collect();
         let mut seen = BTreeSet::new();
         while let Some(root) = pending.pop() {
@@ -485,7 +485,7 @@ impl State {
     /// and the only references its objects can come to hold.
     pub fn havoc(
         &mut self,
-        ctx: &ModuleCtx,
+        ctx: &Ctx,
         sources: &ImportSources,
         kept: Option<(&BTreeSet<Root>, &ImportSources)>,
     ) {
@@ -543,7 +543,7 @@ impl State {
 
     pub fn write(
         &mut self,
-        ctx: &ModuleCtx,
+        ctx: &Ctx,
         target: &References,
         ty: Type,
         assertion: bool,

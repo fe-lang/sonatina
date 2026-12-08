@@ -7,6 +7,7 @@ use rustc_hash::FxHashMap;
 use sonatina_ir::{Type, module::ModuleCtx, types::CompoundType};
 
 use super::{
+    Ctx,
     objects::State,
     value_state::ValueState,
     views::{Index, References, Root, Step},
@@ -22,7 +23,7 @@ impl ImportSources {
     /// The references code outside this function can find in the objects
     /// `exposed` makes accessible, given the arguments of a call.
     pub fn new(
-        ctx: &ModuleCtx,
+        ctx: &Ctx,
         state: &State,
         exposed: &BTreeSet<Root>,
         args: impl Iterator<Item = ValueState>,

@@ -6,7 +6,7 @@ use sonatina_ir::{
 };
 
 use super::{
-    FunctionVerifier, Proof,
+    Ctx, FunctionVerifier, Proof,
     imports::{ImportSources, Source},
     objects::{State, ViewFact},
     read,
@@ -79,10 +79,10 @@ const UNDEFINED_REFERENCE: &str = "object reference operand is undefined";
 
 pub(super) fn instruction(
     verifier: &FunctionVerifier<'_>,
+    ctx: &Ctx,
     state: &mut State,
     id: InstId,
 ) -> Outcome {
-    let ctx = verifier.ctx;
     let inst = verifier.func.dfg.inst(id);
     let is = ctx.inst_set;
     let results = verifier.func.dfg.inst_results(id);
@@ -137,7 +137,7 @@ pub(super) fn instruction(
         if refs.undefined {
             return Outcome::Stop(Some(UNDEFINED_REFERENCE));
         }
-        proof = read(state, verifier, &refs, ty, false);
+        proof = read(state, ctx, &refs, ty, false);
         let mut value = state.contents(ctx, &refs, ty);
         if !matches!(
             ty.resolve_compound(ctx),
@@ -158,7 +158,7 @@ pub(super) fn instruction(
         if refs.undefined {
             return Outcome::Stop(Some(UNDEFINED_REFERENCE));
         }
-        proof = read(state, verifier, &refs, ty, true);
+        proof = read(state, ctx, &refs, ty, true);
         state.bind(
             verifier,
             result,

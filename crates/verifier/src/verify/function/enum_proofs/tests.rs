@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use super::{FunctionVerifier, objects::State, solve, transfer};
+use super::{Ctx, FunctionVerifier, objects::State, solve, transfer};
 use crate::VerifierConfig;
 use sonatina_ir::{
     Type, ValueId,
@@ -28,7 +28,7 @@ block0:
 "#,
     )
     .unwrap();
-    let ctx = &parsed.module.ctx;
+    let ctx = &Ctx::new(&parsed.module.ctx);
     let ty = ctx.func_sig(parsed.module.funcs()[0], |sig| sig.args()[0]);
     let mut cases = vec![ValueState::new(ty, false), ValueState::new(ty, true)];
     for initialized in [false, true] {
@@ -95,7 +95,7 @@ block0:
 "#,
     )
     .unwrap();
-    let ctx = &parsed.module.ctx;
+    let ctx = &Ctx::new(&parsed.module.ctx);
     let [outer, list, reference] = ctx.func_sig(parsed.module.funcs()[0], |sig| {
         [0, 1, 2].map(|i| sig.args()[i])
     });
@@ -316,15 +316,15 @@ block3:
         let cfg = VerifierConfig::default();
         for func in parsed.module.funcs() {
             parsed.module.func_store.view(func, |body| {
-                let mut verifier =
-                    FunctionVerifier::new(&parsed.module.ctx, func, body, &cfg, None);
+                let ctx = &Ctx::new(&parsed.module.ctx);
+                let mut verifier = FunctionVerifier::new(ctx, func, body, &cfg, None);
                 verifier.run();
-                let forward = solve(&verifier);
+                let forward = solve(&verifier, ctx);
                 verifier.analysis_cfg.blocks.reverse();
                 for successors in verifier.analysis_cfg.succs.values_mut() {
                     successors.reverse();
                 }
-                assert_eq!(forward, solve(&verifier), "{source}");
+                assert_eq!(forward, solve(&verifier, ctx), "{source}");
             });
         }
     }
@@ -342,7 +342,7 @@ block0:
 "#,
     )
     .unwrap();
-    let ctx = &parsed.module.ctx;
+    let ctx = &Ctx::new(&parsed.module.ctx);
     let ty = ctx.func_sig(parsed.module.funcs()[0], |sig| sig.args()[0]);
     let steps = [
         Step::Index(Index::Constant(0)),
@@ -410,7 +410,7 @@ block0:
 "#
         );
         let parsed = parse_module(&source).unwrap();
-        let ctx = &parsed.module.ctx;
+        let ctx = &Ctx::new(&parsed.module.ctx);
         let cfg = VerifierConfig::default();
         let func = parsed.module.funcs()[0];
         parsed.module.func_store.view(func, |body| {
@@ -425,7 +425,7 @@ block0:
                         .map(|tags| {
                             let mut value = ValueState::new(ty, complete);
                             value.tags = tags.map(|tags| tags.into_iter().collect());
-                            let mut state = State::boundary(&verifier);
+                            let mut state = State::boundary(&verifier, ctx);
                             state.values.insert(body.arg_values[0], value.clone());
                             let refs = state.reference(&verifier, body.arg_values[1]);
                             state.write(ctx, &refs, ty, false, |target| *target = value.clone());
@@ -443,9 +443,9 @@ block0:
                         let mut lower = a.clone();
                         let mut upper = a.join(ctx, b);
                         let lower_flows =
-                            transfer::instruction(&verifier, &mut lower, inst).continues();
+                            transfer::instruction(&verifier, ctx, &mut lower, inst).continues();
                         let upper_flows =
-                            transfer::instruction(&verifier, &mut upper, inst).continues();
+                            transfer::instruction(&verifier, ctx, &mut upper, inst).continues();
                         assert!(
                             !lower_flows || upper_flows,
                             "joining cannot turn a feasible assertion into NoFlow"
@@ -481,17 +481,17 @@ block0:
 }
 "#;
     let parsed = parse_module(source).unwrap();
-    let ctx = &parsed.module.ctx;
+    let ctx = &Ctx::new(&parsed.module.ctx);
     let cfg = VerifierConfig::default();
     let func = parsed.module.funcs()[0];
     parsed.module.func_store.view(func, |body| {
         let mut verifier = FunctionVerifier::new(ctx, func, body, &cfg, None);
         verifier.run();
         assert!(verifier.report.is_ok(), "{}", verifier.report);
-        let mut state = State::boundary(&verifier);
+        let mut state = State::boundary(&verifier, ctx);
         let insts = &verifier.block_to_insts[&verifier.block_order[0]];
         for &inst in insts {
-            assert!(transfer::instruction(&verifier, &mut state, inst).continues());
+            assert!(transfer::instruction(&verifier, ctx, &mut state, inst).continues());
         }
         // Reexecute the load, as on a loop revisit: it now returns the second
         // object. The reference captured in v3 must still denote the first.
@@ -504,7 +504,7 @@ block0:
         let old = state.reference(&verifier, result);
         let ty = verifier.objref_ty(body.dfg.value_ty(result)).unwrap();
         assert!(state.contents(ctx, &old, ty).active(1));
-        assert!(transfer::instruction(&verifier, &mut state, load).continues());
+        assert!(transfer::instruction(&verifier, ctx, &mut state, load).continues());
         let current = state.reference(&verifier, result);
         assert!(state.contents(ctx, &current, ty).active(0));
         let holder = insts
@@ -644,7 +644,7 @@ block0:
 "#,
     )
     .unwrap();
-    let ctx = &parsed.module.ctx;
+    let ctx = &Ctx::new(&parsed.module.ctx);
     let ty = ctx.func_sig(parsed.module.funcs()[0], |sig| sig.args()[0]);
     let undefined = ValueState::reference(ty, References::undefined());
     assert_eq!(undefined.captured(ctx), References::default());
