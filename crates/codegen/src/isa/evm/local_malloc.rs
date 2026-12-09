@@ -301,6 +301,8 @@ fn collect_func_promotion_state(
                 return false;
             }
             let uses = PrivateMallocUseAnalysis::new(function, module_ctx, isa, inst);
+            // Memory planning handles fixed terminal buffers for return and revert.
+            // Approve payload writes follow the ordinary memory rules (E7).
             let feeds_exit = function.layout.iter_all_insts().any(|user| {
                 uses.inst_uses_derived_value(user)
                     && matches!(

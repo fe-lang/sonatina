@@ -267,10 +267,24 @@ mod tests {
 
     #[test]
     fn evm_versions_are_ordered_chronologically() {
-        assert!(EvmVersion::Cancun < EvmVersion::Osaka);
-        assert!(EvmVersion::Osaka < EvmVersion::Amsterdam);
-        assert!(EvmVersion::Amsterdam < EvmVersion::Bogota);
-        assert!(EvmVersion::Frontier < EvmVersion::Bogota);
+        let versions = [
+            EvmVersion::Frontier,
+            EvmVersion::Homestead,
+            EvmVersion::Byzantium,
+            EvmVersion::Constantinople,
+            EvmVersion::Istanbul,
+            EvmVersion::Berlin,
+            EvmVersion::London,
+            EvmVersion::Paris,
+            EvmVersion::Shanghai,
+            EvmVersion::Cancun,
+            EvmVersion::Osaka,
+            EvmVersion::Amsterdam,
+            EvmVersion::Bogota,
+        ];
+        for pair in versions.windows(2) {
+            assert!(pair[0] < pair[1], "forks out of order: {pair:?}");
+        }
     }
 
     #[test]

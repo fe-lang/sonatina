@@ -5,7 +5,7 @@ use sonatina_ir::{
     isa::{Isa, evm::Evm},
     module::ModuleCtx,
 };
-use sonatina_triple::{EvmVersion, OperatingSystem};
+use sonatina_triple::OperatingSystem;
 use tracing::debug_span;
 
 use crate::{
@@ -17,7 +17,7 @@ use crate::{
 };
 
 use super::{
-    EvmCostPolicy, RunsTarget, compress_rel8_jump_tables,
+    EvmCostPolicy, MIN_EVM_FORK, RunsTarget, compress_rel8_jump_tables,
     emit::{
         EvmMachineFunctionLowering, prune_redundant_opcode_sequences_post_jump_tables, push_op,
     },
@@ -90,9 +90,9 @@ impl EvmBackend {
         assert!(
             matches!(
                 triple.operating_system,
-                OperatingSystem::Evm(version) if version >= EvmVersion::Osaka
+                OperatingSystem::Evm(version) if version >= MIN_EVM_FORK
             ),
-            "EvmBackend requires evm-ethereum-osaka or later (got {triple})"
+            "EvmBackend requires evm-ethereum-{MIN_EVM_FORK} or later (got {triple})"
         );
         Self {
             isa,

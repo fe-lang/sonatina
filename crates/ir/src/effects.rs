@@ -823,12 +823,16 @@ mod tests {
 
     use super::*;
     use crate::{
-        InstDowncast,
-        builder::test_util::*,
+        Function, InstDowncast,
+        builder::{FunctionBuilder, test_util::*},
+        func_cursor::InstInserter,
         inst::{
             control_flow::Return,
             data::{Alloca, BlackBox, MemAllocDynamic, ObjAlloc, ObjLoad, ObjStore},
-            evm::{EvmApprove, EvmFrameDataCopy, EvmMalloc, EvmMload, EvmMstore, EvmSelfDestruct},
+            evm::{
+                EvmApprove, EvmFrameDataCopy, EvmMalloc, EvmMload, EvmMstore, EvmSelfDestruct,
+                inst_set::EvmInstSet,
+            },
         },
         isa::{Isa, evm::Evm},
     };
@@ -1284,27 +1288,29 @@ mod tests {
         assert!(summary.may_write_memory() || summary.may_mutate_state());
     }
 
+    fn build_i256_evm_func(
+        insert_body: impl FnOnce(&mut FunctionBuilder<InstInserter>, &EvmInstSet, ValueId),
+    ) -> Function {
+        let mb = test_module_builder();
+        let (evm, mut builder) = test_func_builder(&mb, &[Type::I256], Type::I256);
+        let block = builder.append_block();
+        builder.switch_to_block(block);
+        let arg = builder.func.arg_values[0];
+        insert_body(&mut builder, evm.inst_set(), arg);
+        builder.seal_all();
+        builder.func
+    }
+
     #[test]
     fn approve_returns_memory_like_return_and_also_mutates_state() {
-        let mb = test_module_builder();
-        let (evm, mut builder) = test_func_builder(&mb, &[Type::I256], Type::I256);
-        let is = evm.inst_set();
-        let block = builder.append_block();
-        builder.switch_to_block(block);
-        let arg = builder.func.arg_values[0];
-        builder.insert_inst_no_result_with(|| EvmReturn::new(is, arg, arg));
-        builder.seal_all();
-        let returned = effects_for_inst::<EvmReturn>(&builder.func);
-
-        let mb = test_module_builder();
-        let (evm, mut builder) = test_func_builder(&mb, &[Type::I256], Type::I256);
-        let is = evm.inst_set();
-        let block = builder.append_block();
-        builder.switch_to_block(block);
-        let arg = builder.func.arg_values[0];
-        builder.insert_inst_no_result_with(|| EvmApprove::new(is, arg, arg, arg));
-        builder.seal_all();
-        let approved = effects_for_inst::<EvmApprove>(&builder.func);
+        let return_func = build_i256_evm_func(|builder, is, arg| {
+            builder.insert_inst_no_result_with(|| EvmReturn::new(is, arg, arg));
+        });
+        let approve_func = build_i256_evm_func(|builder, is, arg| {
+            builder.insert_inst_no_result_with(|| EvmApprove::new(is, arg, arg, arg));
+        });
+        let returned = effects_for_inst::<EvmReturn>(&return_func);
+        let approved = effects_for_inst::<EvmApprove>(&approve_func);
 
         assert_eq!(approved.accesses, returned.accesses);
         assert_eq!(returned.other, OtherEffects::CONTROL);
@@ -1314,16 +1320,11 @@ mod tests {
 
     #[test]
     fn frame_data_copy_writes_memory_and_reads_no_calldata() {
-        let mb = test_module_builder();
-        let (evm, mut builder) = test_func_builder(&mb, &[Type::I256], Type::I256);
-        let is = evm.inst_set();
-        let block = builder.append_block();
-        builder.switch_to_block(block);
-        let arg = builder.func.arg_values[0];
-        builder.insert_inst_no_result_with(|| EvmFrameDataCopy::new(is, arg, arg, arg, arg));
-        builder.insert_inst_no_result_with(|| Return::new_single(is, arg));
-        builder.seal_all();
-        let effects = effects_for_inst::<EvmFrameDataCopy>(&builder.func);
+        let func = build_i256_evm_func(|builder, is, arg| {
+            builder.insert_inst_no_result_with(|| EvmFrameDataCopy::new(is, arg, arg, arg, arg));
+            builder.insert_inst_no_result_with(|| Return::new_single(is, arg));
+        });
+        let effects = effects_for_inst::<EvmFrameDataCopy>(&func);
 
         assert_eq!(effects.accesses.len(), 1);
         assert!(has_access(&effects, MEMORY, AccessKind::Write));

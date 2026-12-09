@@ -15,7 +15,7 @@ use crate::{
     backend::{Backend, BackendOptions, SizeRetryAction, SizeRetryContext},
     isa::evm::{
         EIP170_RUNTIME_LIMIT, EvmBackend, EvmCostPolicy, ImmediateMaterializationMode,
-        LateCleanupProfile, RunsTarget, is_runtime_section_name,
+        LateCleanupProfile, MIN_EVM_FORK, RunsTarget, is_runtime_section_name,
     },
     object::{CompileOptions, ObjectArtifact, ObjectCompileError, compile_all_objects},
     optim::{
@@ -909,9 +909,6 @@ pub fn runtime_section_overflows(
     overflows
 }
 
-/// The earliest fork that the EVM backend compiles.
-const MIN_EVM_FORK: EvmVersion = EvmVersion::Osaka;
-
 fn evm_backend_for_module(
     module: &Module,
     opt_level: OptLevel,
@@ -1017,12 +1014,13 @@ fn check_instruction_fork_requirements(module: &Module) -> Result<(), Vec<Object
 mod tests {
     use sonatina_ir::{InstId, Module, isa::evm::Evm, module::FuncRef};
     use sonatina_parser::parse_module;
-    use sonatina_triple::{Architecture, EvmVersion, OperatingSystem, TargetTriple, Vendor};
+    use sonatina_triple::{EvmVersion, OperatingSystem};
 
     use crate::{
         backend::{Backend, BackendOptions},
         compile::{Compile, OptLevel},
-        object::SymbolId,
+        isa::evm::{OpCode, test_util::evm_triple},
+        object::{ObjectArtifact, SymbolId},
         optim::Pipeline,
     };
 
@@ -1047,30 +1045,18 @@ mod tests {
         }
     }
 
-    fn evm_triple(version: EvmVersion) -> TargetTriple {
-        TargetTriple::new(
-            Architecture::Evm,
-            Vendor::Ethereum,
-            OperatingSystem::Evm(version),
-        )
-    }
-
     fn module_for_evm(version: EvmVersion) -> Module {
         Module::new(&Evm::new(evm_triple(version)))
     }
 
-    /// A one-function object whose runtime reads transaction context with an
-    /// instruction that needs the `bogota` fork.
-    fn frame_tx_source(target: &str) -> String {
+    fn runtime_object_source(target: &str, body: &str) -> String {
         format!(
             r#"
 target = "{target}"
 
 func public %runtime() {{
     block0:
-        v0.i256 = evm_tx_param 8.i256;
-        mstore 0.i256 v0 i256;
-        evm_return 0.i256 32.i256;
+{body}
 }}
 
 object @Contract {{
@@ -1082,10 +1068,12 @@ object @Contract {{
         )
     }
 
-    fn compile_source(
-        source: &str,
-    ) -> Result<Vec<crate::object::ObjectArtifact>, Vec<ObjectCompileError>> {
-        EvmCompile::new(parse_module(source).expect("fixture parses").module).compile()
+    const TXPARAM_BODY: &str = "        v0.i256 = evm_tx_param 8.i256;
+        mstore 0.i256 v0 i256;
+        evm_return 0.i256 32.i256;";
+
+    fn compile_source(source: &str) -> Result<Vec<ObjectArtifact>, Vec<ObjectCompileError>> {
+        EvmCompile::new(parse_test_module(source)).compile()
     }
 
     #[test]
@@ -1107,24 +1095,6 @@ object @Contract {{
     }
 
     #[test]
-    fn compile_uses_module_target() {
-        let errors = EvmCompile::new(module_for_evm(EvmVersion::London))
-            .compile()
-            .expect_err("London modules should not be compiled");
-        let [ObjectCompileError::UnsupportedTarget { target, message }] = errors.as_slice() else {
-            panic!("expected unsupported target error, got {errors:?}");
-        };
-        assert_eq!(
-            target.operating_system,
-            OperatingSystem::Evm(EvmVersion::London)
-        );
-        assert!(
-            message.contains("EVM codegen requires evm-ethereum-osaka or later"),
-            "{message}"
-        );
-    }
-
-    #[test]
     fn forks_before_osaka_are_rejected() {
         for version in [
             EvmVersion::Frontier,
@@ -1135,27 +1105,33 @@ object @Contract {{
             let errors = EvmCompile::new(module_for_evm(version))
                 .compile()
                 .expect_err("forks before Osaka are not compiled");
+            let [ObjectCompileError::UnsupportedTarget { target, message }] = errors.as_slice()
+            else {
+                panic!("{version}: expected one unsupported target error, got {errors:?}");
+            };
+            assert_eq!(target.operating_system, OperatingSystem::Evm(version));
             assert!(
-                matches!(
-                    errors.as_slice(),
-                    [ObjectCompileError::UnsupportedTarget { .. }]
-                ),
-                "{version}: {errors:?}"
+                message.contains("EVM codegen requires evm-ethereum-osaka or later"),
+                "{version}: {message}"
             );
         }
     }
 
     #[test]
     fn amsterdam_target_compiles_with_the_osaka_instructions() {
-        let source = frame_tx_source("evm-ethereum-amsterdam")
-            .replace("v0.i256 = evm_tx_param 8.i256;", "v0.i256 = evm_gas;");
+        let source = runtime_object_source(
+            "evm-ethereum-amsterdam",
+            "        v0.i256 = evm_gas;
+        mstore 0.i256 v0 i256;
+        evm_return 0.i256 32.i256;",
+        );
         let artifacts = compile_source(&source).expect("amsterdam modules compile");
         assert_eq!(artifacts.len(), 1);
     }
 
     #[test]
     fn instruction_newer_than_the_target_fork_is_rejected() {
-        let errors = compile_source(&frame_tx_source("evm-ethereum-osaka"))
+        let errors = compile_source(&runtime_object_source("evm-ethereum-osaka", TXPARAM_BODY))
             .expect_err("evm_tx_param needs bogota");
         let [ObjectCompileError::UnsupportedTarget { target, message }] = errors.as_slice() else {
             panic!("expected one unsupported target error, got {errors:?}");
@@ -1171,25 +1147,15 @@ object @Contract {{
 
     #[test]
     fn every_offending_instruction_is_reported() {
-        let source = r#"
-target = "evm-ethereum-amsterdam"
-
-func public %runtime() {
-    block0:
-        v0.i256 = evm_tx_param 8.i256;
+        let source = runtime_object_source(
+            "evm-ethereum-amsterdam",
+            "        v0.i256 = evm_tx_param 8.i256;
         v1.i256 = evm_frame_param 0.i256 4.i256;
         v2.i256 = add v0 v1;
         mstore 0.i256 v2 i256;
-        evm_return 0.i256 32.i256;
-}
-
-object @Contract {
-  section runtime {
-    entry %runtime;
-  }
-}
-"#;
-        let errors = compile_source(source).expect_err("both instructions need bogota");
+        evm_return 0.i256 32.i256;",
+        );
+        let errors = compile_source(&source).expect_err("both instructions need bogota");
         let messages: Vec<_> = errors
             .iter()
             .map(|error| match error {
@@ -1204,14 +1170,17 @@ object @Contract {
 
     #[test]
     fn instruction_is_accepted_on_its_own_fork() {
-        let artifacts =
-            compile_source(&frame_tx_source("evm-ethereum-bogota")).expect("bogota compiles");
+        let artifacts = compile_source(&runtime_object_source("evm-ethereum-bogota", TXPARAM_BODY))
+            .expect("bogota compiles");
         let runtime = artifacts[0]
             .sections
             .iter()
             .find(|(name, _)| name.0 == "runtime")
             .expect("runtime section exists");
-        assert!(runtime.1.bytes.contains(&0xB0), "TXPARAM byte is emitted");
+        assert!(
+            runtime.1.bytes.contains(&(OpCode::TXPARAM as u8)),
+            "TXPARAM byte is emitted"
+        );
     }
 
     #[test]

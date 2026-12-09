@@ -5,18 +5,26 @@ use crate::machinst::lower::SectionWorkModule;
 
 use super::{EvmBackend, EvmPreparedSection};
 
-/// The target triple the EVM tests all build against.
-pub fn osaka_triple() -> TargetTriple {
+pub fn evm_triple(version: EvmVersion) -> TargetTriple {
     TargetTriple::new(
         Architecture::Evm,
         Vendor::Ethereum,
-        OperatingSystem::Evm(EvmVersion::Osaka),
+        OperatingSystem::Evm(version),
     )
+}
+
+pub fn evm_backend(version: EvmVersion) -> EvmBackend {
+    EvmBackend::new(Evm::new(evm_triple(version)))
+}
+
+/// The default target triple for EVM tests.
+pub fn osaka_triple() -> TargetTriple {
+    evm_triple(EvmVersion::Osaka)
 }
 
 /// An [`EvmBackend`] for [`osaka_triple`].
 pub fn osaka_backend() -> EvmBackend {
-    EvmBackend::new(Evm::new(osaka_triple()))
+    evm_backend(EvmVersion::Osaka)
 }
 
 pub fn prepare_root(
@@ -30,9 +38,5 @@ pub fn prepare_root(
 /// An [`EvmBackend`] for the `evm-ethereum-bogota` target, which accepts the frame
 /// transaction instructions.
 pub fn bogota_backend() -> EvmBackend {
-    EvmBackend::new(Evm::new(TargetTriple::new(
-        Architecture::Evm,
-        Vendor::Ethereum,
-        OperatingSystem::Evm(EvmVersion::Bogota),
-    )))
+    evm_backend(EvmVersion::Bogota)
 }

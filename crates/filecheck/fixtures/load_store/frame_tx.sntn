@@ -24,6 +24,7 @@ func public %frame_data_copy_hides_the_earlier_store(v0.i256) -> i256 {
 func public %store_before_approve_is_live() {
     block0:
         mstore 0.i256 7.i256 i256;
+        # APPROVE_EXECUTION_AND_PAYMENT (3) approves both scopes.
         evm_approve 0.i256 32.i256 3.i256;
 }
 
@@ -34,5 +35,6 @@ func public %store_before_approve_is_live() {
 func public %storage_write_before_approve_is_live() {
     block0:
         evm_sstore 1.i256 5.i256;
+        # APPROVE_EXECUTION_AND_PAYMENT (3) approves both scopes.
         evm_approve 0.i256 0.i256 3.i256;
 }
