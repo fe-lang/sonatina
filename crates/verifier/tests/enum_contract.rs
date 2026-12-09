@@ -1547,9 +1547,15 @@ fn calls_leave_holders_published_on_some_paths_unwritten() {
     }
 }
 
+/// Loads the reference in holder `v0` and dereferences it into `v3`.
+const READ_HOLDER: &str = " v1.objref<objref<i256>> = obj.proj v0 0.i8;
+ v2.objref<i256> = obj.load v1;
+ v3.i256 = obj.load v2;";
+
 /// An entry that runs `body`, which returns `v3`, after allocating an enum.
 /// `%init` and `%init_lent` store a fresh reference into the holder they are
-/// passed.
+/// passed, `%ro_lent` only takes it `readonly`, and `%ro_init` stores into
+/// the holder it is passed second.
 fn initializer_entry(body: &str) -> String {
     format!(
         r#"
@@ -1573,6 +1579,18 @@ block0:
  obj.store v102 v101;
  return;
 }}
+func private %ro_lent(nocapture readonly v100.objref<@Holder>) {{
+block0:
+ return;
+}}
+func private %ro_init(readonly v100.objref<@Holder>, v101.objref<@Holder>) {{
+block0:
+ v102.objref<i256> = obj.alloc i256;
+ obj.store v102 7.i256;
+ v103.objref<objref<i256>> = obj.proj v101 0.i8;
+ obj.store v103 v102;
+ return;
+}}
 func private %entry(v100.i1) -> i256 {{
 block0:
  v10.objref<@E> = obj.alloc @E;
@@ -1590,12 +1608,9 @@ block0:
 // fresh holders.
 #[test]
 fn callees_write_the_objects_they_are_passed() {
-    let read = " v1.objref<objref<i256>> = obj.proj v0 0.i8;
- v2.objref<i256> = obj.load v1;
- v3.i256 = obj.load v2;";
     for body in [
-        format!(" v0.objref<@Holder> = obj.alloc @Holder;\n call %init v0;\n{read}"),
-        format!(" v0.objref<@Holder> = obj.alloc @Holder;\n call %init_lent v0;\n{read}"),
+        format!(" v0.objref<@Holder> = obj.alloc @Holder;\n call %init v0;\n{READ_HOLDER}"),
+        format!(" v0.objref<@Holder> = obj.alloc @Holder;\n call %init_lent v0;\n{READ_HOLDER}"),
         // The field projected before the call.
         " v0.objref<@Holder> = obj.alloc @Holder;
  v1.objref<objref<i256>> = obj.proj v0 0.i8;
@@ -1621,7 +1636,7 @@ block2:
 block3:
  v0.objref<@Holder> = phi (v5 block1) (v6 block2);
  call %init v0;
-{read}"
+{READ_HOLDER}"
         ),
     ] {
         let source = initializer_entry(&body);
@@ -1655,6 +1670,30 @@ block3:
     let direct = initializer_entry(&body("v5"));
     assert!(uses_unwritten_reference(&direct));
     assert_eq!(errors(&direct), ["unknown local reference provenance"]);
+}
+
+// A callee writes nothing through a `readonly` argument, so a fresh holder
+// passed only as one stays unwritten, lent or not. Passed as another,
+// writable argument too, it is written through that one.
+#[test]
+fn callees_do_not_write_readonly_arguments() {
+    for source in [
+        include_str!("fixtures/enum_contract/readonly-argument-call.sntn").to_owned(),
+        initializer_entry(&format!(
+            " v0.objref<@Holder> = obj.alloc @Holder;\n call %ro_lent v0;\n{READ_HOLDER}"
+        )),
+    ] {
+        assert!(uses_unwritten_reference(&source), "{source}");
+        assert_eq!(
+            errors(&source),
+            ["unknown local reference provenance"],
+            "{source}"
+        );
+    }
+    let both = initializer_entry(&format!(
+        " v0.objref<@Holder> = obj.alloc @Holder;\n call %ro_init v0 v0;\n{READ_HOLDER}"
+    ));
+    assert_eq!(execute(&both, 128).returned, 2, "{both}");
 }
 
 // `Some(r)` for a reference `r` asserted `#Some`, merged with `None`: the

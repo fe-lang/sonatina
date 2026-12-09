@@ -129,11 +129,12 @@ inside opaque callees and the truth of imported assumptions are outside this
 local proof. Passing a not-yet-initialized field to an initializing helper is
 permitted; ordinary signatures do not express the stronger contract needed to
 check such a call interprocedurally. The call is trusted to write the objects
-it is passed. An argument names its object on every path, so the write goes
-through the argument: to its own view, and to an object only where the
-argument names no other. A call does not write an object it reaches only
-through earlier exposure: a path that never exposed the object leaves it as it
-was, and so may any other.
+it is passed, except through a `readonly` argument (`object-aliasing.md`),
+which nothing writes through. An argument names its object on every path, so
+the write goes through the argument: to its own view, and to an object only
+where the argument names no other. A call does not write an object it reaches
+only through earlier exposure: a path that never exposed the object leaves it
+as it was, and so may any other.
 
 Raw loads recover references only from externally accessible typed objects and
 retained aliases, using the same finite subobject vocabulary as calls. They do

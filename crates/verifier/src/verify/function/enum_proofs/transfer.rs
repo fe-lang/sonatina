@@ -420,10 +420,15 @@ pub(super) fn instruction(
         // unwritten field can be passed to an initializing helper. An argument
         // names its object on every path, so the write goes through it: to the
         // argument's view, and to an object only where it names no other.
-        for &arg in call.into_iter().flat_map(|call| call.args()) {
-            if let Some(ty) = verifier.objref_ty(verifier.func.dfg.value_ty(arg)) {
-                let refs = state.reference(verifier, arg);
-                state.write(ctx, &refs, ty, true, ValueState::mark_written);
+        // Nothing writes through a `readonly` argument.
+        if let Some(call) = call {
+            for (index, &arg) in call.args().iter().enumerate() {
+                if let Some(ty) = verifier.objref_ty(verifier.func.dfg.value_ty(arg))
+                    && !ctx.func_sig(*call.callee(), |sig| sig.is_readonly_arg(index))
+                {
+                    let refs = state.reference(verifier, arg);
+                    state.write(ctx, &refs, ty, true, ValueState::mark_written);
+                }
             }
         }
         let source = match sources.as_ref() {
