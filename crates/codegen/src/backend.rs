@@ -14,6 +14,11 @@ pub trait Backend {
     type Artifact;
     type Error: std::fmt::Debug + Send;
 
+    /// Check target requirements that optimization could erase from the IR.
+    fn validate_before_optimization(&self, _module: &Module) -> Result<(), Vec<Self::Error>> {
+        Ok(())
+    }
+
     /// The optimization pipeline for `options`, tuned to this backend's
     /// target.
     fn pipeline(&self, options: &BackendOptions) -> Pipeline;

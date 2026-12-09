@@ -20,8 +20,8 @@ pub mod terminal_payload;
 /// This is the one home of the fork requirement of an instruction. Only the
 /// instructions introduced by EIP-8141 (frame transactions) are classified, as
 /// `Bogota`. Older instructions are not retrofitted: they report `Frontier`, even
-/// those that a later fork introduced. The EVM compile entry enforces the
-/// requirement. The parser, printer and verifier do not depend on the fork.
+/// those that a later fork introduced. EVM codegen enforces the requirement.
+/// The parser, printer and verifier do not depend on the fork.
 pub fn min_evm_version(is: &dyn InstSetBase, inst: &dyn Inst) -> EvmVersion {
     let is_bogota = <&EvmApprove as InstDowncast>::downcast(is, inst).is_some()
         || <&EvmTxParam as InstDowncast>::downcast(is, inst).is_some()

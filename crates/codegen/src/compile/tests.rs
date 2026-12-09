@@ -103,6 +103,30 @@ fn forks_before_osaka_are_rejected() {
 }
 
 #[test]
+fn pre_osaka_target_is_rejected_before_optimization() {
+    let mut observed = Vec::new();
+    for body in [
+        "        v0.i256 = evm_tx_param 0.i256;\n        evm_stop;",
+        "        v0.i256 = add 1.i256 2.i256;\n        evm_stop;",
+    ] {
+        let source = runtime_object_source("evm-ethereum-cancun", body);
+        let mut compile = EvmCompile::new(parse_test_module(&source)).with_opt_level(OptLevel::O2);
+        let module = compile.optimize();
+        let inst_count = module.func_store.view(module.funcs()[0], |function| {
+            function.layout.iter_all_insts().count()
+        });
+        let errors = compile.compile().expect_err("Cancun is unsupported");
+        let [ObjectCompileError::UnsupportedTarget { target, message }] = errors.as_slice() else {
+            panic!("expected one unsupported target error, got {errors:?}");
+        };
+        assert_eq!(*target, evm_triple(EvmVersion::Cancun));
+        observed.push((inst_count, message.clone()));
+    }
+    let diagnostic = "EVM codegen requires evm-ethereum-osaka or later".to_string();
+    assert_eq!(observed, [(2, diagnostic.clone()), (2, diagnostic)]);
+}
+
+#[test]
 fn amsterdam_target_compiles_with_the_osaka_instructions() {
     let source = runtime_object_source(
         "evm-ethereum-amsterdam",
@@ -252,20 +276,4 @@ fn generic_compile_passes_optimization_level_to_backend() {
         .compile()
         .unwrap();
     assert_eq!(level, OptLevel::O2);
-}
-
-#[test]
-fn unused_bogota_instruction_is_rejected_at_o2() {
-    let source = runtime_object_source(
-        "evm-ethereum-osaka",
-        "        v0.i256 = evm_tx_param 0.i256;\n        evm_stop;",
-    );
-    let result = EvmCompile::new(parse_test_module(&source))
-        .with_opt_level(OptLevel::O2)
-        .compile();
-    assert!(
-        matches!(result.as_ref().map_err(Vec::as_slice), Err([ObjectCompileError::UnsupportedTarget { message, .. }])
-            if message.contains("evm_tx_param")),
-        "expected the fork diagnostic, got {result:?}"
-    );
 }

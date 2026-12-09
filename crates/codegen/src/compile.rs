@@ -4,18 +4,18 @@
 //! [`Compile`] is the generic entry point. [`EvmCompile`] preserves the
 //! existing EVM-specific convenience API.
 
-use sonatina_ir::{
-    InstId, Module,
-    isa::evm::{Evm, min_evm_version},
-    module::FuncRef,
-};
-use sonatina_triple::{Architecture, EvmVersion, OperatingSystem, Vendor};
+use sonatina_ir::{InstId, Module, isa::evm::Evm, module::FuncRef};
+use sonatina_triple::{Architecture, OperatingSystem, TargetTriple, Vendor};
 
 use crate::{
     backend::{Backend, BackendOptions},
-    isa::evm::{EvmBackend, ImmediateMaterializationMode, LateCleanupProfile, MIN_EVM_FORK},
+    isa::evm::{
+        EvmBackend, ImmediateMaterializationMode, LateCleanupProfile, MIN_EVM_FORK,
+        instruction_fork_errors,
+    },
+    machinst::lower::build_section_membership,
     object::{CompileOptions, ObjectArtifact, ObjectCompileError, compile_all_objects},
-    optim::Pipeline,
+    optim::{Pipeline, dead_func::collect_object_roots},
     stackalloc::StackifySearchProfile,
     transform::aggregate::fold_fresh_aggregates,
 };
@@ -84,13 +84,21 @@ impl<B> Compile<B> {
 impl<B: Backend> Compile<B> {
     /// Run the backend's optimization pipeline (idempotent) and return a
     /// reference to the optimized module for inspection or IR dumping.
+    /// If target validation fails, the input is left intact for
+    /// [`Self::compile`] to diagnose.
     pub fn optimize(&mut self) -> &Module {
+        let _ = self.try_optimize();
+        &self.module
+    }
+
+    fn try_optimize(&mut self) -> Result<(), Vec<B::Error>> {
         if !self.optimized {
+            self.backend.validate_before_optimization(&self.module)?;
             fold_fresh_aggregates(&self.module);
             self.backend.pipeline(&self.options).run(&mut self.module);
             self.optimized = true;
         }
-        &self.module
+        Ok(())
     }
 
     /// Stamp codegen-owned provenance after optimization. This is the sanctioned
@@ -152,7 +160,7 @@ impl<B: Backend> Compile<B> {
     }
 
     pub fn compile(mut self) -> Result<B::Artifact, Vec<B::Error>> {
-        self.optimize();
+        self.try_optimize()?;
         self.backend.compile_module(&self.module, &self.options)
     }
 }
@@ -192,6 +200,27 @@ impl Backend for EvmCompiler {
     type Artifact = Vec<ObjectArtifact>;
     type Error = ObjectCompileError;
 
+    fn validate_before_optimization(&self, module: &Module) -> Result<(), Vec<Self::Error>> {
+        let target = module.ctx.triple;
+        validate_evm_target(target)?;
+        let roots = collect_object_roots(module);
+        let Some((&entry, includes)) = roots.split_first() else {
+            return Ok(());
+        };
+        // Every object is emitted by this compiler. Follow the union of its
+        // section roots before inlining or dead-code elimination can change it.
+        let membership = build_section_membership(module, entry, includes, &[]);
+        let errors = instruction_fork_errors(module, &membership.funcs, target);
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors
+                .into_iter()
+                .map(|message| ObjectCompileError::UnsupportedTarget { target, message })
+                .collect())
+        }
+    }
+
     fn pipeline(&self, options: &BackendOptions) -> Pipeline {
         match options.opt_level {
             OptLevel::O0 => Pipeline::none(),
@@ -207,7 +236,6 @@ impl Backend for EvmCompiler {
     ) -> Result<Self::Artifact, Vec<Self::Error>> {
         let backend = evm_backend_for_module(module, options.opt_level)?
             .with_lowering_record(self.emit_lowering);
-        check_instruction_fork_requirements(module)?;
         let opts = CompileOptions {
             emit_symtab: self.emit_symbol_table,
             emit_observability: self.emit_observability,
@@ -316,11 +344,7 @@ impl OptLevel {
     }
 }
 
-fn evm_backend_for_module(
-    module: &Module,
-    opt_level: OptLevel,
-) -> Result<EvmBackend, Vec<ObjectCompileError>> {
-    let target = module.ctx.triple;
+fn validate_evm_target(target: TargetTriple) -> Result<(), Vec<ObjectCompileError>> {
     let accepted = matches!(
         (target.architecture, target.vendor, target.operating_system),
         (
@@ -335,58 +359,19 @@ fn evm_backend_for_module(
             message: format!("EVM codegen requires evm-ethereum-{MIN_EVM_FORK} or later"),
         }]);
     }
+    Ok(())
+}
 
+fn evm_backend_for_module(
+    module: &Module,
+    opt_level: OptLevel,
+) -> Result<EvmBackend, Vec<ObjectCompileError>> {
+    let target = module.ctx.triple;
+    validate_evm_target(target)?;
     Ok(EvmBackend::new(Evm::new(target))
         .with_late_cleanup_profile(opt_level.late_cleanup_profile())
         .with_stackify_search_profile(opt_level.stackify_search_profile())
         .with_immediate_materialization_mode(opt_level.immediate_materialization_mode()))
-}
-
-/// Reject a module that targets a fork older than an instruction it contains
-/// requires, before any lowering. This is the one place where the fork
-/// requirement of an instruction (`min_evm_version`) is enforced. It runs after
-/// optimization, so an instruction that optimization removed does not count: only
-/// instructions that would be emitted are checked. One error is reported for each
-/// instruction kind in each function.
-fn check_instruction_fork_requirements(module: &Module) -> Result<(), Vec<ObjectCompileError>> {
-    let target = module.ctx.triple;
-    let OperatingSystem::Evm(fork) = target.operating_system else {
-        return Ok(());
-    };
-    let mut errors = Vec::new();
-    for func in module.funcs() {
-        let offenders = module.func_store.view(func, |function| {
-            let is = function.inst_set();
-            let mut offenders: Vec<(&'static str, EvmVersion)> = Vec::new();
-            for inst in function.layout.iter_all_insts() {
-                let data = function.dfg.inst(inst);
-                let required = min_evm_version(is, data);
-                let entry = (data.as_text(), required);
-                if required > fork && !offenders.contains(&entry) {
-                    offenders.push(entry);
-                }
-            }
-            offenders
-        });
-        if offenders.is_empty() {
-            continue;
-        }
-        let name = module.ctx.func_sig(func, |sig| sig.name().to_string());
-        errors.extend(offenders.into_iter().map(|(text, required)| {
-            ObjectCompileError::UnsupportedTarget {
-                target,
-                message: format!(
-                    "`{text}` in function %{name} requires evm-ethereum-{required} or later, \
-                     but the module targets evm-ethereum-{fork}"
-                ),
-            }
-        }));
-    }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors)
-    }
 }
 
 #[cfg(test)]

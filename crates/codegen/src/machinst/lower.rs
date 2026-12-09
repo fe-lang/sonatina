@@ -260,8 +260,8 @@ fn add_section_func(
     worklist: &mut Vec<FuncRef>,
     func: FuncRef,
 ) {
-    if module.ctx.func_linkage(func).has_definition()
-        && module.func_store.contains(func)
+    if module.func_store.contains(func)
+        && module.ctx.func_linkage(func).has_definition()
         && membership.funcs.insert(func)
     {
         worklist.push(func);

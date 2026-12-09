@@ -120,7 +120,7 @@ fn fixtures_store_exactly_the_spills_they_reload() {
                             .func_sig(*func, |sig| sig.linkage().has_definition())
                 })
                 .collect();
-            let prepared = osaka_backend()
+            let prepared = EvmBackend::new(Evm::new(parsed.module.ctx.triple))
                 .with_stackify_reach_depth(reach)
                 .with_stackify_search_profile(profile)
                 .prepare_section(SectionWorkModule::from_roots(
