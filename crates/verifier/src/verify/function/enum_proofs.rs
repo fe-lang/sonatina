@@ -1,11 +1,16 @@
 //! Forward enum verification over guarded references, value snapshots, mutable
 //! objects, and exposure. Local typing and SSA availability are prerequisites.
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::{
+    cell::RefCell,
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    ops::Deref,
+};
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use sonatina_ir::{
     BlockId, Type,
     inst::{control_flow, data, downcast},
+    module::ModuleCtx,
     types::CompoundType,
 };
 
@@ -25,6 +30,87 @@ mod value_state;
 mod view_index;
 mod views;
 
+/// The module, with facts about the types of cells that no value state
+/// stores, computed once per type.
+pub(super) struct Ctx<'a> {
+    module: &'a ModuleCtx,
+    types: RefCell<FxHashMap<Type, TypeFacts>>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct TypeFacts {
+    reference: bool,
+    data: bool,
+}
+
+impl Deref for Ctx<'_> {
+    type Target = ModuleCtx;
+
+    fn deref(&self) -> &ModuleCtx {
+        self.module
+    }
+}
+
+impl<'a> Ctx<'a> {
+    pub fn new(module: &'a ModuleCtx) -> Self {
+        Self {
+            module,
+            types: RefCell::default(),
+        }
+    }
+
+    fn facts(&self, ty: Type) -> TypeFacts {
+        if let Some(&facts) = self.types.borrow().get(&ty) {
+            return facts;
+        }
+        let (mut facts, fields) = match ty.resolve_compound(self.module) {
+            Some(CompoundType::Struct(record)) => (TypeFacts::default(), record.fields),
+            Some(CompoundType::Array { elem, len }) => (
+                TypeFacts::default(),
+                if len == 0 { vec![] } else { vec![elem] },
+            ),
+            // The tag is a cell of its own.
+            Some(CompoundType::Enum(enumeration)) => (
+                TypeFacts {
+                    reference: false,
+                    data: true,
+                },
+                enumeration
+                    .variants
+                    .into_iter()
+                    .flat_map(|variant| variant.fields)
+                    .collect(),
+            ),
+            compound => (
+                TypeFacts {
+                    reference: matches!(compound, Some(CompoundType::ObjRef(_))),
+                    data: true,
+                },
+                vec![],
+            ),
+        };
+        for field in fields {
+            let field = self.facts(field);
+            facts.reference |= field.reference;
+            facts.data |= field.data;
+        }
+        self.types.borrow_mut().insert(ty, facts);
+        facts
+    }
+
+    /// Whether a value of `ty` can hold an object reference: as itself, or in
+    /// a field, an element or a payload of any variant.
+    pub fn holds_reference(&self, ty: Type) -> bool {
+        self.facts(ty).reference
+    }
+
+    /// Whether a value of `ty` has a cell that can be uninitialized. An empty
+    /// struct or array has none.
+    pub fn holds_data(&self, ty: Type) -> bool {
+        self.facts(ty).data
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Proof {
     NoLocalEnumObligation,
@@ -32,28 +118,22 @@ enum Proof {
     Unproved(&'static str),
 }
 
-fn read(
-    state: &State,
-    verifier: &FunctionVerifier<'_>,
-    refs: &References,
-    ty: Type,
-    tag_only: bool,
-) -> Proof {
+fn read(state: &State, ctx: &Ctx, refs: &References, ty: Type, tag_only: bool) -> Proof {
     if refs.unknown || refs.views.is_empty() {
         Proof::Unproved("unknown local reference provenance")
     } else if refs.views.iter().all(|view| view.guards.is_empty()) {
         Proof::NoLocalEnumObligation
-    } else if !state.guards_hold(verifier.ctx, refs) {
+    } else if !state.guards_hold(ctx, refs) {
         Proof::Unproved("an ancestor enum variant is not proven active")
     } else {
         let initialized = |value: &ValueState| {
             if tag_only {
                 value.tag_initialized
             } else {
-                value.readable(verifier.ctx)
+                value.readable(ctx)
             }
         };
-        let value = state.contents(verifier.ctx, refs, ty);
+        let value = state.contents(ctx, refs, ty);
         let mut guarded = refs.clone();
         guarded.views.retain(|view| {
             !view.guards.is_empty() && !view.guards.iter().any(|guard| guard.assumed)
@@ -65,7 +145,7 @@ fn read(
         // other guarded candidates demand a subtree proof.
         if guarded.views.is_empty()
             || initialized(&value)
-            || initialized(&state.contents(verifier.ctx, &guarded, ty))
+            || initialized(&state.contents(ctx, &guarded, ty))
         {
             Proof::Proven
         } else {
@@ -124,13 +204,14 @@ pub(super) fn verify(verifier: &mut FunctionVerifier<'_>) {
             verifier.enum_index_bindings.insert(*extract.idx());
         }
     }
-    let mut entries = solve(verifier);
+    let ctx = &Ctx::new(verifier.ctx);
+    let mut entries = solve(verifier, ctx);
     for block in verifier.block_order.clone() {
         let Some(mut state) = entries.remove(&block) else {
             continue;
         };
         for inst in verifier.block_to_insts[&block].clone() {
-            let (reason, stop) = match transfer::instruction(verifier, &mut state, inst) {
+            let (reason, stop) = match transfer::instruction(verifier, ctx, &mut state, inst) {
                 Outcome::Continue(Proof::Unproved(reason)) => (Some(reason), false),
                 Outcome::Continue(_) => (None, false),
                 Outcome::Stop(reason) => (reason, true),
@@ -149,14 +230,14 @@ pub(super) fn verify(verifier: &mut FunctionVerifier<'_>) {
     }
 }
 
-fn solve(verifier: &FunctionVerifier<'_>) -> BTreeMap<BlockId, State> {
+fn solve(verifier: &FunctionVerifier<'_>, ctx: &Ctx) -> BTreeMap<BlockId, State> {
     let cfg = &verifier.analysis_cfg;
     let mut entries = BTreeMap::new();
     let mut pending = VecDeque::new();
     let mut queued = BTreeSet::new();
     for &block in &cfg.blocks {
         if cfg.entries.contains(&block) {
-            let mut boundary = State::boundary(verifier);
+            let mut boundary = State::boundary(verifier, ctx);
             // A virtual entry has no predecessor from which a phi can import
             // facts. This is reachable unknown state, distinct from NoFlow.
             phis(verifier, &mut boundary, None, block);
@@ -169,7 +250,7 @@ fn solve(verifier: &FunctionVerifier<'_>) -> BTreeMap<BlockId, State> {
         queued.remove(&block);
         let mut state = entries[&block].clone();
         for &inst in &verifier.block_to_insts[&block] {
-            if !transfer::instruction(verifier, &mut state, inst).continues() {
+            if !transfer::instruction(verifier, ctx, &mut state, inst).continues() {
                 continue 'worklist;
             }
         }
@@ -182,14 +263,14 @@ fn solve(verifier: &FunctionVerifier<'_>) -> BTreeMap<BlockId, State> {
             } else {
                 state.clone()
             };
-            let Some(mut edge) = edge(verifier, exit.expect("block exit state"), block, succ)
+            let Some(mut edge) = edge(verifier, ctx, exit.expect("block exit state"), block, succ)
             else {
                 continue;
             };
             phis(verifier, &mut edge, Some(block), succ);
             let next = match entries.get(&succ) {
                 Some(old) => {
-                    let next = old.join(verifier.ctx, &edge);
+                    let next = old.join(ctx, &edge);
                     if *old == next {
                         continue;
                     }
@@ -218,7 +299,10 @@ fn phis(verifier: &FunctionVerifier<'_>, state: &mut State, pred: Option<BlockId
         let ty = verifier.func.dfg.value_ty(id);
         let source =
             pred.and_then(|pred| phi.args().iter().find(|(_, b)| *b == pred).map(|(v, _)| *v));
-        let value = source.map_or_else(|| ValueState::new(ty, false), |v| state.value(verifier, v));
+        let value = source.map_or_else(
+            || ValueState::new(ty, false).read(ctx),
+            |v| state.value(verifier, v),
+        );
         let fact = verifier
             .objref_ty(ty)
             .map(|elem| state.fact(ctx, &value.references, elem));
@@ -305,6 +389,7 @@ fn phis(verifier: &FunctionVerifier<'_>, state: &mut State, pred: Option<BlockId
 
 fn edge(
     verifier: &FunctionVerifier<'_>,
+    ctx: &Ctx,
     mut next: State,
     pred: BlockId,
     succ: BlockId,
@@ -372,15 +457,12 @@ fn edge(
     if tags.is_empty() {
         return None;
     }
-    let refine = |value: &mut ValueState| {
-        value.tags = Some(tags.clone());
-        value.tag_initialized = true;
-    };
+    let narrow = |value: &mut ValueState| value.narrow(tags.clone());
     if let Some(refs) = &refs {
-        next.write(verifier.ctx, refs, value.ty, true, refine);
+        next.write(ctx, refs, value.ty, true, narrow);
     } else if let Some((id, _)) = immutable {
         let mut value = value;
-        refine(&mut value);
+        narrow(&mut value);
         next.values.insert(id, value);
     }
     Some(next)

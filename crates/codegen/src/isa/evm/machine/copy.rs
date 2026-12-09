@@ -222,7 +222,7 @@ mod tests {
             ),
         ] {
             let source = format!(
-                "target = \"evm-ethereum-osaka\"\nfunc public %entry(v0.i256, v1.i256) -> i256 {{\nblock0:\n{body}\nreturn v5;\n}}"
+                "target = \"evm-ethereum-osaka\"\nevm_fixed_memory_limit = 0x400\nfunc public %entry(v0.i256, v1.i256) -> i256 {{\nblock0:\n{body}\nreturn v5;\n}}"
             );
             let module = parse_module(&source).unwrap().module;
             let func_ref = module.funcs()[0];

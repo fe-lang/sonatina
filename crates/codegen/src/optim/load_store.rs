@@ -29,6 +29,20 @@ use crate::analysis::memory_access::{
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct AvailState {
     exact: ExactAvailState,
+    /// Storage keys whose fact may come from a load on some path. A write of
+    /// such a fact is not redundant: see `store_is_removable`. A key matters
+    /// only while `exact` holds its fact, and a meet keeps no other.
+    loaded: FxHashSet<TrackedLocKey>,
+}
+
+/// The exits a block reaches. Writes to memory are visible only at an exit
+/// that commits. A storage write is observable at every exit: in a static call
+/// it fails the execution, which a revert, a stop or a return does not.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ExitReach {
+    committing: bool,
+    /// An exit, or a call that may end the execution, is reachable.
+    any: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -460,7 +474,7 @@ impl LoadStoreSolver {
         objects: &RawObjectAccesses,
     ) -> bool {
         let reachable = cfg.reachable_blocks();
-        let committing_exit_reachable = blocks_reaching_committing_exit(func, cfg, &reachable);
+        let exit_reach = block_exit_reach(func, cfg, &reachable);
         let order: Vec<_> = cfg.post_order().collect();
         func.rebuild_users();
         analysis.clear();
@@ -484,7 +498,7 @@ impl LoadStoreSolver {
                     cfg.succs_of(block)
                         .copied()
                         .filter(|succ| reachable[*succ])
-                        .map(|succ| (in_states[succ].clone(), committing_exit_reachable[succ])),
+                        .map(|succ| (in_states[succ].clone(), exit_reach[succ])),
                 );
                 if out_state != out_states[block] {
                     out_states[block] = out_state.clone();
@@ -502,7 +516,7 @@ impl LoadStoreSolver {
                         inst,
                         analysis,
                         &mut live,
-                        committing_exit_reachable[block],
+                        exit_reach[block],
                         &facts,
                         false,
                     );
@@ -532,7 +546,7 @@ impl LoadStoreSolver {
                     inst,
                     analysis,
                     &mut live,
-                    committing_exit_reachable[block],
+                    exit_reach[block],
                     &facts,
                     true,
                 ) {
@@ -556,36 +570,63 @@ fn meet_forward(states: impl Iterator<Item = AvailState>) -> AvailState {
             .iter()
             .all(|state| state.exact.get(loc).copied() == Some(*value))
     });
+    out.loaded = states
+        .iter()
+        .flat_map(|state| &state.loaded)
+        .filter(|key| out.exact.get(key).is_some())
+        .cloned()
+        .collect();
     out
 }
 
-fn meet_live(states: impl Iterator<Item = (LiveState, bool)>) -> LiveState {
+fn meet_live(states: impl Iterator<Item = (LiveState, ExitReach)>) -> LiveState {
     let mut out = LiveState::default();
     let mut exit_states = Vec::new();
 
-    for (state, committing_exit_reachable) in states {
+    for (state, reach) in states {
         out.whole_space_live.union_with(&state.whole_space_live);
         out.escaped_live.union_with(&state.escaped_live);
         out.exact_live.extend(state.exact_live.into_iter());
         out.range_live.extend(state.range_live);
-        if committing_exit_reachable {
-            exit_states.push((state.exit_live, state.exit_ranges));
-        }
+        exit_states.push((state.exit_live, state.exit_ranges, reach));
     }
 
-    let Some((mut exit_live, mut exit_ranges)) = exit_states.first().cloned() else {
-        return out;
+    // Writes to memory are overwritten before every committing exit, writes to
+    // storage before every exit.
+    let committing: Vec<_> = exit_states
+        .iter()
+        .filter(|(.., reach)| reach.committing)
+        .collect();
+    let any: Vec<_> = exit_states.iter().filter(|(.., reach)| reach.any).collect();
+    let meet_exit_live = |states: &[&(ExactLiveSet, FxHashSet<LinearRangeKey>, ExitReach)],
+                          storage: bool| {
+        let mut meet = states
+            .first()
+            .map(|state| state.0.clone())
+            .unwrap_or_default();
+        meet.retain(|key| {
+            is_storage_key(key) == storage && states[1..].iter().all(|state| state.0.contains(key))
+        });
+        meet
     };
-    exit_live.retain(|key| exit_states[1..].iter().all(|(live, _)| live.contains(key)));
-    exit_ranges.retain(|range| {
-        exit_states[1..]
-            .iter()
-            .all(|(_, ranges)| ranges.contains(range))
-    });
-    out.exit_live = exit_live;
-    out.exit_ranges = exit_ranges;
+    out.exit_live = meet_exit_live(&committing, false);
+    out.exit_live.extend(meet_exit_live(&any, true).into_iter());
+    if let Some((_, exit_ranges, _)) = committing.first() {
+        let mut exit_ranges = exit_ranges.clone();
+        exit_ranges.retain(|range| {
+            committing[1..]
+                .iter()
+                .all(|(_, ranges, _)| ranges.contains(range))
+        });
+        out.exit_ranges = exit_ranges;
+    }
 
     out
+}
+
+/// Whether `key` names a storage or transient storage slot.
+fn is_storage_key(key: &TrackedLocKey) -> bool {
+    matches!(key, TrackedLocKey::Keyed(_))
 }
 
 fn collect_alloca_visibility(
@@ -759,6 +800,9 @@ fn transfer_forward(
             .dfg
             .inst_result(inst)
             .expect("forwardable reads must produce a result");
+        if is_storage_key(&key) {
+            state.loaded.insert(key.clone());
+        }
         state.exact.insert(key, result);
     }
 
@@ -791,11 +835,15 @@ fn transfer_forward(
             continue;
         };
 
-        if state.exact.get(&key) == Some(&stored_value) && store_is_removable(func, inst) {
+        if state.exact.get(&key) == Some(&stored_value)
+            && !state.loaded.contains(&key)
+            && store_is_removable(func, inst)
+        {
             return remove_store(func, inst, analysis, rewrite);
         }
 
         kill_aliasing_key(state, analysis, &key);
+        state.loaded.remove(&key);
         state.exact.insert(key, stored_value);
     }
 
@@ -807,13 +855,19 @@ fn transfer_backward(
     inst: InstId,
     analysis: &mut MemoryAccessAnalysis,
     live: &mut LiveState,
-    committing_exit_reachable: bool,
+    reach: ExitReach,
     facts: &BackwardFacts,
     rewrite: bool,
 ) -> bool {
     // The fixed point does not mutate IR, and backward rewriting only removes
     // stores. Neither can delete the values or allocation roots in live keys.
     let effects = memory_effects(func, inst, facts.objects);
+
+    // A call that may end the execution observes every storage write before
+    // it, as an exit does: none is overwritten before it.
+    if call_may_end_execution(func, inst) {
+        live.exit_live.retain(|key| !is_storage_key(key));
+    }
 
     // Before an `evm_malloc` runs, its keys name an earlier object, such as
     // the previous loop iteration's, which writes after it do not overwrite.
@@ -850,7 +904,12 @@ fn transfer_backward(
                     );
                     let has_exact_live = has_may_alias_live(&live.exact_live, &key, analysis);
                     let has_range_live = has_may_alias_live_range(&live.range_live, &key, analysis);
-                    let live_at_exit = committing_exit_reachable
+                    let reaches_exit = if is_storage_key(&key) {
+                        reach.any
+                    } else {
+                        reach.committing
+                    };
+                    let live_at_exit = reaches_exit
                         && write_visible_at_committing_exit(func, key.space(), base)
                         && !has_must_alias_live(&live.exit_live, &key, analysis)
                         && !matches!(&key, TrackedLocKey::Linear(key)
@@ -876,7 +935,7 @@ fn transfer_backward(
                     && let Some(range) = analysis.trackable_linear_range(func, access)
                 {
                     let interval = range.absolute_interval();
-                    let live_at_exit = committing_exit_reachable
+                    let live_at_exit = reach.committing
                         && write_visible_at_committing_exit(func, range.space, Some(&range.base))
                         && !exit_live_covers(live, &range, analysis);
                     let dead = !live_at_exit
@@ -1155,6 +1214,12 @@ fn forwardable_read_key(
         .and_then(|access| analysis.trackable_exact_loc(func, access))
 }
 
+/// Whether `inst` may be removed when it is dead or writes the value already
+/// there. A storage write (`evm_sstore`, `evm_tstore`) halts a static call
+/// exceptionally, whatever it writes, so the program without it must halt the
+/// same way: a dead one is removed only if an overwrite follows on every path
+/// to every exit and to every call that may end the execution (`ExitReach`),
+/// and a redundant one only against a store, not a load (`AvailState::loaded`).
 fn store_is_removable(func: &Function, inst: InstId) -> bool {
     let inst_data = func.dfg.inst(inst);
     let is = func.inst_set();
@@ -1181,35 +1246,90 @@ fn remove_store(
     rewrite
 }
 
-fn blocks_reaching_committing_exit(
+/// The exits each reachable block reaches.
+fn block_exit_reach(
     func: &Function,
     cfg: &ControlFlowGraph,
     reachable: &SecondaryMap<sonatina_ir::BlockId, bool>,
+) -> SecondaryMap<sonatina_ir::BlockId, ExitReach> {
+    let committing = blocks_reaching(
+        cfg,
+        reachable,
+        cfg.exits
+            .iter()
+            .copied()
+            .filter(|&exit| reachable[exit] && exit_commits_visible_writes(func, exit)),
+    );
+    let any = blocks_reaching(
+        cfg,
+        reachable,
+        func.layout
+            .iter_block()
+            .filter(|&block| reachable[block] && block_may_end_execution(func, block)),
+    );
+
+    let mut reach = SecondaryMap::new();
+    for block in func.layout.iter_block() {
+        reach[block] = ExitReach {
+            committing: committing[block],
+            any: any[block],
+        };
+    }
+    reach
+}
+
+/// The reachable blocks from which a block of `seeds` is reachable.
+fn blocks_reaching(
+    cfg: &ControlFlowGraph,
+    reachable: &SecondaryMap<sonatina_ir::BlockId, bool>,
+    seeds: impl Iterator<Item = sonatina_ir::BlockId>,
 ) -> SecondaryMap<sonatina_ir::BlockId, bool> {
-    let mut reaches_commit = SecondaryMap::new();
+    let mut reaches = SecondaryMap::new();
     let mut worklist = Vec::new();
 
-    for &exit in &cfg.exits {
-        if !reachable[exit] || !exit_commits_visible_writes(func, exit) {
-            continue;
-        }
-
-        reaches_commit[exit] = true;
-        worklist.push(exit);
+    for seed in seeds {
+        reaches[seed] = true;
+        worklist.push(seed);
     }
 
     while let Some(block) = worklist.pop() {
         for pred in cfg.preds_of(block).copied().filter(|pred| reachable[*pred]) {
-            if reaches_commit[pred] {
+            if reaches[pred] {
                 continue;
             }
 
-            reaches_commit[pred] = true;
+            reaches[pred] = true;
             worklist.push(pred);
         }
     }
 
-    reaches_commit
+    reaches
+}
+
+/// Whether `block` ends in an exit that is not `unreachable`, or calls a
+/// function that may end the execution.
+fn block_may_end_execution(func: &Function, block: sonatina_ir::BlockId) -> bool {
+    let ends_in_exit = func.layout.last_inst_of(block).is_some_and(|term| {
+        func.dfg.is_exit(term)
+            && <&control_flow::Unreachable as InstDowncast>::downcast(
+                func.inst_set(),
+                func.dfg.inst(term),
+            )
+            .is_none()
+    });
+    ends_in_exit
+        || func
+            .layout
+            .iter_inst(block)
+            .any(|inst| call_may_end_execution(func, inst))
+}
+
+/// Whether `inst` calls a function that may end the execution, by a revert, a
+/// stop, an invalid instruction or a loop, as one that does not return does.
+fn call_may_end_execution(func: &Function, inst: InstId) -> bool {
+    func.dfg
+        .call_info(inst)
+        .is_some_and(|call| !func.ctx().func_effects(call.callee()).always_returns())
 }
 
 fn exit_commits_visible_writes(func: &Function, block: sonatina_ir::BlockId) -> bool {
@@ -1271,6 +1391,8 @@ fn remove_inst(func: &mut Function, inst: InstId) {
 
 #[cfg(test)]
 mod tests {
+    use std::iter;
+
     use super::*;
     use sonatina_ir::{
         Type,
@@ -1442,5 +1564,236 @@ block0:
         ));
         assert!(builder.func.layout.is_inst_inserted(live_inst));
         assert_eq!(state.exact.get(&key), Some(&live_load));
+    }
+
+    /// `%f` writes slot 0 and branches: one arm overwrites the slot and stops, the
+    /// other ends with `exit`.
+    fn write_then_branch(write: &str, exit: &str) -> String {
+        solve(&format!(
+            r#"
+func public %f(v0.i256, v1.i1) {{
+block0:
+    {write} 0.i256 v0;
+    br v1 block1 block2;
+
+block1:
+    {write} 0.i256 1.i256;
+    evm_stop;
+
+block2:
+    {exit};
+}}
+"#
+        ))
+    }
+
+    #[test]
+    fn keeps_a_storage_write_before_a_committing_path() {
+        let dumped = write_then_branch("evm_sstore", "evm_stop");
+        assert_eq!(dumped.matches("evm_sstore").count(), 2, "{dumped}");
+    }
+
+    #[test]
+    fn keeps_a_storage_write_before_a_revert_path() {
+        let dumped = write_then_branch("evm_sstore", "evm_revert 0.i256 0.i256");
+        assert_eq!(dumped.matches("evm_sstore").count(), 2, "{dumped}");
+    }
+
+    #[test]
+    fn keeps_a_transient_write_before_a_revert_path() {
+        let dumped = write_then_branch("evm_tstore", "evm_revert 0.i256 0.i256");
+        assert_eq!(dumped.matches("evm_tstore").count(), 2, "{dumped}");
+    }
+
+    #[test]
+    fn keeps_a_storage_write_before_an_invalid_path() {
+        let dumped = write_then_branch("evm_sstore", "evm_invalid");
+        assert_eq!(dumped.matches("evm_sstore").count(), 2, "{dumped}");
+    }
+
+    /// Runs the solver on `%f` of `body`, a function and a callee `%g`, after the
+    /// module's function effects are known, and dumps it.
+    fn solve_with_effects(body: &str) -> String {
+        let module = crate::test_support::parse_test_module(&format!(
+            "target = \"evm-ethereum-osaka\"\n{body}"
+        ));
+        crate::analysis::func_behavior::analyze_module(&module);
+        let func_ref = crate::test_support::lookup_func(&module, "f");
+        module.func_store.modify(func_ref, |func| {
+            let mut cfg = ControlFlowGraph::new();
+            cfg.compute(func);
+            LoadStoreSolver::new().run(func, &mut cfg);
+        });
+        crate::test_support::dump_func(&module, func_ref)
+    }
+
+    /// `%f` writes slot 0, calls `%g` and overwrites the slot.
+    fn write_call_write(callee: &str) -> String {
+        solve_with_effects(&format!(
+            r#"
+func private %g(v0.i1) {{
+{callee}
+}}
+
+func public %f(v0.i256, v1.i1) {{
+block0:
+    evm_sstore 0.i256 v0;
+    call %g v1;
+    evm_sstore 0.i256 1.i256;
+    evm_stop;
+}}
+"#
+        ))
+    }
+
+    #[test]
+    fn keeps_a_storage_write_before_a_call_that_may_revert() {
+        let dumped = write_call_write(
+            "block0:\n    br v0 block1 block2;\n\nblock1:\n    evm_revert 0.i256 0.i256;\n\nblock2:\n    return;",
+        );
+        assert_eq!(dumped.matches("evm_sstore").count(), 2, "{dumped}");
+    }
+
+    #[test]
+    fn keeps_a_storage_write_before_a_call_that_may_stop() {
+        let dumped = write_call_write(
+            "block0:\n    br v0 block1 block2;\n\nblock1:\n    evm_stop;\n\nblock2:\n    return;",
+        );
+        assert_eq!(dumped.matches("evm_sstore").count(), 2, "{dumped}");
+    }
+
+    #[test]
+    fn removes_a_storage_write_before_a_call_that_always_returns() {
+        let dumped = write_call_write("block0:\n    return;");
+        assert_eq!(dumped.matches("evm_sstore").count(), 1, "{dumped}");
+    }
+
+    #[test]
+    fn keeps_a_write_of_the_value_just_loaded() {
+        for (load, store) in [("evm_sload", "evm_sstore"), ("evm_tload", "evm_tstore")] {
+            let dumped = solve(&format!(
+                "func public %f() {{\nblock0:\n    v0.i256 = {load} 0.i256;\n    {store} 0.i256 v0;\n    evm_stop;\n}}"
+            ));
+            assert!(dumped.contains(store), "{dumped}");
+        }
+    }
+
+    #[test]
+    fn keeps_a_write_of_the_value_loaded_before_a_branch() {
+        let dumped = solve(
+            "func public %f(v1.i1) {\nblock0:\n    v0.i256 = evm_sload 0.i256;\n    br v1 block1 block2;\n\nblock1:\n    evm_sstore 0.i256 v0;\n    evm_stop;\n\nblock2:\n    evm_stop;\n}",
+        );
+        assert!(dumped.contains("evm_sstore"), "{dumped}");
+    }
+
+    /// At `block3` the fact for slot 0 comes from the write in `block1` on one
+    /// path and from the load on the other, where the write in `block3` is the
+    /// first: it stays.
+    #[test]
+    fn keeps_a_write_of_a_value_loaded_on_one_path() {
+        let dumped = solve(
+            "func public %f(v1.i1) {\nblock0:\n    v0.i256 = evm_sload 0.i256;\n    br v1 block1 block2;\n\nblock1:\n    evm_sstore 0.i256 v0;\n    jump block3;\n\nblock2:\n    jump block3;\n\nblock3:\n    evm_sstore 0.i256 v0;\n    evm_stop;\n}",
+        );
+        let join = dumped.find("block3:").expect("block3 should stay");
+        assert!(dumped[join..].contains("evm_sstore"), "{dumped}");
+    }
+
+    /// `%f` is a chain of blocks that each load their own storage slot and call
+    /// `%g`, which writes storage and kills the fact. The forward solver keeps
+    /// the entry and exit state of every block; in a chain the entry state is
+    /// the meet of the one predecessor's exit state. A killed fact keeps no
+    /// provenance across that meet, so the states hold one entry per block, not
+    /// one per earlier block.
+    #[test]
+    fn loaded_keys_do_not_outlive_their_facts() {
+        const BLOCKS: usize = 32;
+        let chain: String = (0..BLOCKS)
+            .map(|i| {
+                format!(
+                    "block{i}:\n    v{i}.i256 = evm_sload {i}.i256;\n    call %g;\n    jump block{};\n\n",
+                    i + 1
+                )
+            })
+            .collect();
+        let module = crate::test_support::parse_test_module(&format!(
+            "target = \"evm-ethereum-osaka\"\nfunc private %g() {{\nblock0:\n    evm_sstore 0.i256 1.i256;\n    return;\n}}\n\nfunc public %f() {{\n{chain}block{BLOCKS}:\n    evm_stop;\n}}"
+        ));
+        crate::analysis::func_behavior::analyze_module(&module);
+        let func_ref = crate::test_support::lookup_func(&module, "f");
+        module.func_store.modify(func_ref, |func| {
+            let mut analysis = MemoryAccessAnalysis::new();
+            let objects = RawObjectAccesses::default();
+            let mut state = AvailState::default();
+            let mut retained = 0;
+            let blocks: Vec<_> = func.layout.iter_block().collect();
+            for block in blocks {
+                state = meet_forward(iter::once(state));
+                retained += state.loaded.len();
+                let insts: Vec<_> = func.layout.iter_inst(block).collect();
+                for inst in insts {
+                    transfer_forward(func, inst, &mut analysis, &objects, &mut state, false);
+                }
+                retained += state.loaded.len();
+            }
+            assert!(retained <= BLOCKS, "{retained} provenance entries");
+        });
+    }
+
+    #[test]
+    fn removes_a_storage_write_overwritten_in_its_block() {
+        for store in ["evm_sstore", "evm_tstore"] {
+            let dumped = solve(&format!(
+                "func public %f(v0.i256) {{\nblock0:\n    {store} 0.i256 v0;\n    {store} 0.i256 1.i256;\n    evm_stop;\n}}"
+            ));
+            assert_eq!(dumped.matches(store).count(), 1, "{dumped}");
+            assert!(
+                dumped.contains(&format!("{store} 0.i256 1.i256")),
+                "{dumped}"
+            );
+        }
+    }
+
+    #[test]
+    fn removes_a_storage_write_overwritten_after_a_straight_line_edge() {
+        let dumped = solve(
+            "func public %f(v0.i256) {\nblock0:\n    evm_sstore 0.i256 v0;\n    jump block1;\n\nblock1:\n    evm_sstore 0.i256 1.i256;\n    evm_stop;\n}",
+        );
+        assert_eq!(dumped.matches("evm_sstore").count(), 1, "{dumped}");
+        assert!(dumped.contains("evm_sstore 0.i256 1.i256"), "{dumped}");
+    }
+
+    /// Each arm overwrites the slot, and one of them reverts: the first write fails a
+    /// static call before either.
+    #[test]
+    fn removes_a_storage_write_overwritten_on_every_path_to_an_exit() {
+        let dumped = solve(
+            "func public %f(v0.i256, v1.i1) {\nblock0:\n    evm_sstore 0.i256 v0;\n    br v1 block1 block2;\n\nblock1:\n    evm_sstore 0.i256 1.i256;\n    evm_stop;\n\nblock2:\n    evm_sstore 0.i256 2.i256;\n    evm_revert 0.i256 0.i256;\n}",
+        );
+        assert_eq!(dumped.matches("evm_sstore").count(), 2, "{dumped}");
+        assert!(!dumped.contains("evm_sstore 0.i256 v0"), "{dumped}");
+    }
+
+    /// The write in `block1` repeats the one in `block0`, which stays: `block2` stops
+    /// without overwriting it.
+    #[test]
+    fn removes_a_write_of_the_value_a_store_wrote() {
+        for store in ["evm_sstore", "evm_tstore"] {
+            let dumped = solve(&format!(
+                "func public %f(v0.i256, v1.i1) {{\nblock0:\n    {store} 0.i256 v0;\n    br v1 block1 block2;\n\nblock1:\n    {store} 0.i256 v0;\n    evm_stop;\n\nblock2:\n    evm_stop;\n}}"
+            ));
+            assert_eq!(dumped.matches(store).count(), 1, "{dumped}");
+            assert!(
+                dumped.find(store) < dumped.find("br "),
+                "the write that stays is the first: {dumped}"
+            );
+        }
+    }
+
+    #[test]
+    fn removes_a_memory_write_before_a_revert_path() {
+        let dumped = solve(
+            "func public %f(v0.*i256, v1.i256, v2.i1) {\nblock0:\n    mstore v0 v1 i256;\n    br v2 block1 block2;\n\nblock1:\n    mstore v0 1.i256 i256;\n    evm_stop;\n\nblock2:\n    evm_revert 0.i256 0.i256;\n}",
+        );
+        assert_eq!(dumped.matches("mstore").count(), 1, "{dumped}");
     }
 }

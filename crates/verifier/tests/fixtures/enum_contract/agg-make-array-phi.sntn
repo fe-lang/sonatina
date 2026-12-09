@@ -1,0 +1,33 @@
+target = "evm-ethereum-osaka"
+type @E = enum { #None, #Some(objref<i256>) };
+
+func private %entry(v100.i1, v101.i1) -> i256 {
+block0:
+ v0.objref<i256> = obj.alloc i256;
+ obj.store v0 7.i256;
+ v1.@E = enum.make @E #Some v0;
+ br v100 block1 block2;
+block1:
+ v10.[@E; 2] = agg.make [@E; 2] v1 v1;
+ jump block3;
+block2:
+ v20.objref<[@E; 2]> = obj.alloc [@E; 2];
+ v21.objref<@E> = obj.index v20 0.i8;
+ obj.store v21 v1;
+ v22.objref<@E> = obj.index v20 1.i8;
+ obj.store v22 v1;
+ v23.[@E; 2] = obj.load v20;
+ jump block3;
+block3:
+ v30.[@E; 2] = phi (v10 block1) (v23 block2);
+ v31.@E = extract_value v30 v101;
+ v32.enumtag(@E) = enum.tag v31;
+ br_table v32 (1.enumtag(@E) block4) (0.enumtag(@E) block5);
+block4:
+ enum.assert_variant v31 #Some;
+ v33.objref<i256> = enum.extract v31 #Some 0.i8;
+ v34.i256 = obj.load v33;
+ return v34;
+block5:
+ return 0.i256;
+}

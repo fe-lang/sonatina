@@ -2553,6 +2553,34 @@ const STRAIGHT_BODY: &str = "    block0:
         v7.i256 = zext v6 i256;
         return v7;";
 
+/// A one-block `%at` of 14 instructions, for `LOOP_BODY` and
+/// `STRAIGHT_BODY`: its second call site charges 9 for the copy.
+const MIXED_READ: &str = r#"
+target = "evm-ethereum-london"
+
+func private %at(v0.i256, v1.i256, v2.i256) -> i8 {
+    block0:
+        v3.i256 = add v0 v2;
+        v4.i256 = mul v3 v1;
+        v5.i256 = xor v4 v3;
+        v6.i256 = add v5 v4;
+        v7.i256 = mul v6 v5;
+        v8.i256 = xor v7 v6;
+        v9.i256 = add v8 v7;
+        v10.i256 = mul v9 v8;
+        v11.i256 = xor v10 v9;
+        v12.i256 = add v11 v10;
+        v13.i256 = mul v12 v11;
+        v14.i256 = xor v13 v12;
+        v15.i8 = trunc v14 i8;
+        return v15;
+}
+
+func public %caller(v0.i256, v1.i256, v2.i256) -> i256 {
+BODY
+}
+"#;
+
 #[test]
 fn native_inliner_sizes_multi_limb_casts_as_free() {
     // A six-limb modular doubling as multi-limb arithmetic lowers: each limb
@@ -2787,6 +2815,35 @@ fn full_inliner_credits_call_overhead_per_loop_iteration() {
             inlined,
             "scale {scale}:\n{dumped}"
         );
+    }
+}
+
+#[test]
+fn full_inliner_skips_multi_use_penalty_in_loops() {
+    for (body, skip, inlined) in [
+        (LOOP_BODY, false, false),
+        (LOOP_BODY, true, true),
+        (STRAIGHT_BODY, true, false),
+    ] {
+        let source = MIXED_READ.replace("BODY", body);
+        let mut parsed = sonatina_parser::parse_module(&source)
+            .unwrap_or_else(|errs| panic!("parse failed: {errs:?}"));
+        let module = &mut parsed.module;
+
+        let mut cfg = full_only_inliner_test_config();
+        cfg.inline_threshold = 8;
+        cfg.inline_threshold_cold = 4;
+        cfg.loop_calls_skip_multi_use_penalty = skip;
+        let stats = Inliner::new(cfg).run(module);
+        assert_module_verified(module);
+
+        let dumped = dump_module(module);
+        assert_eq!(
+            !dumped.contains("call %at"),
+            inlined,
+            "skip {skip}:\n{dumped}"
+        );
+        assert_eq!(stats.skipped_cost > 0, !inlined, "skip {skip}:\n{dumped}");
     }
 }
 

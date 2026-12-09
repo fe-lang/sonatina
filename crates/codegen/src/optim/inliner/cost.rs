@@ -335,7 +335,9 @@ pub(super) fn decide_inline(
     if request.callee_call_count > 1 && summary.blocks > 1 {
         score += summary.blocks.saturating_sub(1) as i32 * config.duplicated_block_penalty;
     }
-    if request.callee_call_count > 1 {
+    if request.callee_call_count > 1
+        && !(request.call_in_loop && config.loop_calls_skip_multi_use_penalty)
+    {
         score += summary
             .insts
             .saturating_sub(request.reconstruction_insts)

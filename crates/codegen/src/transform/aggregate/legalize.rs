@@ -2763,16 +2763,17 @@ func private %f(v0.i256) -> i256 {
         let module = parse_test_module(
             r#"
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x200
 
 type @outer = { unit, i256 };
 
 func public %entry() {
     block0:
-        mstore 64.i32 77.i256 i256;
-        v0.@outer = mload 64.i32 @outer;
-        mstore 64.i32 99.i256 i256;
-        mstore 128.i32 v0 @outer;
-        v1.i256 = mload 128.i32 i256;
+        mstore 224.i32 77.i256 i256;
+        v0.@outer = mload 224.i32 @outer;
+        mstore 224.i32 99.i256 i256;
+        mstore 288.i32 v0 @outer;
+        v1.i256 = mload 288.i32 i256;
         mstore 0.i32 v1 i256;
         evm_return 0.i8 32.i8;
 }
@@ -2994,17 +2995,18 @@ object @Contract {
         let module = parse_test_module(
             r#"
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x200
 
 type @inner = { i256, i256 };
 type @outer = { @inner, i256 };
 
 func public %entry() {
     block0:
-        mstore 64.i32 10.i256 i256;
-        mstore 96.i32 20.i256 i256;
-        mstore 128.i32 30.i256 i256;
-        v0.@outer = mload 64.i32 @outer;
-        mstore 96.i32 99.i256 i256;
+        mstore 224.i32 10.i256 i256;
+        mstore 256.i32 20.i256 i256;
+        mstore 288.i32 30.i256 i256;
+        v0.@outer = mload 224.i32 @outer;
+        mstore 256.i32 99.i256 i256;
         v1.@inner = extract_value v0 0.i8;
         v2.i256 = extract_value v1 1.i8;
         mstore 0.i32 v2 i256;
@@ -3075,20 +3077,21 @@ object @Contract {
         let module = parse_test_module(
             r#"
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x200
 
 type @inner = { i256, i256 };
 type @outer = { @inner, i256 };
 
 func public %entry() {
     block0:
-        mstore 64.i32 10.i256 i256;
-        mstore 96.i32 20.i256 i256;
-        mstore 128.i32 30.i256 i256;
-        v0.@outer = mload 64.i32 @outer;
+        mstore 224.i32 10.i256 i256;
+        mstore 256.i32 20.i256 i256;
+        mstore 288.i32 30.i256 i256;
+        v0.@outer = mload 224.i32 @outer;
         v1.@inner = extract_value v0 0.i8;
-        mstore 96.i32 99.i256 i256;
-        mstore 160.i32 v1 @inner;
-        v2.i256 = mload 192.i32 i256;
+        mstore 256.i32 99.i256 i256;
+        mstore 320.i32 v1 @inner;
+        v2.i256 = mload 352.i32 i256;
         mstore 0.i32 v2 i256;
         evm_return 0.i8 32.i8;
 }
@@ -3116,14 +3119,15 @@ object @Contract {
         let module = parse_test_module(
             r#"
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x200
 
 func public %entry() {
     block0:
-        mstore 64.i32 11.i256 i256;
-        mstore 96.i32 22.i256 i256;
-        mstore 128.i32 33.i256 i256;
-        v0.[i256; 3] = mload 64.i32 [i256; 3];
-        mstore 96.i32 99.i256 i256;
+        mstore 224.i32 11.i256 i256;
+        mstore 256.i32 22.i256 i256;
+        mstore 288.i32 33.i256 i256;
+        v0.[i256; 3] = mload 224.i32 [i256; 3];
+        mstore 256.i32 99.i256 i256;
         v1.i256 = extract_value v0 1.i256;
         mstore 0.i32 v1 i256;
         evm_return 0.i8 32.i8;
@@ -3152,18 +3156,19 @@ object @Contract {
         let module = parse_test_module(
             r#"
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x200
 
 type @ret = { [i256; 3], i256 };
 
 func public %entry() {
     block0:
-        mstore 64.i32 11.i256 i256;
-        mstore 96.i32 22.i256 i256;
-        mstore 128.i32 33.i256 i256;
-        mstore 160.i32 44.i256 i256;
-        v0.@ret = mload 64.i32 @ret;
+        mstore 224.i32 11.i256 i256;
+        mstore 256.i32 22.i256 i256;
+        mstore 288.i32 33.i256 i256;
+        mstore 320.i32 44.i256 i256;
+        v0.@ret = mload 224.i32 @ret;
         v1.[i256; 3] = extract_value v0 0.i8;
-        mstore 96.i32 99.i256 i256;
+        mstore 256.i32 99.i256 i256;
         v2.i256 = extract_value v1 1.i256;
         mstore 0.i32 v2 i256;
         evm_return 0.i8 32.i8;

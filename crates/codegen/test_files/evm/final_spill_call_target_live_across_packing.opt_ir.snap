@@ -1,9 +1,11 @@
 ---
 source: crates/codegen/tests/evm.rs
+assertion_line: 2516
 expression: opt_ir_snapshot
 input_file: test_files/evm/final_spill_call_target_live_across_packing.sntn
 ---
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x320
 
 func public %entry() {
     block0:
@@ -58,9 +60,9 @@ func inline(never) private %call_sha_after_packing(v0.i256, v1.i256) -> i256 {
         v26.i256 = add v24 v25;
         mstore 0.i256 1.i256 i256;
         mstore 32.i256 2.i256 i256;
-        mstore 64.i256 0.i256 i256;
-        v27.i256 = evm_static_call v1 v0 0.i256 64.i256 64.i256 32.i256;
-        v28.i256 = mload 64.i256 i256;
+        mstore 768.i256 0.i256 i256;
+        v27.i256 = evm_static_call v1 v0 0.i256 64.i256 768.i256 32.i256;
+        v28.i256 = mload 768.i256 i256;
         v29.i256 = mul v26 v27;
         v30.i256 = add v28 v29;
         return v30;

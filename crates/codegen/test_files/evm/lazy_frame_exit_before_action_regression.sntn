@@ -1,7 +1,11 @@
-#! evm.config: { vcode: true, bytecode_hex: false, stackify_trace: false, evm_trace: false }
+#! evm.config: { vcode: true, bytecode_hex: false, stackify_trace: false, evm_trace: false, stack_reach: 2 }
 #! evm.case: ok
-#!   calldata:
-#!   expect: return u256(9)
+#!   calldata: u256(1) u256(2) u256(3) u256(4)
+#!   expect: return u256(19)
+
+# `%g` keeps four values live across its calls to `%f`, which the backend
+# spills to `%g`'s frame and reloads through the dynamic SP. Each call must
+# leave `%f`'s frame, restoring the SP, before `%g` reloads them.
 
 target = "evm-ethereum-osaka"
 
@@ -31,23 +35,22 @@ block1:
 block2:
     v1.*i256 = alloca i256;
     mstore v1 7.i256 i256;
+    v20.i256 = evm_calldata_load 0.i256;
+    v21.i256 = evm_calldata_load 32.i256;
+    v22.i256 = evm_calldata_load 64.i256;
+    v23.i256 = evm_calldata_load 96.i256;
     v2.i256 = call %f 0.i1;
-    v3.i256 = mload 128.i32 i256;
     v4.i256 = call %f 0.i1;
-    v5.i256 = mload 128.i32 i256;
     v6.i256 = call %g 1.i1;
     v7.i256 = add v2 v4;
     v8.i256 = mload v1 i256;
-    v9.i1 = eq v3 v5;
-    br v9 block3 block4;
-
-block3:
     v10.i256 = add v6 v7;
     v11.i256 = add v10 v8;
-    return v11;
-
-block4:
-    return 0.i256;
+    v24.i256 = add v20 v21;
+    v25.i256 = add v22 v23;
+    v26.i256 = add v24 v25;
+    v27.i256 = add v11 v26;
+    return v27;
 }
 
 func public %entry() {

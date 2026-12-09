@@ -1,9 +1,11 @@
 ---
 source: crates/codegen/tests/evm.rs
+assertion_line: 2516
 expression: opt_ir_snapshot
 input_file: test_files/evm/narrow_typed_loads.sntn
 ---
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x1100
 
 func public %entry() {
     block0:

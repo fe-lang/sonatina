@@ -1,0 +1,31 @@
+target = "evm-ethereum-osaka"
+type @E = enum { #A, #B(i256) };
+type @Holder = { objref<i256> };
+
+func private %ignore() {
+block0:
+ return;
+}
+
+func private %entry(v100.i1) -> i256 {
+block0:
+ v10.objref<@E> = obj.alloc @E;
+ enum.write_variant v10 #B 5.i256;
+ v0.objref<@Holder> = obj.alloc @Holder;
+ v1.objref<objref<i256>> = obj.proj v0 0.i8;
+ br v100 block1 block2;
+block1:
+ jump block5;
+block5:
+ jump block3;
+block2:
+ v20.*@Holder = obj.materialize.stack v0;
+ jump block3;
+block3:
+ call %ignore;
+ v2.objref<i256> = obj.load v1;
+ jump block4;
+block4:
+ v3.i256 = obj.load v2;
+ return v3;
+}

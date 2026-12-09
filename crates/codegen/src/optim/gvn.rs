@@ -1504,8 +1504,9 @@ impl GvnSolver {
     /// The classes, edge facts and dead edges of the solution, of the values
     /// and blocks of `func`, whose dominator tree is `domtree`: the function
     /// solved, or the function edge removal left if `pruned`. A value's
-    /// representative is a member of its class that strictly dominates it,
-    /// and a block whose terminator is a `jump` has no edge facts.
+    /// representative is a member of its class that `func` still defines and
+    /// that strictly dominates it, and a block whose terminator is a `jump`
+    /// has no edge facts.
     fn export(&self, func: &Function, domtree: &DomTree, pruned: bool) -> GvnFacts {
         let layout = &func.layout;
         // Edge removal deletes the phis it leaves trivial.
@@ -1544,19 +1545,22 @@ impl GvnSolver {
             })
             .filter_map(|(inst, value)| {
                 let class = self.value_class(value);
-                let mut members = self
+                let rep = self
                     .classes
                     .get(class)
                     .filter(|_| class != INITIAL_CLASS)?
                     .values
-                    .iter();
-                let rep = members.find_map(|&(_, member)| {
-                    let dominates = func
-                        .dfg
-                        .value_inst(member)
-                        .is_none_or(|rep| strictly_dominates(rep, inst));
-                    (member != value && live(member) && dominates).then_some(member)
-                })?;
+                    .iter()
+                    .map(|&(_, member)| member)
+                    // A phi deleted by edge removal is in no block, so test `live` first.
+                    .find(|&member| {
+                        member != value
+                            && live(member)
+                            && func
+                                .dfg
+                                .value_inst(member)
+                                .is_none_or(|rep| strictly_dominates(rep, inst))
+                    })?;
                 Some((value, operand(rep)?))
             })
             .collect();
@@ -3222,6 +3226,48 @@ func public %f(v0.i256) -> i256 {
                 .all(|&(block, slot, ref lhs, ref rhs)| {
                     block == BlockId(4) && slot < 2 && !names_phi(lhs) && !names_phi(rhs)
                 })
+        );
+    }
+
+    /// The prune deletes `block1` and folds `v3`, left with one incoming
+    /// value, into `v1`, whose class still holds the deleted phi.
+    #[test]
+    fn gvn_rewrite_facts_skip_class_members_the_prune_deleted() {
+        let (parsed, log) = gvn_steps(
+            r#"
+target = "evm-ethereum-osaka"
+
+func public %f(v0.i256) -> i256 {
+    block0:
+        v1.i256 = add v0 1.i256;
+        v2.i256 = sub v0 v0;
+        br v2 block1 block2;
+
+    block1:
+        jump block3;
+
+    block2:
+        jump block3;
+
+    block3:
+        v3.i256 = phi (7.i256 block1) (v1 block2);
+        v4.i256 = mul v3 v1;
+        return v4;
+}
+"#,
+        );
+        let func = parsed.module.funcs()[0];
+        let value = |name| parsed.debug.value(func, name).unwrap();
+        let (sum, phi) = (value("v1"), value("v3"));
+        let [prune, rewrite] = [0, 1].map(|index| {
+            let (.., step) = &log.steps[index];
+            step.as_ref().unwrap().facts.gvn.clone().unwrap().class
+        });
+        assert!(prune.contains(&(phi, GvnOperand::Value(sum))));
+        assert!(
+            rewrite
+                .iter()
+                .all(|&(value, rep)| ![sum, phi].contains(&value) && rep != GvnOperand::Value(phi))
         );
     }
 

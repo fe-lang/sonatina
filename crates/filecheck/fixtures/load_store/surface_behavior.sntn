@@ -275,11 +275,12 @@ func public %keeps_final_sstore_before_noreturn_call_exit() {
         unreachable;
 }
 
-#! Final storage writes are dead before reverting noreturn calls.
-# sameln: func public %removes_final_sstore_before_reverting_noreturn_call_exit() {
-# not:         evm_sstore
-# check:       call %revert_helper;
-func public %removes_final_sstore_before_reverting_noreturn_call_exit() {
+#! Final storage writes are live before reverting noreturn calls: in a static
+#! call the write halts the execution, where the helper reverts.
+# sameln: func public %keeps_final_sstore_before_reverting_noreturn_call_exit() {
+# check:       evm_sstore 1.i256 7.i256;
+# nextln:      call %revert_helper;
+func public %keeps_final_sstore_before_reverting_noreturn_call_exit() {
     block0:
         evm_sstore 1.i256 7.i256;
         call %revert_helper;
@@ -449,11 +450,12 @@ func public %keeps_partially_overwritten_absolute_memory_store_before_revert_pay
         evm_revert 64.i256 32.i256;
 }
 
-#! Storage writes are dead on revert exits.
-# sameln: func public %removes_final_sstore_on_revert_exit() {
-# not:         evm_sstore
-# check:       evm_revert 0.i256 0.i256;
-func public %removes_final_sstore_on_revert_exit() {
+#! Storage writes are live on revert exits: in a static call the write halts the
+#! execution, where the revert does not.
+# sameln: func public %keeps_final_sstore_on_revert_exit() {
+# check:       evm_sstore 1.i256 7.i256;
+# nextln:      evm_revert 0.i256 0.i256;
+func public %keeps_final_sstore_on_revert_exit() {
     block0:
         evm_sstore 1.i256 7.i256;
         evm_revert 0.i256 0.i256;
