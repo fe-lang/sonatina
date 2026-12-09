@@ -43,6 +43,7 @@ struct BuildSectionObservabilityInput<'a, Op> {
     symtab: &'a FxHashMap<SymbolId, SymbolDef>,
     data: &'a SectionDataPlan,
     embeds: &'a [(EmbedSymbol, Vec<u8>)],
+    trailer: &'a [u8],
     section: &'a SectionName,
     section_bytes: u32,
 }
@@ -225,12 +226,16 @@ fn checked_u32(value: usize) -> Result<u32, String> {
         .map_err(|_| "data offset overflow".to_string())
 }
 
+/// Link a section's bytes: its code, then `data`, then `embeds`, then
+/// `trailer`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn link_section(
     backend: &EvmBackend,
     prepared: &EvmPreparedSection,
     object: &ObjectName,
     data: &[(GlobalVariableRef, Vec<u8>)],
     embeds: &[(EmbedSymbol, Vec<u8>)],
+    trailer: &[u8],
     section: &SectionName,
     opts: &CompileOptions,
 ) -> Result<SectionArtifact, LinkSectionError> {
@@ -301,7 +306,7 @@ pub(crate) fn link_section(
 
         let (symtab, section_size) = {
             let _span = trace_span!("sonatina.codegen.link_section.build_symtab").entered();
-            build_section_symtab(&layout, &layout_func_refs, &data_plan, embeds)
+            build_section_symtab(&layout, &layout_func_refs, &data_plan, embeds, trailer)
                 .map_err(LinkSectionError::Link)?
         };
 
@@ -344,6 +349,7 @@ pub(crate) fn link_section(
                 for (_, blob) in embeds {
                     bytes.extend_from_slice(blob);
                 }
+                bytes.extend_from_slice(trailer);
                 bytes
             };
 
@@ -364,6 +370,7 @@ pub(crate) fn link_section(
                         symtab: &symtab,
                         data: &data_plan,
                         embeds,
+                        trailer,
                         section,
                         section_bytes,
                     })
@@ -374,7 +381,7 @@ pub(crate) fn link_section(
             };
 
             let lowering = if opts.emit_lowering {
-                record_section_lowering(prepared, &layout, &symtab)
+                record_section_lowering(prepared, &layout, &symtab, trailer)
             } else {
                 None
             };
@@ -429,6 +436,7 @@ fn build_section_symtab<Op>(
     funcs: &[FuncRef],
     data: &SectionDataPlan,
     embeds: &[(EmbedSymbol, Vec<u8>)],
+    trailer: &[u8],
 ) -> Result<(FxHashMap<SymbolId, SymbolDef>, u32), String> {
     let mut symtab: FxHashMap<SymbolId, SymbolDef> = FxHashMap::default();
     for &func in funcs {
@@ -477,7 +485,10 @@ fn build_section_symtab<Op>(
         symtab.insert(SymbolId::Embed(symbol.clone()), SymbolDef { offset, size });
     }
 
-    let section_size = cursor;
+    let section_size = u32::try_from(trailer.len())
+        .ok()
+        .and_then(|trailer_size| cursor.checked_add(trailer_size))
+        .ok_or_else(|| "trailer size overflow".to_string())?;
     symtab.insert(
         SymbolId::CurrentSection,
         SymbolDef {
@@ -520,6 +531,7 @@ fn build_section_observability<Op>(
         symtab,
         data,
         embeds,
+        trailer,
         section,
         section_bytes,
     } = input;
@@ -539,9 +551,15 @@ fn build_section_observability<Op>(
             .ok_or_else(|| "embed bytes overflow".to_string())?;
     }
 
+    let trailer_bytes: u32 = trailer
+        .len()
+        .try_into()
+        .map_err(|_| "trailer bytes overflow".to_string())?;
+
     let expected_section_bytes = code_bytes
         .checked_add(data_bytes)
         .and_then(|n| n.checked_add(embed_bytes))
+        .and_then(|n| n.checked_add(trailer_bytes))
         .ok_or_else(|| "section byte accounting overflow".to_string())?;
     if expected_section_bytes != section_bytes {
         return Err(format!(
@@ -758,6 +776,7 @@ fn build_section_observability<Op>(
         code_bytes,
         data_bytes,
         embed_bytes,
+        trailer_bytes,
         mapped_code_bytes,
         unmapped_code_bytes,
         unmapped_reason_coverage,

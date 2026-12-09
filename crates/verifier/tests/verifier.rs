@@ -4485,3 +4485,53 @@ fn evm_fixed_memory_limit_must_fit_its_target() {
     let ctx = ModuleCtx::new(&evm).with_evm_fixed_memory_limit(0xffff_ffe0);
     assert!(verify_module(&ModuleBuilder::new(ctx).build(), &cfg).is_ok());
 }
+
+fn trailer_module(runtime_body: &str, directives: &str) -> String {
+    format!(
+        r#"
+target = "evm-ethereum-osaka"
+
+global public const [i8; 4] $meta = [1, 2, 3, 4];
+
+func public %runtime() {{
+    block0:
+{runtime_body}
+        evm_return 0.i256 0.i256;
+}}
+
+object @Contract {{
+  section runtime {{
+    entry %runtime;
+{directives}
+  }}
+}}
+"#
+    )
+}
+
+#[test]
+fn a_trailer_is_verified() {
+    let cfg = VerifierConfig::for_level(VerificationLevel::Full);
+    let report_for = |body: &str, directives: &str| {
+        let parsed = parse_module(&trailer_module(body, directives)).expect("module should parse");
+        verify_module(&parsed.module, &cfg)
+    };
+
+    let report = report_for("", "    trailer $meta;");
+    assert!(report.is_ok(), "expected no verifier errors, got {report}");
+
+    let report = report_for("", "    trailer $meta;\n    trailer $meta;");
+    assert!(
+        has_message(&report, "section has multiple trailer directives"),
+        "{report}"
+    );
+
+    // The trailer's bytes have no address, so code can't address its global.
+    let addressed = "section addresses the global of its trailer";
+    let report = report_for("        v0.i256 = sym_addr $meta;", "    trailer $meta;");
+    assert!(has_message(&report, addressed), "{report}");
+    let report = report_for("        v0.i256 = sym_size $meta;", "    trailer $meta;");
+    assert!(has_message(&report, addressed), "{report}");
+    let report = report_for("", "    trailer $meta;\n    data $meta;");
+    assert!(has_message(&report, addressed), "{report}");
+}

@@ -713,6 +713,19 @@ impl BuildCtx {
                         }
                     },
                     crate::objects::Directive::Embed(embed) => ir::object::Directive::Embed(embed),
+                    crate::objects::Directive::Trailer(name) => {
+                        match mb.lookup_gv(name.0.as_str()) {
+                            Some(gv) => ir::object::Directive::Trailer(gv),
+                            None => {
+                                self.errors.push(Error::Undefined(
+                                    UndefinedKind::Value(name.0.clone()),
+                                    span,
+                                ));
+                                has_error = true;
+                                ir::object::Directive::Trailer(GlobalVariableRef::from_u32(0))
+                            }
+                        }
+                    }
                 };
                 directives.push(lowered);
             }

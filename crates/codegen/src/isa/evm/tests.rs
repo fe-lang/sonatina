@@ -5066,6 +5066,7 @@ object @Contract {
         &ObjectName("Contract".into()),
         &[],
         &[],
+        &[],
         &SectionName("runtime".into()),
         &CompileOptions {
             fixup_policy: PushWidthPolicy::Push4,
@@ -5246,6 +5247,7 @@ block2:
         &backend,
         &prepared,
         &sonatina_ir::object::ObjectName("test".into()),
+        &[],
         &[],
         &[],
         &SectionName("runtime".into()),
