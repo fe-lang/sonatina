@@ -253,3 +253,19 @@ fn generic_compile_passes_optimization_level_to_backend() {
         .unwrap();
     assert_eq!(level, OptLevel::O2);
 }
+
+#[test]
+fn unused_bogota_instruction_is_rejected_at_o2() {
+    let source = runtime_object_source(
+        "evm-ethereum-osaka",
+        "        v0.i256 = evm_tx_param 0.i256;\n        evm_stop;",
+    );
+    let result = EvmCompile::new(parse_test_module(&source))
+        .with_opt_level(OptLevel::O2)
+        .compile();
+    assert!(
+        matches!(result.as_ref().map_err(Vec::as_slice), Err([ObjectCompileError::UnsupportedTarget { message, .. }])
+            if message.contains("evm_tx_param")),
+        "expected the fork diagnostic, got {result:?}"
+    );
+}

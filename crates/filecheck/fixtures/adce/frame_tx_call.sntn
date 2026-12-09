@@ -1,0 +1,16 @@
+target = "evm-ethereum-bogota"
+
+func private %assert_in_frame_tx() {
+    block0:
+        v0.i256 = evm_tx_param 0.i256;
+        return;
+}
+
+#! The helper can halt before returning.
+# check:  call %assert_in_frame_tx;
+# nextln: evm_stop;
+func public %entry() {
+    block0:
+        call %assert_in_frame_tx;
+        evm_stop;
+}
