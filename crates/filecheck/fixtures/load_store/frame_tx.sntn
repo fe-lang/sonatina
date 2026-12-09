@@ -38,3 +38,17 @@ func public %storage_write_before_approve_is_live() {
         # APPROVE_EXECUTION_AND_PAYMENT (3) approves both scopes.
         evm_approve 0.i256 0.i256 3.i256;
 }
+
+#! Zero bytes do not clobber the stored word, but the frame lookup still runs.
+# sameln: func public %zero_length_copy_preserves_memory(v0.i256) -> i256 {
+# check:       evm_frame_data_copy v2 0.i256 0.i256 v0;
+# nextln:      return 7.i256;
+func public %zero_length_copy_preserves_memory(v0.i256) -> i256 {
+    block0:
+        v1.*i256 = alloca i256;
+        v2.i256 = ptr_to_int v1 i256;
+        mstore v1 7.i256 i256;
+        evm_frame_data_copy v2 0.i256 0.i256 v0;
+        v3.i256 = mload v1 i256;
+        return v3;
+}

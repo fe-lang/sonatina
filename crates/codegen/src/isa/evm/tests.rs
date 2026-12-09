@@ -5574,3 +5574,46 @@ fn frame_transaction_instructions_push_operands_top_of_stack_last() {
         }
     }
 }
+
+#[test]
+fn frame_transaction_narrow_results_mask_only_the_full_word() {
+    let source = r#"
+target = "evm-ethereum-bogota"
+
+func public %entry() {
+    block0:
+        v0.i8 = evm_tx_param 8.i256;
+        v1.i256 = zext v0 i256;
+        evm_sstore 0.i256 v1;
+        v2.i8 = evm_has_claim 17.i256 34.i256 51.i256;
+        v3.i256 = zext v2 i256;
+        evm_sstore 1.i256 v3;
+        evm_stop;
+}
+"#;
+    let lowered = lower_single_func(source, "entry", &bogota_backend());
+    let opcodes: Vec<_> = lowered
+        .block_order
+        .iter()
+        .flat_map(|&block| lowered.vcode.block_insns(block))
+        .map(|inst| lowered.vcode.insts[inst])
+        .filter(|op| {
+            matches!(
+                op,
+                OpCode::TXPARAM | OpCode::HASCLAIM | OpCode::AND | OpCode::SSTORE
+            )
+        })
+        .map(|op| op as u8)
+        .collect();
+    assert_eq!(
+        opcodes,
+        [
+            OpCode::TXPARAM,
+            OpCode::AND,
+            OpCode::SSTORE,
+            OpCode::HASCLAIM,
+            OpCode::SSTORE,
+        ]
+        .map(|op| op as u8)
+    );
+}

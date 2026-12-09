@@ -4,6 +4,7 @@ use sonatina_codegen::{
     isa::evm::{EvmBackend, LateCleanupProfile},
     machinst::lower::SectionWorkModule,
     object::{CompileOptions, ObjectCompileError, compile_all_objects, compile_object},
+    optim::Pipeline,
 };
 use sonatina_ir::{Module, isa::evm::Evm};
 use sonatina_parser::parse_module;
@@ -242,5 +243,31 @@ fn evm_backend_requires_matching_targets() {
                 .as_deref(),
             Some(expected.as_str()),
         );
+    }
+}
+
+#[test]
+fn bit_scan_folds_on_osaka_and_later() {
+    let fixture = include_str!("../test_files/evm/msb_search.sntn");
+    for (fork, expected) in [
+        (EvmVersion::Cancun, false),
+        (EvmVersion::Osaka, true),
+        (EvmVersion::Amsterdam, true),
+        (EvmVersion::Bogota, true),
+    ] {
+        let source = fixture.replace("evm-ethereum-osaka", &format!("evm-ethereum-{fork}"));
+        let mut module = parse(&source);
+        Pipeline::speed().run(&mut module);
+        let has_clz = module.funcs().into_iter().any(|func| {
+            module.func_store.view(func, |function| {
+                function.layout.iter_all_insts().any(|inst| {
+                    function
+                        .dfg
+                        .downcast::<&sonatina_ir::inst::logic::Clz>(inst)
+                        .is_some()
+                })
+            })
+        });
+        assert_eq!(has_clz, expected, "whether the MSB search folds on {fork}");
     }
 }
