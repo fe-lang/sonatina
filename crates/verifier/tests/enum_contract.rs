@@ -1501,6 +1501,73 @@ block3:
     assert_eq!(errors(source), ["unknown local reference provenance"]);
 }
 
+// A holder cell that one path stores and the other never writes may still be
+// unwritten after the merge, whichever path reaches it first. The reference
+// loaded from it is unresolved, by a scalar load or by `extract_value` of the
+// loaded holder.
+#[test]
+fn loads_of_possibly_unwritten_cells_stay_unresolved() {
+    for source in [
+        include_str!("fixtures/enum_contract/unwritten-holder-load-left.sntn"),
+        include_str!("fixtures/enum_contract/unwritten-holder-load-right.sntn"),
+    ] {
+        let extracted = source.replace(
+            " v2.objref<i256> = obj.load v11;",
+            " v12.@Holder = obj.load v1;\n v2.objref<i256> = extract_value v12 0.i8;",
+        );
+        assert_ne!(extracted, source);
+        for source in [source, &extracted] {
+            assert_eq!(
+                errors(source),
+                ["unknown local reference provenance"],
+                "{source}"
+            );
+        }
+    }
+}
+
+// `Some(r)` for a reference `r` asserted `#Some`, merged with `None`: the
+// unwritten payload of `None` holds no reference, so under `Some` the merged
+// payload keeps `r`'s assertion, directly or in a field.
+#[test]
+fn payload_merges_keep_asserted_references() {
+    for source in [
+        include_str!("fixtures/enum_contract/asserted-reference-payload-merge.sntn"),
+        include_str!("fixtures/enum_contract/asserted-reference-pair-payload-merge.sntn"),
+    ] {
+        let run = execute(source, 128);
+        assert_eq!(run.invalid_reads(), 0);
+        assert!(run.returned > 0);
+    }
+}
+
+// A holder a call returns may be a published local one. The verifier does not
+// track the returned holder's field and takes it as possibly unwritten, so the
+// reference loaded from it stays unresolved after the merge with the local
+// holder's field. The concrete model reads a `#None` object through it.
+#[test]
+fn call_returned_holder_loads_stay_unresolved() {
+    let source = include_str!("fixtures/enum_contract/call-returned-holder-load.sntn");
+    assert_eq!(execute(source, 128).invalid_reads(), 1);
+    assert_eq!(errors(source), ["unknown local reference provenance"]);
+}
+
+// A loop walks a list that ends in a `#Nil` node. When the branch on `#Cons`,
+// or an assertion of it, narrows the loop's reference, each object it may
+// name keeps its own variants: the `#Nil` node's unwritten `#Cons` payload
+// does not make the next node's reference unresolved or unreadable.
+#[test]
+fn list_walks_narrow_each_candidate_to_its_own_variants() {
+    for source in [
+        include_str!("fixtures/enum_contract/list-walk-assert.sntn"),
+        include_str!("fixtures/enum_contract/list-walk-branch.sntn"),
+    ] {
+        let run = execute(source, 128);
+        assert_eq!(run.invalid_reads(), 0);
+        assert_eq!(run.returned, 1);
+    }
+}
+
 /// The verifier's error messages, which must agree at Standard and Full.
 fn errors(source: &str) -> Vec<String> {
     let parsed = parse_module(source).unwrap();

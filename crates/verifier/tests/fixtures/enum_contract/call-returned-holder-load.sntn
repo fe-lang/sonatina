@@ -1,0 +1,34 @@
+target = "evm-ethereum-osaka"
+type @E = enum { #None, #Some(i256) };
+type @Holder = { objref<@E> };
+
+func private %publish(v0.objref<@Holder>) {
+block0:
+ return;
+}
+
+func private %get() -> objref<@Holder> {
+block0:
+ v1.objref<@Holder> = obj.alloc @Holder;
+ v2.objref<objref<@E>> = obj.proj v1 0.i8;
+ v3.objref<@E> = obj.alloc @E;
+ enum.set_tag v3 #None;
+ obj.store v2 v3;
+ return v1;
+}
+
+func private %entry() -> i256 {
+block0:
+ v0.objref<@Holder> = obj.alloc @Holder;
+ call %publish v0;
+ v10.objref<@Holder> = call %get;
+ v20.objref<@E> = obj.alloc @E;
+ enum.write_variant v20 #Some 5.i256;
+ v21.objref<objref<@E>> = obj.proj v0 0.i8;
+ obj.store v21 v20;
+ v30.objref<objref<@E>> = obj.proj v10 0.i8;
+ v31.objref<@E> = obj.load v30;
+ v32.objref<i256> = enum.proj v31 #Some 0.i8;
+ v33.i256 = obj.load v32;
+ return v33;
+}

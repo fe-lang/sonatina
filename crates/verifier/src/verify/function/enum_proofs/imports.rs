@@ -121,6 +121,9 @@ impl Source<'_> {
             matches!(self, Self::Call(_))
                 || !matches!(ty.resolve_compound(ctx), Some(CompoundType::Enum(_))),
         );
+        // Every cell holds what the source left there, though a raw enum's
+        // reads still need a proof.
+        value.written = true;
         match ty.resolve_compound(ctx) {
             Some(CompoundType::ObjRef(elem)) => {
                 value.references = match self {

@@ -245,18 +245,32 @@ The finite vocabulary is derived from the validated function and its types:
 | Saved tag/object relations | Intersection after substitution of both endpoints. |
 
 Type-shaped initialization uses whole-subtree certificates plus sparse child
-overrides. A certificate establishes readability, not a particular nested tag.
-Each node also records what the reference cells below it that no override
-stores hold, separately from its certificate: null references, as in `zero`,
-unwritten cells, or any reference, ordered so that a join takes the greater.
-Neither an assertion nor a join expands the cells it does not store. A write
-through a reference of unknown provenance leaves every cell of the objects it
-may reach holding any reference, the cells no override stores included.
-What a call or exposure captures follows these contents, never the
-certificate. An unwritten cell holds no reference, even where an assertion
-certifies it readable: that assertion holds on no execution. A scalar load
-stops tracking initialization, so a reference it reads from an unwritten
-cell has unresolved provenance.
+overrides. A certificate establishes readability, not a particular nested tag;
+it keeps the nested tags already known. Each node also records what the
+reference cells below it that no override stores hold, separately from its
+certificate: no reference, as in `zero` or in a cell nothing wrote, or any
+reference, ordered so that a join takes the greater. Neither an assertion nor a
+join expands the cells it does not store. A write through a reference of
+unknown provenance leaves every cell of the objects it may reach holding any
+reference, the cells no override stores included. What a call or exposure
+captures follows these contents, never the certificate. An unwritten cell
+holds no reference, even where an assertion certifies it readable: that
+assertion holds on no execution.
+
+Separately again, each node records whether every path wrote it and the cells
+below it that no override stores. A join keeps the record only if both sides
+have it, so a cell one path writes and another never does stays possibly
+unwritten, whatever the written path put there. Neither an assertion nor a tag
+observation writes a cell, and a tag change or a write into another variant's
+payload leaves the payload possibly unwritten. A payload that no path can hold
+claims no write. A tag observation or assertion through a reference that may
+name several objects narrows each to the variants it can be in, so an object
+that cannot be in the observed variant keeps its own. Whatever reads a cell as
+a value (a scalar `obj.load`, `enum.extract`, `extract_value`) gives a
+reference from a possibly unwritten cell unresolved provenance, alongside the
+references the paths that wrote it put there. An aggregate load keeps the
+record of each cell, so a field taken from it later reads the same.
+
 Partial writes invalidate/refine affected ancestors and rederive completeness.
 At a join of `Some(initialized)` with `None`, both alternatives remain readable;
 the Some payload guarantee is conditional on Some, not discarded because None

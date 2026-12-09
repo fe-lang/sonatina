@@ -138,7 +138,7 @@ pub(super) fn instruction(
             return Outcome::Stop(Some(UNDEFINED_REFERENCE));
         }
         proof = read(state, ctx, &refs, ty, false);
-        let mut value = state.contents(ctx, &refs, ty);
+        let mut value = state.contents(ctx, &refs, ty).read(ctx);
         if !matches!(
             ty.resolve_compound(ctx),
             Some(CompoundType::Struct(_) | CompoundType::Array { .. } | CompoundType::Enum(_))
@@ -147,10 +147,6 @@ pub(super) fn instruction(
             // guarded read was checked above; aggregate copies retain their
             // source subtree facts, including unwritten nested enum payloads.
             value.complete = true;
-            // A reference that no write put in the cell is whatever the memory
-            // held: its provenance is unresolved, not null.
-            let refs = &mut value.references;
-            refs.unknown |= ty.is_obj_ref(ctx) && refs.views.is_empty() && !refs.undefined;
         }
         state.bind(verifier, result, value, None);
     } else if let Some(tag) = downcast::<&data::EnumGetTag>(is, inst) {
@@ -267,7 +263,7 @@ pub(super) fn instruction(
         } else {
             Proof::Proven
         };
-        state.bind(verifier, result.unwrap(), field, None);
+        state.bind(verifier, result.unwrap(), field.read(ctx), None);
     } else if let Some(tag) = downcast::<&data::EnumTag>(is, inst) {
         let result = result.unwrap();
         state.bind(
@@ -320,7 +316,8 @@ pub(super) fn instruction(
     } else if let Some(extract) = downcast::<&data::ExtractValue>(is, inst) {
         let value = state
             .value(verifier, *extract.dest())
-            .child(ctx, index(verifier, *extract.idx()));
+            .child(ctx, index(verifier, *extract.idx()))
+            .read(ctx);
         state.bind(verifier, result.unwrap(), value, None);
     } else if let Some(mat) = downcast::<&data::ObjMaterializeStack>(is, inst) {
         let refs = state.reference(verifier, *mat.object());

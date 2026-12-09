@@ -299,7 +299,10 @@ fn phis(verifier: &FunctionVerifier<'_>, state: &mut State, pred: Option<BlockId
         let ty = verifier.func.dfg.value_ty(id);
         let source =
             pred.and_then(|pred| phi.args().iter().find(|(_, b)| *b == pred).map(|(v, _)| *v));
-        let value = source.map_or_else(|| ValueState::new(ty, false), |v| state.value(verifier, v));
+        let value = source.map_or_else(
+            || ValueState::new(ty, false).read(ctx),
+            |v| state.value(verifier, v),
+        );
         let fact = verifier
             .objref_ty(ty)
             .map(|elem| state.fact(ctx, &value.references, elem));
@@ -454,15 +457,12 @@ fn edge(
     if tags.is_empty() {
         return None;
     }
-    let refine = |value: &mut ValueState| {
-        value.tags = Some(tags.clone());
-        value.tag_initialized = true;
-    };
+    let narrow = |value: &mut ValueState| value.narrow(tags.clone());
     if let Some(refs) = &refs {
-        next.write(ctx, refs, value.ty, true, refine);
+        next.write(ctx, refs, value.ty, true, narrow);
     } else if let Some((id, _)) = immutable {
         let mut value = value;
-        refine(&mut value);
+        narrow(&mut value);
         next.values.insert(id, value);
     }
     Some(next)

@@ -2,6 +2,7 @@
 use std::cell::Cell;
 use std::{
     collections::BTreeSet,
+    mem,
     ops::{Bound, Deref, DerefMut, RangeBounds},
     sync::{
         Arc,
@@ -47,8 +48,12 @@ pub(super) struct ValueStateFacts {
     pub children: RedBlackTreeMapSync<Step, ValueState>,
     /// A reference's provenance.
     pub references: References,
+    /// Whether every path wrote this node, and with it every cell below it
+    /// that no child stores. Independent of `complete`: an assertion certifies
+    /// readability without a write.
+    pub written: bool,
     /// What the reference cells below this node that no child stores hold,
-    /// independent of `complete`.
+    /// independent of `complete` and `written`.
     unstored: Unstored,
 }
 
@@ -56,10 +61,9 @@ pub(super) struct ValueStateFacts {
 /// greater.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Unstored {
-    /// Null references, as in `zero`: the bottom of reference alternatives.
+    /// No reference: null, as in `zero`, or nothing where unwritten. The
+    /// bottom of reference alternatives.
     Null,
-    /// Never written.
-    Unwritten,
     /// Any reference.
     Unknown,
 }
@@ -68,7 +72,6 @@ impl Unstored {
     fn references(self) -> References {
         match self {
             Self::Null => References::undefined(),
-            Self::Unwritten => References::default(),
             Self::Unknown => References::unknown(),
         }
     }
@@ -121,24 +124,27 @@ impl DerefMut for ValueState {
 }
 
 impl ValueState {
+    /// An initialized value, whose reference cells may hold any reference, or
+    /// an unwritten one.
     pub fn new(ty: Type, complete: bool) -> Self {
         Self::without_children(
             ty,
             complete,
+            complete,
             if complete {
                 Unstored::Unknown
             } else {
-                Unstored::Unwritten
+                Unstored::Null
             },
         )
     }
 
     /// The value `zero`, whose reference cells are all null.
     pub fn zero(ty: Type) -> Self {
-        Self::without_children(ty, true, Unstored::Null)
+        Self::without_children(ty, true, true, Unstored::Null)
     }
 
-    fn without_children(ty: Type, complete: bool, unstored: Unstored) -> Self {
+    fn without_children(ty: Type, complete: bool, written: bool, unstored: Unstored) -> Self {
         #[cfg(test)]
         BUILT.with(|built| built.set(built.get() + 1));
         Self(Arc::new(ValueStateData {
@@ -149,6 +155,7 @@ impl ValueState {
                 tags: None,
                 children: RedBlackTreeMapSync::new_sync(),
                 references: unstored.references(),
+                written,
                 unstored,
             },
             subtree_absences: AtomicU8::new(
@@ -247,10 +254,18 @@ impl ValueState {
         }
     }
 
-    /// The cell at `step`, which no child stores: as complete as this node,
-    /// and its reference cells hold what this node's unstored cells hold.
+    /// The cell at `step`, which no child stores: as complete and written as
+    /// this node, except that no path writes a payload of a variant the tag
+    /// rules out, and its reference cells hold what this node's unstored
+    /// cells hold.
     fn implicit(&self, ctx: &ModuleCtx, step: Step) -> Self {
-        Self::without_children(self.child_ty(ctx, step), self.complete, self.unstored)
+        let held = !matches!(step, Step::Payload(v, _) if !self.possible(v));
+        Self::without_children(
+            self.child_ty(ctx, step),
+            self.complete,
+            self.written && held,
+            self.unstored,
+        )
     }
 
     /// Whether a child stores each of an array's `len` cells, which leaves
@@ -306,6 +321,22 @@ impl ValueState {
     pub fn at(&self, ctx: &ModuleCtx, path: &[Step]) -> Self {
         path.iter()
             .fold(self.clone(), |node, &step| node.child(ctx, step))
+    }
+
+    /// The value a read of this cell yields. On a path that may not have
+    /// written a reference cell, the reference is whatever the memory held:
+    /// unresolved, beside the references the other paths wrote, and with
+    /// none of their guarantees. An aggregate keeps its cells' facts until a
+    /// read of each.
+    pub fn read(mut self, ctx: &ModuleCtx) -> Self {
+        if !self.written && self.ty.is_obj_ref(ctx) {
+            self.written = true;
+            self.references = References {
+                views: mem::take(&mut self.references.views),
+                ..References::unknown()
+            };
+        }
+        self
     }
 
     pub fn update(&mut self, ctx: &Ctx, path: &[Step], strong: bool, write: &impl Fn(&mut Self)) {
@@ -383,9 +414,37 @@ impl ValueState {
                 .is_some_and(|tags| tags.len() == 1 && tags.contains(&variant))
     }
 
+    /// Selects `variant`, as a write of the tag does.
     pub fn refine(&mut self, variant: u32) {
-        self.tags = Some(BTreeSet::from([variant]));
+        self.select(BTreeSet::from([variant]));
+    }
+
+    /// Restricts the tag to `tags`, as an observation or assumption of it
+    /// does. A variant this node cannot be in stays impossible: an object a
+    /// reference only may name keeps its own tags.
+    pub fn narrow(&mut self, tags: BTreeSet<u32>) {
+        let tags = tags.into_iter().filter(|&v| self.possible(v)).collect();
+        self.select(tags);
+    }
+
+    /// Sets the possible tags to `tags`. No path holds a payload of a variant
+    /// this rules out: its cells keep what they may contain, but no claim
+    /// that they were written, as for the cells no child stores.
+    fn select(&mut self, tags: BTreeSet<u32>) {
+        self.update_children(.., |step, child| {
+            if matches!(step, Step::Payload(v, _) if !tags.contains(&v)) {
+                child.unwrite();
+            }
+        });
+        self.tags = Some(tags);
         self.tag_initialized = true;
+    }
+
+    fn unwrite(&mut self) {
+        if self.written {
+            self.written = false;
+        }
+        self.update_children(.., |_, child| child.unwrite());
     }
 
     pub fn set_tag(&mut self, ctx: &ModuleCtx, variant: u32) {
@@ -409,7 +468,10 @@ impl ValueState {
     }
 
     pub fn assert_variant(&mut self, ctx: &ModuleCtx, variant: u32) {
-        self.refine(variant);
+        self.narrow(BTreeSet::from([variant]));
+        if !self.possible(variant) {
+            return;
+        }
         let Some(CompoundType::Enum(enumeration)) = self.ty.resolve_compound(ctx) else {
             unreachable!("validated enum type");
         };
@@ -419,12 +481,21 @@ impl ValueState {
             .enumerate()
         {
             let step = Step::Payload(variant, index);
-            let mut certified = Self::new(ty, true);
-            // An assumption establishes readability, not a new reference value.
-            let old = self.child(ctx, step);
-            certified.copy_references(ctx, &old);
+            let mut certified = self.child(ctx, step);
+            debug_assert_eq!(certified.ty, ty);
+            certified.certify();
             self.insert_child(step, certified);
         }
+    }
+
+    /// An assumption establishes readability. It writes no cell, and the
+    /// cells keep their references and nested tags.
+    fn certify(&mut self) {
+        if !self.complete || !self.tag_initialized {
+            self.complete = true;
+            self.tag_initialized = true;
+        }
+        self.update_children(.., |_, child| child.certify());
     }
 
     pub fn readable(&self, ctx: &Ctx) -> bool {
@@ -470,6 +541,7 @@ impl ValueState {
         }
         let mut result = self.clone();
         let complete = self.complete && other.complete;
+        let written = self.written && other.written;
         let tag_initialized = self.tag_initialized && other.tag_initialized;
         let tags = match (&self.tags, &other.tags) {
             (Some(a), Some(b)) => Some(a.union(b).copied().collect()),
@@ -478,6 +550,7 @@ impl ValueState {
         let references = self.references.join(&other.references);
         let unstored = self.unstored.max(other.unstored);
         if result.complete != complete
+            || result.written != written
             || result.tag_initialized != tag_initialized
             || result.tags != tags
             || result.references != references
@@ -485,6 +558,7 @@ impl ValueState {
         {
             let data = Arc::make_mut(&mut result.0).facts_mut();
             data.complete = complete;
+            data.written = written;
             data.tag_initialized = tag_initialized;
             data.tags = tags;
             data.references = references;
@@ -512,13 +586,17 @@ impl ValueState {
         // A payload neither side stores needs no child: the result's implicit
         // cell joins both sides' implicit cells. Only where one side alone can
         // be in the variant does the payload take that side's completeness
-        // alone, which needs a child where that side is complete.
+        // and writes alone, which needs a child where that side has them.
         if let Some(CompoundType::Enum(enumeration)) = self.ty.resolve_compound(ctx) {
             for (v, variant) in enumeration.variants.iter().enumerate() {
                 let v = v as u32;
                 let alone = match (self.possible(v), other.possible(v)) {
-                    (true, false) => self.complete && !other.complete,
-                    (false, true) => other.complete && !self.complete,
+                    (true, false) => {
+                        self.complete && !other.complete || self.written && !other.written
+                    }
+                    (false, true) => {
+                        other.complete && !self.complete || other.written && !self.written
+                    }
                     _ => false,
                 };
                 if alone {
@@ -585,21 +663,27 @@ impl ValueState {
         }
     }
 
+    /// The cells keep the references they may hold, but are unreadable and
+    /// claim no write: they may hold another variant's bytes, or none.
     fn clear_readability(&mut self) {
-        if self.complete || self.tag_initialized || self.tags.is_some() {
+        if self.complete || self.tag_initialized || self.tags.is_some() || self.written {
             self.complete = false;
             self.tag_initialized = false;
             self.tags = None;
+            self.written = false;
         }
         self.update_children(.., |_, child| child.clear_readability());
     }
 
     pub fn forget(&mut self, ctx: &ModuleCtx) {
         let reference = self.ty.is_obj_ref(ctx);
-        // Replaced cells, the unstored ones too, may now hold any reference.
+        // Replaced cells, the unstored ones too, may now hold any reference,
+        // so a read no longer depends on which were written. None claims a
+        // write, as the payloads the tag ruled out claim none.
         if self.complete
             || self.tag_initialized
             || self.tags.is_some()
+            || self.written
             || self.unstored != Unstored::Unknown
             || reference
                 && (!self.references.unknown
@@ -609,6 +693,7 @@ impl ValueState {
             self.complete = false;
             self.tag_initialized = false;
             self.tags = None;
+            self.written = false;
             self.unstored = Unstored::Unknown;
             if reference {
                 // A replaced null cell may now hold any reference.
@@ -629,9 +714,10 @@ impl ValueState {
         self.combine_references(ctx, source, true);
     }
 
-    /// Replaces the reference provenance in every cell with `source`'s, or
-    /// with `merge` joins the two. The cells neither side stores combine as
-    /// both sides' unstored cells do, so only stored cells need a walk.
+    /// Replaces the contents of every cell with `source`'s, written or not, or
+    /// with `merge` joins the two sides' reference provenance and keeps this
+    /// side's writes. The cells neither side stores combine as both sides'
+    /// unstored cells do, so only stored cells need a walk.
     fn combine_references(&mut self, ctx: &ModuleCtx, source: &Self, merge: bool) {
         // A sparse source summary replaces reference provenance in existing
         // concrete/symbolic cells too; stale overrides must not shadow it.
@@ -663,6 +749,9 @@ impl ValueState {
                 self.unstored.max(source.unstored),
             )
         } else {
+            if self.written != source.written {
+                self.written = source.written;
+            }
             (source.references.clone(), source.unstored)
         };
         if self.ty.is_obj_ref(ctx) && self.references != references {
@@ -899,7 +988,7 @@ block0:
         asserted.assert_variant(ctx, 1);
         assert_eq!(stored(&asserted), 2);
         let leaf = asserted.at(ctx, &other_leaf);
-        assert!(leaf.complete && leaf.references == References::default());
+        assert!(leaf.complete && !leaf.written && leaf.references == References::undefined());
 
         // A phi of both, the phi asserted, and the asserted state merged with
         // the unasserted one, as at a loop head, store the path to `r` and at
@@ -914,7 +1003,7 @@ block0:
         let leaf = asserted.at(ctx, &path);
         assert!(leaf.complete && leaf.references == reference);
         let leaf = asserted.at(ctx, &other_leaf);
-        assert!(leaf.complete && leaf.references == References::default());
+        assert!(leaf.complete && !leaf.written && leaf.references == References::undefined());
 
         let complete = ValueState::new(types[2], true);
         let incomplete = ValueState::new(types[2], false);

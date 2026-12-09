@@ -95,7 +95,9 @@ impl State {
     // roots avoid unfolding recursive reference types and never permit a heap
     // strong update; a loaded SSA view can still carry its own postcondition.
     fn imported(ctx: &ModuleCtx, owner: ValueId, ty: Type, complete: bool) -> ValueState {
+        // The caller wrote the cells, though a read may still need a proof.
         let mut value = ValueState::new(ty, complete);
+        value.written = true;
         match ty.resolve_compound(ctx) {
             Some(CompoundType::ObjRef(_)) => {
                 let Type::Compound(id) = ty else {
@@ -138,7 +140,7 @@ impl State {
             match verifier.func.dfg.value(id) {
                 Value::Zero { .. } => ValueState::zero(ty),
                 Value::Immediate { .. } | Value::Arg { .. } => ValueState::new(ty, true),
-                _ => ValueState::new(ty, false),
+                _ => ValueState::new(ty, false).read(verifier.ctx),
             }
         })
     }
