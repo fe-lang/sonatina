@@ -286,12 +286,10 @@ impl ValueState {
             // default stands for the cells no constant child stores, if any.
             let mut constants = self
                 .children
-                .iter()
-                .filter(|(step, _)| matches!(step, Step::Index(Index::Constant(_))))
-                .map(|(_, child)| child)
-                .peekable();
+                .range(Step::Index(Index::Constant(0))..Step::Index(Index::Constant(len)))
+                .map(|(_, child)| child);
             let first = if self.stores_every_cell(len)
-                && let Some(&first) = constants.peek()
+                && let Some(first) = constants.next()
             {
                 first.clone()
             } else {
@@ -544,16 +542,22 @@ impl ValueState {
             } else {
                 (self.child(ctx, step), other.child(ctx, step))
             };
-            let mut child = match step {
-                Step::Payload(v, _) if !self.possible(v) && other.possible(v) => b.clone(),
-                Step::Payload(v, _) if self.possible(v) && !other.possible(v) => a.clone(),
-                _ => a.join(ctx, &b),
-            };
             // Conditional readability cannot discard references in physically
             // retained inactive payload cells. Reference alternatives always
             // join by union.
-            child.merge_references(ctx, &a);
-            child.merge_references(ctx, &b);
+            let child = match step {
+                Step::Payload(v, _) if !self.possible(v) && other.possible(v) => {
+                    let mut child = b;
+                    child.merge_references(ctx, &a);
+                    child
+                }
+                Step::Payload(v, _) if self.possible(v) && !other.possible(v) => {
+                    let mut child = a;
+                    child.merge_references(ctx, &b);
+                    child
+                }
+                _ => a.join(ctx, &b),
+            };
             // Keep the finite union of queried cells, selected-view guarantees
             // and physical default summaries distinct through the join.
             result.insert_child(step, child);
