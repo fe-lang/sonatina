@@ -1469,6 +1469,38 @@ block0:
     }
 }
 
+// A reference loaded from an unwritten cell is unresolved, and a phi with a
+// defined reference keeps it so: a read through the phi is rejected, as one
+// through the loaded reference alone is.
+#[test]
+fn phis_keep_loaded_unwritten_references_unresolved() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+type @E = enum { #None, #Some(i256) };
+type @UnknownHolder = { objref<i256> };
+func private %entry(v100.i1) -> i256 {
+block0:
+ v0.objref<@E> = obj.alloc @E;
+ enum.write_variant v0 #Some (17.i256);
+ br v100 block1 block2;
+block1:
+ v20.objref<@UnknownHolder> = obj.alloc @UnknownHolder;
+ v21.objref<objref<i256>> = obj.proj v20 0.i8;
+ v22.objref<i256> = obj.load v21;
+ jump block3;
+block2:
+ v1.objref<i256> = obj.alloc i256;
+ obj.store v1 5.i256;
+ jump block3;
+block3:
+ v2.objref<i256> = phi (v22 block1) (v1 block2);
+ v3.i256 = obj.load v2;
+ return v3;
+}
+"#;
+    assert_eq!(errors(source), ["unknown local reference provenance"]);
+}
+
 /// The verifier's error messages, which must agree at Standard and Full.
 fn errors(source: &str) -> Vec<String> {
     let parsed = parse_module(source).unwrap();
@@ -1836,6 +1868,24 @@ fn joins_do_not_depend_on_their_association() {
             "fixtures/enum_contract/imported-array-payload-merge-right.sntn"
         )),
     );
+}
+
+// An assertion that an unwritten payload is readable holds on no execution, so
+// the payload's cells hold no reference there, though the verifier now reads
+// them as initialized. A call given the payload, merged with an unwritten one,
+// publishes nothing, whichever arm reaches the merge first.
+#[test]
+fn asserted_unwritten_payloads_hold_no_reference() {
+    for source in [
+        include_str!("fixtures/enum_contract/asserted-unwritten-payload-call-left.sntn"),
+        include_str!("fixtures/enum_contract/asserted-unwritten-payload-call-right.sntn"),
+    ] {
+        let run = execute(source, 128);
+        assert_eq!(run.invalid_reads(), 0);
+        assert_eq!(run.assumptions_pruned, 1);
+        assert_eq!(run.returned, 1);
+        assert!(errors(source).is_empty(), "{source}");
+    }
 }
 
 // Valid programs: `agg.make` writes every element of an array, so a phi with

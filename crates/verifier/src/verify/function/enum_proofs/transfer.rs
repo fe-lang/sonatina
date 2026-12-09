@@ -147,6 +147,10 @@ pub(super) fn instruction(
             // guarded read was checked above; aggregate copies retain their
             // source subtree facts, including unwritten nested enum payloads.
             value.complete = true;
+            // A reference that no write put in the cell is whatever the memory
+            // held: its provenance is unresolved, not null.
+            let refs = &mut value.references;
+            refs.unknown |= ty.is_obj_ref(ctx) && refs.views.is_empty() && !refs.undefined;
         }
         state.bind(verifier, result, value, None);
     } else if let Some(tag) = downcast::<&data::EnumGetTag>(is, inst) {

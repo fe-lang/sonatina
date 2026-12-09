@@ -72,12 +72,6 @@ impl Unstored {
             Self::Unknown => References::unknown(),
         }
     }
-
-    /// Whether such cells can hold a reference that a capture must include.
-    /// A complete unwritten cell is one whose provenance is lost.
-    fn captured(self, complete: bool) -> bool {
-        self == Self::Unknown || self == Self::Unwritten && complete
-    }
 }
 
 #[derive(Debug)]
@@ -159,7 +153,7 @@ impl ValueState {
             },
             subtree_absences: AtomicU8::new(
                 NO_SYMBOLIC_INDICES
-                    | if unstored.captured(complete) {
+                    | if unstored == Unstored::Unknown {
                         0
                     } else {
                         NO_CAPTURED_REFERENCES
@@ -714,15 +708,13 @@ impl ValueState {
         let mut cell = |child: Option<&Self>, ty| match child {
             Some(child) => references.join_with(&child.captured(ctx)),
             None => {
-                references.unknown |=
-                    self.unstored.captured(self.complete) && ctx.holds_reference(ty);
+                references.unknown |= self.unstored == Unstored::Unknown && ctx.holds_reference(ty);
             }
         };
         match self.ty.resolve_compound(ctx) {
             // An undefined reference names no location and captures nothing.
             Some(CompoundType::ObjRef(_)) if !self.references.undefined => {
                 references = self.references.clone();
-                references.unknown |= self.complete && references.views.is_empty();
             }
             Some(CompoundType::Struct(record)) => {
                 for (i, &ty) in record.fields.iter().enumerate() {
@@ -1134,7 +1126,7 @@ block0:
             0
         );
         let uncaptured = value.clone();
-        value.complete = true;
+        value.unstored = Unstored::Unknown;
         value.refine(0);
         assert!(!value.has_stored_references(ctx));
         // An absent stored reference does not prove absence in implicit typed
@@ -1146,7 +1138,7 @@ block0:
             0
         );
         let mut same_facts = ValueState::new(ty, false);
-        same_facts.complete = true;
+        same_facts.unstored = Unstored::Unknown;
         same_facts.refine(0);
         assert_eq!(value, same_facts, "absence caches do not affect equality");
         let sparse = value.clone();
@@ -1223,7 +1215,7 @@ block0:
         }
         assert_eq!(empty.captured(ctx), References::default());
         let full = value.clone();
-        value.complete = true;
+        value.unstored = Unstored::Unknown;
         assert_eq!(value.captured(ctx), expected, "all cells are explicit");
         let first = Step::Index(Index::Constant(0));
         value.children.remove_mut(&first);

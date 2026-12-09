@@ -252,6 +252,11 @@ unwritten cells, or any reference, ordered so that a join takes the greater.
 Neither an assertion nor a join expands the cells it does not store. A write
 through a reference of unknown provenance leaves every cell of the objects it
 may reach holding any reference, the cells no override stores included.
+What a call or exposure captures follows these contents, never the
+certificate. An unwritten cell holds no reference, even where an assertion
+certifies it readable: that assertion holds on no execution. A scalar load
+stops tracking initialization, so a reference it reads from an unwritten
+cell has unresolved provenance.
 Partial writes invalidate/refine affected ancestors and rederive completeness.
 At a join of `Some(initialized)` with `None`, both alternatives remain readable;
 the Some payload guarantee is conditional on Some, not discarded because None
