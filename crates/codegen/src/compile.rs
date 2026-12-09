@@ -4,23 +4,21 @@
 //! [`Compile`] is the generic entry point. [`EvmCompile`] preserves the
 //! existing EVM-specific convenience API.
 
-use sonatina_ir::{
-    InstId, Module,
-    isa::evm::{Evm, min_evm_version},
-    module::FuncRef,
-};
-use sonatina_triple::{Architecture, EvmVersion, OperatingSystem, Vendor};
+use sonatina_ir::{InstId, Module, isa::evm::Evm, module::FuncRef};
+use sonatina_triple::{Architecture, OperatingSystem, TargetTriple, Vendor};
 
 use crate::{
     backend::{Backend, BackendOptions, SizeRetryAction, SizeRetryContext},
     isa::evm::{
         EIP170_RUNTIME_LIMIT, EvmBackend, EvmCostPolicy, ImmediateMaterializationMode,
-        LateCleanupProfile, MIN_EVM_FORK, RunsTarget, is_runtime_section_name,
+        LateCleanupProfile, MIN_EVM_FORK, RunsTarget, instruction_fork_errors,
+        is_runtime_section_name,
     },
+    machinst::lower::build_section_membership,
     object::{CompileOptions, ObjectArtifact, ObjectCompileError, compile_all_objects},
     optim::{
-        Pipeline, evm_cost::collect_embedded_sections, loop_unroll::RuntimeSizeBudget,
-        pipeline::PipelineRunReport,
+        Pipeline, dead_func::collect_object_roots, evm_cost::collect_embedded_sections,
+        loop_unroll::RuntimeSizeBudget, pipeline::PipelineRunReport,
     },
     stackalloc::StackifySearchProfile,
     transform::aggregate::fold_fresh_aggregates,
@@ -108,8 +106,16 @@ impl<B> Compile<B> {
 impl<B: Backend> Compile<B> {
     /// Run the backend's optimization pipeline (idempotent) and return a
     /// reference to the optimized module for inspection or IR dumping.
+    /// If target validation fails, the input is left intact for
+    /// [`Self::compile`] to diagnose.
     pub fn optimize(&mut self) -> &Module {
+        let _ = self.try_optimize();
+        &self.module
+    }
+
+    fn try_optimize(&mut self) -> Result<(), Vec<B::Error>> {
         if !self.optimized {
+            self.backend.validate_before_optimization(&self.module)?;
             if let Some(budget) = self.backend.initial_size_budget(&self.options) {
                 let funcs = self.module.funcs();
                 self.pre_opt_module = Some(self.module.clone_for_funcs(&funcs));
@@ -137,7 +143,7 @@ impl<B: Backend> Compile<B> {
             }
             self.optimized = true;
         }
-        &self.module
+        Ok(())
     }
 
     /// Stamp codegen-owned provenance after optimization. This is the sanctioned
@@ -209,7 +215,7 @@ impl<B: Backend> Compile<B> {
         has_post_opt_hook: bool,
         mut on_post_opt: impl FnMut(&mut Self),
     ) -> Result<B::Artifact, Vec<B::Error>> {
-        self.optimize();
+        self.try_optimize()?;
         on_post_opt(self);
         let allow_ir_retries = has_post_opt_hook || !self.provenance_stamped;
         let has_retry_snapshot = self.pre_growth_module.is_some() || self.pre_opt_module.is_some();
@@ -510,6 +516,27 @@ impl Backend for EvmCompiler {
     type Artifact = Vec<ObjectArtifact>;
     type Error = ObjectCompileError;
 
+    fn validate_before_optimization(&self, module: &Module) -> Result<(), Vec<Self::Error>> {
+        let target = module.ctx.triple;
+        validate_evm_target(target)?;
+        let roots = collect_object_roots(module);
+        let Some((&entry, includes)) = roots.split_first() else {
+            return Ok(());
+        };
+        // Every object is emitted by this compiler. Follow the union of its
+        // section roots before inlining or dead-code elimination can change it.
+        let membership = build_section_membership(module, entry, includes, &[]);
+        let errors = instruction_fork_errors(module, &membership.funcs, target);
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors
+                .into_iter()
+                .map(|message| ObjectCompileError::UnsupportedTarget { target, message })
+                .collect())
+        }
+    }
+
     fn pipeline(&self, options: &BackendOptions) -> Pipeline {
         if let Some(policy) = self.effective_cost_policy(options.opt_level) {
             return Pipeline::evm_for_policy(policy, self.initial_runtime_budget(policy));
@@ -682,7 +709,6 @@ impl Backend for EvmCompiler {
         };
         let backend = evm_backend_for_module(module, options.opt_level, policy, max_runtime_bytes)?
             .with_lowering_record(self.emit_lowering);
-        check_instruction_fork_requirements(module)?;
         let opts = CompileOptions {
             emit_symtab: self.emit_symbol_table,
             emit_observability: self.emit_observability,
@@ -909,13 +935,7 @@ pub fn runtime_section_overflows(
     overflows
 }
 
-fn evm_backend_for_module(
-    module: &Module,
-    opt_level: OptLevel,
-    cost_policy: Option<EvmCostPolicy>,
-    max_runtime_bytes: Option<usize>,
-) -> Result<EvmBackend, Vec<ObjectCompileError>> {
-    let target = module.ctx.triple;
+fn validate_evm_target(target: TargetTriple) -> Result<(), Vec<ObjectCompileError>> {
     let accepted = matches!(
         (target.architecture, target.vendor, target.operating_system),
         (
@@ -930,6 +950,17 @@ fn evm_backend_for_module(
             message: format!("EVM codegen requires evm-ethereum-{MIN_EVM_FORK} or later"),
         }]);
     }
+    Ok(())
+}
+
+fn evm_backend_for_module(
+    module: &Module,
+    opt_level: OptLevel,
+    cost_policy: Option<EvmCostPolicy>,
+    max_runtime_bytes: Option<usize>,
+) -> Result<EvmBackend, Vec<ObjectCompileError>> {
+    let target = module.ctx.triple;
+    validate_evm_target(target)?;
 
     let (late_cleanup, imm_mode) = match (opt_level, cost_policy) {
         (OptLevel::O0, _) => (LateCleanupProfile::Off, ImmediateMaterializationMode::Gas),
@@ -961,53 +992,6 @@ fn evm_backend_for_module(
     }
     backend = backend.with_max_runtime_bytes(max_runtime_bytes);
     Ok(backend)
-}
-
-/// Reject a module that targets a fork older than an instruction it contains
-/// requires, before any lowering. This is the one place where the fork
-/// requirement of an instruction (`min_evm_version`) is enforced. It runs after
-/// optimization, so an instruction that optimization removed does not count: only
-/// instructions that would be emitted are checked. One error is reported for each
-/// instruction kind in each function.
-fn check_instruction_fork_requirements(module: &Module) -> Result<(), Vec<ObjectCompileError>> {
-    let target = module.ctx.triple;
-    let OperatingSystem::Evm(fork) = target.operating_system else {
-        return Ok(());
-    };
-    let mut errors = Vec::new();
-    for func in module.funcs() {
-        let offenders = module.func_store.view(func, |function| {
-            let is = function.inst_set();
-            let mut offenders: Vec<(&'static str, EvmVersion)> = Vec::new();
-            for inst in function.layout.iter_all_insts() {
-                let data = function.dfg.inst(inst);
-                let required = min_evm_version(is, data);
-                let entry = (data.as_text(), required);
-                if required > fork && !offenders.contains(&entry) {
-                    offenders.push(entry);
-                }
-            }
-            offenders
-        });
-        if offenders.is_empty() {
-            continue;
-        }
-        let name = module.ctx.func_sig(func, |sig| sig.name().to_string());
-        errors.extend(offenders.into_iter().map(|(text, required)| {
-            ObjectCompileError::UnsupportedTarget {
-                target,
-                message: format!(
-                    "`{text}` in function %{name} requires evm-ethereum-{required} or later, \
-                     but the module targets evm-ethereum-{fork}"
-                ),
-            }
-        }));
-    }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        Err(errors)
-    }
 }
 
 #[cfg(test)]
@@ -1115,6 +1099,32 @@ object @Contract {{
                 "{version}: {message}"
             );
         }
+    }
+
+    #[test]
+    fn pre_osaka_target_is_rejected_before_optimization() {
+        let mut observed = Vec::new();
+        for body in [
+            "        v0.i256 = evm_tx_param 0.i256;\n        evm_stop;",
+            "        v0.i256 = add 1.i256 2.i256;\n        evm_stop;",
+        ] {
+            let source = runtime_object_source("evm-ethereum-cancun", body);
+            let mut compile =
+                EvmCompile::new(parse_test_module(&source)).with_opt_level(OptLevel::O2);
+            let module = compile.optimize();
+            let inst_count = module.func_store.view(module.funcs()[0], |function| {
+                function.layout.iter_all_insts().count()
+            });
+            let errors = compile.compile().expect_err("Cancun is unsupported");
+            let [ObjectCompileError::UnsupportedTarget { target, message }] = errors.as_slice()
+            else {
+                panic!("expected one unsupported target error, got {errors:?}");
+            };
+            assert_eq!(*target, evm_triple(EvmVersion::Cancun));
+            observed.push((inst_count, message.clone()));
+        }
+        let diagnostic = "EVM codegen requires evm-ethereum-osaka or later".to_string();
+        assert_eq!(observed, [(2, diagnostic.clone()), (2, diagnostic)]);
     }
 
     #[test]
@@ -1267,25 +1277,6 @@ object @Contract {
             .compile()
             .unwrap();
         assert_eq!(level, OptLevel::O2);
-    }
-
-    #[test]
-    fn unused_bogota_instruction_is_rejected_at_o2() {
-        let source = runtime_object_source(
-            "evm-ethereum-osaka",
-            "        v0.i256 = evm_tx_param 0.i256;\n        evm_stop;",
-        );
-        let result = EvmCompile::new(parse_test_module(&source))
-            .with_opt_level(OptLevel::O2)
-            .compile();
-        assert!(
-            matches!(
-                result.as_ref().map_err(Vec::as_slice),
-                Err([ObjectCompileError::UnsupportedTarget { message, .. }])
-                    if message.contains("evm_tx_param")
-            ),
-            "expected the fork diagnostic, got {result:?}"
-        );
     }
 
     fn parse_test_module(source: &str) -> Module {
