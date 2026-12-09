@@ -16,8 +16,8 @@ use crate::{
             EvmGasLimit, EvmGasPrice, EvmInvalid, EvmKeccak256, EvmLog0, EvmLog1, EvmLog2, EvmLog3,
             EvmLog4, EvmMalloc, EvmMcopy, EvmMload, EvmMloadBytes, EvmMsize, EvmMstore, EvmMstore8,
             EvmNumber, EvmOrigin, EvmPrevRandao, EvmReturn, EvmReturnCode, EvmReturnDataCopy,
-            EvmReturnDataSize, EvmRevert, EvmSelfBalance, EvmSelfDestruct, EvmSload, EvmSstore,
-            EvmStaticCall, EvmStop, EvmTimestamp, EvmTload, EvmTstore,
+            EvmReturnDataSize, EvmRevert, EvmRevertWord, EvmSelfBalance, EvmSelfDestruct, EvmSload,
+            EvmSstore, EvmStaticCall, EvmStop, EvmTimestamp, EvmTload, EvmTstore,
         },
     },
     isa::evm::space::{CALLDATA, CODE, MEMORY, RETURNDATA, STORAGE, TRANSIENT},
@@ -622,9 +622,8 @@ record_effects! {
         let summary = dfg.ctx.func_effects(*call.callee());
         record_func_summary(sink, &summary, dfg.ctx.address_spaces());
     };
-    control_flow::Return, control_flow::Unreachable, EvmStop, EvmInvalid => |_, _, _, sink| {
-        sink.add_other(OtherEffects::CONTROL);
-    };
+    control_flow::Return, control_flow::Unreachable, EvmStop, EvmInvalid,
+    EvmRevertWord => |_, _, _, sink| sink.add_other(OtherEffects::CONTROL);
     EvmMload => |load, _, _, sink| {
         sink.read_exact(MEMORY, *load.addr(), EVM_WORD_BYTES, Type::I256);
     };
