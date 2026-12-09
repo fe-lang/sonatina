@@ -675,12 +675,11 @@ record_effects! {
         sink.add_other(OtherEffects::OBSERVE);
     };
     // Frame data is transaction context that no instruction writes and that is
-    // not calldata, so it has no address space. It is modeled like the other
-    // environment copies (`evm_ext_code_copy`): a memory write and an
-    // observation.
+    // not calldata, so it has no address space. The frame lookup can halt,
+    // even for a zero-length copy.
     EvmFrameDataCopy => |copy, _, _, sink| {
         sink.write_range(MEMORY, *copy.dst_addr(), *copy.len());
-        sink.add_other(OtherEffects::OBSERVE);
+        sink.add_other(OtherEffects::OBSERVE | OtherEffects::CONTROL);
     };
     // EIP-5656: a zero-length copy does not access or expand memory,
     // regardless of either address. Positive-length self-copies still can.
@@ -750,11 +749,10 @@ record_effects! {
     EvmGasPrice, EvmExtCodeSize, EvmReturnDataSize, EvmExtCodeHash, EvmBlockHash, EvmCoinBase,
     EvmTimestamp, EvmNumber, EvmPrevRandao, EvmGasLimit, EvmChainId, EvmSelfBalance, EvmBaseFee,
     EvmBlobHash, EvmBlobBaseFee, EvmGas => |_, _, _, sink| sink.add_other(OtherEffects::OBSERVE);
-    // Frame transaction context readers (EIP-8141). Like the environment
-    // readers above, they read context that no instruction writes, or that only
-    // changes between frames or with gas, and touch no address space.
+    // Frame transaction context reads can halt in an invalid context or
+    // with invalid selectors or frame indices.
     EvmTxParam, EvmFrameDataLoad, EvmFrameParam, EvmHasClaim => |_, _, _, sink| {
-        sink.add_other(OtherEffects::OBSERVE);
+        sink.add_other(OtherEffects::OBSERVE | OtherEffects::CONTROL);
     };
 }
 

@@ -1,0 +1,20 @@
+target = "evm-ethereum-bogota"
+
+#! A zero-length copy still checks the frame index. Narrowing may run only
+#! after the copy succeeds, since the narrowing is undefined for some inputs.
+# check:  block1:
+# nextln: evm_frame_data_copy 0.i256 0.i256 0.i256 v0;
+# nextln: v2.i8 = trunc_nuw v1 i8;
+func public %loop_guard(v0.i256, v1.i256) -> i8 {
+    block0:
+        jump block1;
+
+    block1:
+        evm_frame_data_copy 0.i256 0.i256 0.i256 v0;
+        v2.i8 = trunc_nuw v1 i8;
+        v3.i1 = eq v2 0.i8;
+        br v3 block1 block2;
+
+    block2:
+        return v2;
+}
