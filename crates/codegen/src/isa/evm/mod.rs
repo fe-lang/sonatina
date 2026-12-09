@@ -28,6 +28,11 @@ pub(crate) mod static_arena_alloc;
 pub mod test_util;
 mod verify;
 
+use sonatina_triple::EvmVersion;
+
+/// The earliest fork that the EVM backend compiles.
+pub(crate) const MIN_EVM_FORK: EvmVersion = EvmVersion::Osaka;
+
 pub use backend::{
     EvmBackend, ImmediateMaterializationMode, LateCleanupProfile, PushWidthPolicy,
     SwitchLoweringStrategy,

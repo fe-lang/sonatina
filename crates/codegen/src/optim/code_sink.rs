@@ -1,9 +1,9 @@
-use sonatina_ir::{
-    BlockId, ControlFlowGraph, Function, InstId, Value, ValueId,
-    inst::{downcast, evm},
-};
+use sonatina_ir::{BlockId, ControlFlowGraph, Function, InstId, Value, ValueId, inst::evm};
 
-use crate::{bitset::BitSet, domtree::DomTree, loop_analysis::LoopTree};
+use crate::{
+    analysis::func_behavior::is_explicit_committing_exit, bitset::BitSet, domtree::DomTree,
+    loop_analysis::LoopTree,
+};
 
 #[derive(Debug, Default)]
 pub struct CodeSink;
@@ -138,16 +138,9 @@ impl SinkWorklist {
 }
 
 fn is_normal_exit_block(func: &Function, block: BlockId) -> bool {
-    let Some(term) = func.layout.last_inst_of(block) else {
-        return false;
-    };
-    let inst = func.dfg.inst(term);
-    func.dfg.is_return(term)
-        || downcast::<&evm::EvmReturn>(func.inst_set(), inst).is_some()
-        || downcast::<&evm::EvmReturnCode>(func.inst_set(), inst).is_some()
-        || downcast::<&evm::EvmApprove>(func.inst_set(), inst).is_some()
-        || downcast::<&evm::EvmStop>(func.inst_set(), inst).is_some()
-        || downcast::<&evm::EvmSelfDestruct>(func.inst_set(), inst).is_some()
+    func.layout
+        .last_inst_of(block)
+        .is_some_and(|term| is_explicit_committing_exit(func, term))
 }
 
 fn is_constant_calldata_load(func: &Function, inst: InstId) -> bool {

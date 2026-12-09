@@ -339,7 +339,7 @@ fn gives_wider_word(kind: EvmInstKind<'_>, width: ScalarWidth) -> bool {
         | EvmInstKind::EvmSsubsat(_)
         | EvmInstKind::EvmUmulsat(_)
         | EvmInstKind::EvmSmulsat(_) => false,
-        // 0 or 1: comparisons, the success flag of a call, and the flags of `evm_has_claim`.
+        // 0 or 1: comparisons, call success, and whether `evm_has_claim` finds a claim.
         EvmInstKind::Lt(_)
         | EvmInstKind::Gt(_)
         | EvmInstKind::Slt(_)

@@ -521,20 +521,25 @@ fn is_return_like_exit(func: &Function, inst: sonatina_ir::InstId) -> bool {
     <&control_flow::Return as InstDowncast>::downcast(is, inst_data).is_some()
 }
 
-pub(crate) fn is_committing_exit(func: &Function, inst: sonatina_ir::InstId) -> bool {
+pub(crate) fn is_explicit_committing_exit(func: &Function, inst: sonatina_ir::InstId) -> bool {
     let inst_data = func.dfg.inst(inst);
     let is = func.inst_set();
 
-    if <&control_flow::Return as InstDowncast>::downcast(is, inst_data).is_some()
+    func.dfg.is_return(inst)
         || <&EvmReturn as InstDowncast>::downcast(is, inst_data).is_some()
         || <&EvmReturnCode as InstDowncast>::downcast(is, inst_data).is_some()
         || <&EvmApprove as InstDowncast>::downcast(is, inst_data).is_some()
         || <&EvmSelfDestruct as InstDowncast>::downcast(is, inst_data).is_some()
         || <&EvmStop as InstDowncast>::downcast(is, inst_data).is_some()
-    {
+}
+
+pub(crate) fn is_committing_exit(func: &Function, inst: sonatina_ir::InstId) -> bool {
+    if is_explicit_committing_exit(func, inst) {
         return true;
     }
 
+    let inst_data = func.dfg.inst(inst);
+    let is = func.inst_set();
     <&EvmRevert as InstDowncast>::downcast(is, inst_data).is_none()
         && <&EvmRevertWord as InstDowncast>::downcast(is, inst_data).is_none()
         && <&EvmInvalid as InstDowncast>::downcast(is, inst_data).is_none()

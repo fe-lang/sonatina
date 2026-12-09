@@ -102,7 +102,8 @@ fn promote_function_mallocs(
             continue;
         }
         let uses = PrivateMallocUseAnalysis::new(function, module, isa, inst);
-        // Terminal payloads already get fixed buffers from memory planning.
+        // Memory planning handles fixed terminal buffers for return and revert.
+        // Approve payload writes follow the ordinary memory rules (E7).
         let feeds_exit = function.layout.iter_all_insts().any(|user| {
             uses.inst_uses_derived_value(user)
                 && matches!(

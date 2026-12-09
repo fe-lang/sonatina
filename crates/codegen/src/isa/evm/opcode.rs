@@ -146,18 +146,13 @@ pub enum OpCode {
     LOG3 = 0xA3,
     LOG4 = 0xA4,
     // A5-A9 unused
-    /// EIP-8141 (draft as of 2026-12-05).
+    // Frame transaction opcodes from EIP-8141 (rev d44d2fd4, 2026-12-07).
     APPROVE = 0xAA,
     // AB-AF unused
-    /// EIP-8141 (draft as of 2026-12-05).
     TXPARAM = 0xB0,
-    /// EIP-8141 (draft as of 2026-12-05).
     FRAMEDATALOAD = 0xB1,
-    /// EIP-8141 (draft as of 2026-12-05).
     FRAMEDATACOPY = 0xB2,
-    /// EIP-8141 (draft as of 2026-12-05).
     FRAMEPARAM = 0xB3,
-    /// EIP-8141 (draft as of 2026-12-05).
     HASCLAIM = 0xB4,
     // B5-EF unused
     CREATE = 0xF0,
@@ -173,4 +168,23 @@ pub enum OpCode {
     #[default]
     INVALID = 0xFE,
     SELFDESTRUCT = 0xFF,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::OpCode;
+
+    #[test]
+    fn frame_transaction_opcode_bytes_follow_eip_8141() {
+        for (op, byte) in [
+            (OpCode::APPROVE, 0xAA),
+            (OpCode::TXPARAM, 0xB0),
+            (OpCode::FRAMEDATALOAD, 0xB1),
+            (OpCode::FRAMEDATACOPY, 0xB2),
+            (OpCode::FRAMEPARAM, 0xB3),
+            (OpCode::HASCLAIM, 0xB4),
+        ] {
+            assert_eq!(op as u8, byte, "{op:?}");
+        }
+    }
 }
