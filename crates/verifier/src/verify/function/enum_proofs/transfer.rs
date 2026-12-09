@@ -6,7 +6,7 @@ use sonatina_ir::{
 };
 
 use super::{
-    FunctionVerifier, Proof,
+    Ctx, FunctionVerifier, Proof,
     imports::{ImportSources, Source},
     objects::{State, ViewFact},
     read,
@@ -79,10 +79,10 @@ const UNDEFINED_REFERENCE: &str = "object reference operand is undefined";
 
 pub(super) fn instruction(
     verifier: &FunctionVerifier<'_>,
+    ctx: &Ctx,
     state: &mut State,
     id: InstId,
 ) -> Outcome {
-    let ctx = verifier.ctx;
     let inst = verifier.func.dfg.inst(id);
     let is = ctx.inst_set;
     let results = verifier.func.dfg.inst_results(id);
@@ -137,8 +137,8 @@ pub(super) fn instruction(
         if refs.undefined {
             return Outcome::Stop(Some(UNDEFINED_REFERENCE));
         }
-        proof = read(state, verifier, &refs, ty, false);
-        let mut value = state.contents(ctx, &refs, ty);
+        proof = read(state, ctx, &refs, ty, false);
+        let mut value = state.contents(ctx, &refs, ty).read(ctx);
         if !matches!(
             ty.resolve_compound(ctx),
             Some(CompoundType::Struct(_) | CompoundType::Array { .. } | CompoundType::Enum(_))
@@ -158,7 +158,7 @@ pub(super) fn instruction(
         if refs.undefined {
             return Outcome::Stop(Some(UNDEFINED_REFERENCE));
         }
-        proof = read(state, verifier, &refs, ty, true);
+        proof = read(state, ctx, &refs, ty, true);
         state.bind(
             verifier,
             result,
@@ -263,7 +263,7 @@ pub(super) fn instruction(
         } else {
             Proof::Proven
         };
-        state.bind(verifier, result.unwrap(), field, None);
+        state.bind(verifier, result.unwrap(), field.read(ctx), None);
     } else if let Some(tag) = downcast::<&data::EnumTag>(is, inst) {
         let result = result.unwrap();
         state.bind(
@@ -316,7 +316,8 @@ pub(super) fn instruction(
     } else if let Some(extract) = downcast::<&data::ExtractValue>(is, inst) {
         let value = state
             .value(verifier, *extract.dest())
-            .child(ctx, index(verifier, *extract.idx()));
+            .child(ctx, index(verifier, *extract.idx()))
+            .read(ctx);
         state.bind(verifier, result.unwrap(), value, None);
     } else if let Some(mat) = downcast::<&data::ObjMaterializeStack>(is, inst) {
         let refs = state.reference(verifier, *mat.object());
@@ -414,6 +415,21 @@ pub(super) fn instruction(
         if let Some(kept) = kept {
             state.exposed = kept;
             state.close_exposure(ctx);
+        }
+        // A callee is trusted to write the objects it is passed, so an
+        // unwritten field can be passed to an initializing helper. An argument
+        // names its object on every path, so the write goes through it: to the
+        // argument's view, and to an object only where it names no other.
+        // Nothing writes through a `readonly` argument.
+        if let Some(call) = call {
+            for (index, &arg) in call.args().iter().enumerate() {
+                if let Some(ty) = verifier.objref_ty(verifier.func.dfg.value_ty(arg))
+                    && !ctx.func_sig(*call.callee(), |sig| sig.is_readonly_arg(index))
+                {
+                    let refs = state.reference(verifier, arg);
+                    state.write(ctx, &refs, ty, true, ValueState::mark_written);
+                }
+            }
         }
         let source = match sources.as_ref() {
             Some(sources) if call.is_some() => {

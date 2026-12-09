@@ -1,0 +1,23 @@
+target = "evm-ethereum-osaka"
+type @Pair = { objref<i256>, i256 };
+type @E = enum { #None, #Some(@Pair) };
+type @Priv = enum { #A, #B(i256) };
+
+func private %noop(v0.@E) {
+block0:
+ return;
+}
+
+func private %entry() -> i256 {
+block0:
+ v0.objref<@Priv> = obj.alloc @Priv;
+ enum.write_variant v0 #B 5.i256;
+ v1.objref<@E> = obj.alloc @E;
+ obj.store v1 zero.@E;
+ enum.set_tag v1 #Some;
+ v2.@E = obj.load v1;
+ call %noop v2;
+ v3.@Priv = obj.load v0;
+ v4.i256 = enum.extract v3 #B 0.i8;
+ return v4;
+}

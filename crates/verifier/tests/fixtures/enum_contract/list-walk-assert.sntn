@@ -1,0 +1,29 @@
+target = "evm-ethereum-osaka"
+type @List = enum { #Nil, #Cons(i64, objref<@List>) };
+func private %entry() -> i64 {
+block0:
+    v0.objref<@List> = obj.alloc @List;
+    enum.set_tag v0 #Nil;
+    v1.objref<@List> = obj.alloc @List;
+    enum.write_variant v1 #Cons (3.i64, v0);
+    v2.objref<@List> = obj.alloc @List;
+    enum.write_variant v2 #Cons (20.i64, v1);
+    v3.objref<@List> = obj.alloc @List;
+    enum.write_variant v3 #Cons (100.i64, v2);
+    jump block1;
+block1:
+    v4.objref<@List> = phi (v3 block0) (v9 block2);
+    v5.i64 = phi (0.i64 block0) (v8 block2);
+    v6.enumtag(@List) = enum.get_tag v4;
+    br_table v6 block3 (1.enumtag(@List) block2);
+block2:
+    v10.objref<@List> = enum.assert_variant_ref v4 #Cons;
+    v11.objref<i64> = enum.proj v10 #Cons 0.i8;
+    v7.i64 = obj.load v11;
+    v8.i64 = add v5 v7;
+    v12.objref<objref<@List>> = enum.proj v10 #Cons 1.i8;
+    v9.objref<@List> = obj.load v12;
+    jump block1;
+block3:
+    return v5;
+}

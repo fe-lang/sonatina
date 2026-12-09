@@ -33,10 +33,11 @@ Scalar SSA results follow the existing contract after their source
 read is checked. Aggregate snapshots retain their source subtree facts. The
 concrete tests use defined scalar inputs for claims about executed reads.
 
-A null object reference names no location (`Value::Zero`). Copying,
-merging, projecting, passing, returning or storing it as a value is defined; a
-load, store, tag read or write, constant initialization, materialization or
-trusted variant assumption that needs its location has no defined behavior.
+A null object reference names no location (`Value::Zero`), and neither does a
+reference cell of a `zero` aggregate. Copying, merging, projecting, passing,
+returning or storing it as a value is defined; a load, store, tag read or
+write, constant initialization, materialization or trusted variant assumption
+that needs its location has no defined behavior.
 The verifier therefore takes no facts from a null alternative of a
 reference: a merge of a null alternative with a defined one has the
 defined one's provenance and view certificate. A strict use of a reference that
@@ -127,7 +128,13 @@ the imported-reference contract. Hidden dereferences
 inside opaque callees and the truth of imported assumptions are outside this
 local proof. Passing a not-yet-initialized field to an initializing helper is
 permitted; ordinary signatures do not express the stronger contract needed to
-check such a call interprocedurally.
+check such a call interprocedurally. The call is trusted to write the objects
+it is passed, except through a `readonly` argument (`object-aliasing.md`),
+which nothing writes through. An argument names its object on every path, so
+the write goes through the argument: to its own view, and to an object only
+where the argument names no other. A call does not write an object it reaches
+only through earlier exposure: a path that never exposed the object leaves it
+as it was, and so may any other.
 
 Raw loads recover references only from externally accessible typed objects and
 retained aliases, using the same finite subobject vocabulary as calls. They do
@@ -244,7 +251,37 @@ The finite vocabulary is derived from the validated function and its types:
 | Saved tag/object relations | Intersection after substitution of both endpoints. |
 
 Type-shaped initialization uses whole-subtree certificates plus sparse child
-overrides. A certificate establishes readability, not a particular nested tag.
+overrides. A certificate establishes readability, not a particular nested tag;
+it keeps the nested tags already known. Each node also records what the
+reference cells below it that no override stores hold, separately from its
+certificate: no reference, as in `zero` or in a cell nothing wrote, or any
+reference, ordered so that a join takes the greater. Neither an assertion nor a
+join expands the cells it does not store. A write through a reference of
+unknown provenance leaves every cell of the objects it may reach holding any
+reference, the cells no override stores included. What a call or exposure
+captures follows these contents, never the certificate. An unwritten cell
+holds no reference, even where an assertion certifies it readable: that
+assertion holds on no execution.
+
+Separately again, each node records whether every path wrote it and the cells
+below it that no override stores. A join keeps the record only if both sides
+have it, so a cell one path writes and another never does stays possibly
+unwritten, whatever the written path put there. Neither an assertion nor a tag
+observation writes a cell, and a tag change or a write into another variant's
+payload leaves the payload possibly unwritten. A payload that no path can hold
+claims no write. A write through a reference of unknown provenance leaves no
+cell claiming a write: it may select a variant without writing its payload. A
+call or raw write keeps each exposed cell's record, as it may leave the cell as
+it was. Code outside the function selects a variant only with its payload
+written, as in an imported object, so after it the payload of a variant no path
+was in is written. A tag observation or assertion through a reference that may
+name several objects narrows each to the variants it can be in, so an object
+that cannot be in the observed variant keeps its own. Whatever reads a cell as
+a value (a scalar `obj.load`, `enum.extract`, `extract_value`) gives a
+reference from a possibly unwritten cell unresolved provenance, alongside the
+references the paths that wrote it put there. An aggregate load keeps the
+record of each cell, so a field taken from it later reads the same.
+
 Partial writes invalidate/refine affected ancestors and rederive completeness.
 At a join of `Some(initialized)` with `None`, both alternatives remain readable;
 the Some payload guarantee is conditional on Some, not discarded because None
