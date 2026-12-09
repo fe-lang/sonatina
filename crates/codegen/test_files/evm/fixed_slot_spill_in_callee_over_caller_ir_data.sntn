@@ -6,6 +6,7 @@
 # The caller stores 0x00, calls a function that spills under pressure, then reads 0x00.
 # The callee's spills must not take the fixed slot at 0x00 while the caller's data is live.
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x120
 
 func public %entry() {
 block0:

@@ -1228,20 +1228,24 @@ object @O {{
             "v0.i256 = evm_mload 256.i256;",
             "evm_mstore 256.i256 7.i256;",
         ] {
-            let errs =
-                try_compile_o_default(&fixed_memory_module(Some(0), access)).expect_err(access);
-            let [ObjectCompileError::VerifierFailed { report }] = errs.as_slice() else {
-                panic!("expected verifier failure for `{access}`, got {errs:?}");
-            };
-            assert!(
-                report
-                    .diagnostics
-                    .iter()
-                    .any(|diagnostic| diagnostic.code == DiagnosticCode::EvmFixedMemoryOutOfBounds),
-                "expected a fixed memory error for `{access}`, got {report}"
-            );
-            try_compile_o_default(&fixed_memory_module(None, access))
-                .unwrap_or_else(|errs| panic!("`{access}` with no declared limit: {errs:?}"));
+            // A declared limit of zero, and the `[0, 0xa0)` of a module that
+            // declares none, both leave out `0x100`.
+            for limit in [Some(0), None] {
+                let errs =
+                    try_compile_o_default(&fixed_memory_module(limit, access)).expect_err(access);
+                let [ObjectCompileError::VerifierFailed { report }] = errs.as_slice() else {
+                    panic!("expected verifier failure for `{access}`, got {errs:?}");
+                };
+                assert!(
+                    report.diagnostics.iter().any(|diagnostic| {
+                        diagnostic.code == DiagnosticCode::EvmFixedMemoryOutOfBounds
+                    }),
+                    "expected a fixed memory error for `{access}` with {limit:?}, got {report}"
+                );
+            }
+            let inside = access.replace("256.i256", "96.i256");
+            try_compile_o_default(&fixed_memory_module(None, &inside))
+                .unwrap_or_else(|errs| panic!("`{inside}` with no declared limit: {errs:?}"));
         }
     }
 
@@ -1292,6 +1296,27 @@ object @O {
                 .iter()
                 .any(|diagnostic| diagnostic.code == DiagnosticCode::EnumTagOutOfRange),
             "{report}"
+        );
+    }
+
+    /// The default level leaves the `add`'s result type to the producer, but
+    /// still checks the store beside it against the declared region.
+    #[test]
+    fn compile_object_default_rejects_fixed_memory_access_beside_a_type_error() {
+        let source = fixed_memory_module(
+            Some(0x40),
+            "v0.i32 = add 1.i256 1.i256;\n        mstore 256.i256 7.i256 i256;",
+        );
+        let errs = try_compile_o_default(&source).expect_err("the store leaves the region");
+        let [ObjectCompileError::VerifierFailed { report }] = errs.as_slice() else {
+            panic!("expected a verifier failure, got {errs:?}");
+        };
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == DiagnosticCode::EvmFixedMemoryOutOfBounds),
+            "expected a fixed memory error, got {report}"
         );
     }
 

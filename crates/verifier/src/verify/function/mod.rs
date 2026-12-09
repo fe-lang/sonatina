@@ -48,7 +48,13 @@ pub(super) struct FunctionVerifier<'a> {
     pub(super) declared_embed_symbols: Option<&'a FxHashSet<EmbedSymbol>>,
     pub(super) cfg: &'a VerifierConfig,
     pub(super) report: VerificationReport,
-    has_errors: bool,
+    /// Error diagnostics emitted, whether or not `max_diagnostics` let the
+    /// report keep them.
+    errors: usize,
+    /// Instructions whose own type rules reported an error, and how many
+    /// errors those rules reported in all.
+    type_rejected: FxHashSet<InstId>,
+    type_errors: usize,
 
     pub(super) block_order: Vec<BlockId>,
     pub(super) block_to_insts: FxHashMap<BlockId, Vec<InstId>>,
@@ -79,6 +85,7 @@ struct PhiPass;
 struct TypePass;
 struct DominancePass;
 struct MetadataPass;
+struct EvmFixedMemoryPass;
 
 impl FunctionPass for SignaturePass {
     fn run(verifier: &mut FunctionVerifier<'_>) {
@@ -136,6 +143,16 @@ impl FunctionPass for MetadataPass {
     }
 }
 
+impl FunctionPass for EvmFixedMemoryPass {
+    fn enabled(cfg: &VerifierConfig) -> bool {
+        cfg.should_check_types()
+    }
+
+    fn run(verifier: &mut FunctionVerifier<'_>) {
+        verifier.check_evm_fixed_memory();
+    }
+}
+
 impl<'a> FunctionVerifier<'a> {
     fn new(
         ctx: &'a ModuleCtx,
@@ -152,7 +169,9 @@ impl<'a> FunctionVerifier<'a> {
             declared_embed_symbols,
             cfg,
             report: VerificationReport::default(),
-            has_errors: false,
+            errors: 0,
+            type_rejected: FxHashSet::default(),
+            type_errors: 0,
             block_order: Vec::new(),
             block_to_insts: FxHashMap::default(),
             inst_to_block: FxHashMap::default(),
@@ -176,7 +195,8 @@ impl<'a> FunctionVerifier<'a> {
         self.run_pass::<TypePass>();
         self.run_pass::<DominancePass>();
         self.run_pass::<MetadataPass>();
-        if self.cfg.should_check_types() && !self.has_errors {
+        self.run_pass::<EvmFixedMemoryPass>();
+        if self.cfg.should_check_types() && self.errors == 0 {
             self.check_readonly_args();
             enum_proofs::verify(self);
         }
@@ -189,7 +209,7 @@ impl<'a> FunctionVerifier<'a> {
     }
 
     pub(super) fn emit(&mut self, diagnostic: Diagnostic) {
-        self.has_errors |= diagnostic.is_error();
+        self.errors += usize::from(diagnostic.is_error());
         let diagnostic = self.with_diagnostic_context(diagnostic);
         self.report.push(diagnostic, self.cfg.max_diagnostics);
     }
@@ -370,6 +390,20 @@ impl<'a> FunctionVerifier<'a> {
             Some(Value::Immediate { imm, .. }) => Some(*imm),
             _ => None,
         }
+    }
+
+    /// The instructions of the layout, block by block.
+    pub(super) fn layout_insts(&self) -> Vec<InstId> {
+        self.block_order
+            .iter()
+            .flat_map(|block| {
+                self.block_to_insts
+                    .get(block)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+            })
+            .collect()
     }
 
     pub(super) fn inst_location(&self, inst: InstId) -> Location {

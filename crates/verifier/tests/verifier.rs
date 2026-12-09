@@ -1,8 +1,13 @@
 use sonatina_ir::{
-    GlobalVariableData, I256, Immediate, InstDowncastMut, Linkage, Signature, Type, Value, ValueId,
+    Function, GlobalVariableData, I256, Immediate, InstDowncastMut, InstId, Linkage, Signature,
+    Type, Value, ValueId,
     builder::ModuleBuilder,
     global_variable::GvInitializer,
-    inst::{arith::Add, control_flow::BrTable, data::Gep},
+    inst::{
+        arith::Add,
+        control_flow::BrTable,
+        data::{Gep, Mload, Mstore},
+    },
     ir_writer::ModuleWriter,
     isa::{evm::Evm, wasm32::Wasm32},
     module::{FuncRef, ModuleCtx},
@@ -11,26 +16,26 @@ use sonatina_ir::{
 use sonatina_parser::parse_module;
 use sonatina_triple::TargetTriple;
 use sonatina_verifier::{
-    DiagnosticCode, ModuleBuilderVerifyExt, ParseVerifyError, VerificationLevel, VerifierConfig,
-    build_and_verify, parse_and_verify_module, verify_function_signature, verify_module,
-    verify_module_invariants,
+    DiagnosticCode, ModuleBuilderVerifyExt, ParseVerifyError, VerificationLevel,
+    VerificationReport, VerifierConfig, build_and_verify, parse_and_verify_module,
+    verify_function_signature, verify_module, verify_module_invariants,
 };
 
-fn has_code(report: &sonatina_verifier::VerificationReport, code: &str) -> bool {
+fn has_code(report: &VerificationReport, code: &str) -> bool {
     report
         .diagnostics
         .iter()
         .any(|diagnostic| diagnostic.code.as_str() == code)
 }
 
-fn has_message(report: &sonatina_verifier::VerificationReport, message: &str) -> bool {
+fn has_message(report: &VerificationReport, message: &str) -> bool {
     report
         .diagnostics
         .iter()
         .any(|diagnostic| diagnostic.message == message)
 }
 
-fn diagnostic_fingerprint(report: &sonatina_verifier::VerificationReport) -> Vec<String> {
+fn diagnostic_fingerprint(report: &VerificationReport) -> Vec<String> {
     report
         .diagnostics
         .iter()
@@ -2614,6 +2619,191 @@ func public %entry(v0.i32, v1.i32) -> i32 {
     assert!(has_code(&report, "IR0001"), "expected IR0001, got {report}");
 }
 
+/// Verifies, at `Standard` and at `Full`, an EVM module with the `header`
+/// lines whose `%entry(v0.i256)` runs `body`, after `edit` has changed the
+/// first instruction of `body`.
+fn verify_edited_evm_entry(
+    header: &str,
+    body: &str,
+    edit: impl FnOnce(&mut Function, InstId),
+) -> [(VerificationLevel, VerificationReport); 2] {
+    let src = format!(
+        r#"
+target = "evm-ethereum-osaka"
+{header}
+func public %entry(v0.i256) {{
+    block0:
+        {body}
+}}
+"#
+    );
+    let module = parse_module(&src).expect("module should parse").module;
+    module.func_store.modify(module.funcs()[0], |func| {
+        let block = func.layout.entry_block().expect("entry block should exist");
+        let inst = func.layout.first_inst_of(block).expect("body should exist");
+        edit(func, inst);
+    });
+    [VerificationLevel::Standard, VerificationLevel::Full].map(|level| {
+        (
+            level,
+            verify_module(&module, &VerifierConfig::for_level(level)),
+        )
+    })
+}
+
+/// Gives the `mload` or `mstore` `inst` a function type, which has no size.
+fn set_function_type(func: &mut Function, inst: InstId) {
+    let func_ty = func
+        .ctx()
+        .with_ty_store_mut(|store| store.make_func(&[], &[]));
+    let is = func.inst_set();
+    if let Some(load) = <&mut Mload as InstDowncastMut>::downcast_mut(is, func.dfg.inst_mut(inst)) {
+        *load.ty_mut() = func_ty;
+    } else {
+        let store = <&mut Mstore as InstDowncastMut>::downcast_mut(is, func.dfg.inst_mut(inst))
+            .expect("the instruction should be mload or mstore");
+        *store.ty_mut() = func_ty;
+    }
+}
+
+const EVM_REGION_HEADERS: [&str; 2] = ["", "evm_fixed_memory_limit = 0x400"];
+
+#[test]
+fn evm_region_check_tolerates_missing_operands() {
+    for header in EVM_REGION_HEADERS {
+        // The operand at `index` becomes a value outside the DFG.
+        for (body, index) in [
+            ("evm_return 0.i256 32.i256;", 0),
+            ("evm_revert 0.i256 32.i256;", 1),
+            ("evm_mcopy 0.i256 32.i256 32.i256;\n        return;", 2),
+            ("memcopy 0.i256 32.i256 32.i256;\n        return;", 2),
+            (
+                "v1.i256 = evm_mload_bytes 0.i256 32.i256;\n        return;",
+                1,
+            ),
+        ] {
+            let reports = verify_edited_evm_entry(header, body, |func, inst| {
+                let missing = ValueId::from_u32(func.dfg.values.len() as u32 + 1000);
+                let mut operand = 0;
+                func.dfg.inst_mut(inst).for_each_value_mut(&mut |value| {
+                    if operand == index {
+                        *value = missing;
+                    }
+                    operand += 1;
+                });
+            });
+            for (level, report) in reports {
+                assert!(
+                    has_code(&report, "IR0001"),
+                    "{level:?} `{header}` `{body}`: expected IR0001, got {report}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn evm_region_check_tolerates_deleted_results() {
+    for header in EVM_REGION_HEADERS {
+        for body in [
+            "v1.i256 = evm_calldata_load 0.i256;\n        return;",
+            "v1.i256 = evm_calldata_load 0.i256;\n        evm_return 0.i256 32.i256;",
+        ] {
+            let reports = verify_edited_evm_entry(header, body, |func, inst| {
+                let result = func
+                    .dfg
+                    .inst_result(inst)
+                    .expect("evm_calldata_load should have a result");
+                func.dfg.delete_value(result);
+            });
+            for (level, report) in reports {
+                assert!(
+                    has_code(&report, "IR0701"),
+                    "{level:?} `{header}` `{body}`: expected IR0701, got {report}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn evm_region_check_tolerates_unstorable_memory_types() {
+    for header in EVM_REGION_HEADERS {
+        for body in [
+            "v1.i256 = mload 0.i256 i256;\n        return;",
+            "mstore 0.i256 v0 i256;\n        evm_return 0.i256 32.i256;",
+        ] {
+            for (level, report) in verify_edited_evm_entry(header, body, set_function_type) {
+                assert!(
+                    has_code(&report, "IR0605"),
+                    "{level:?} `{header}` `{body}`: expected IR0605, got {report}"
+                );
+            }
+        }
+    }
+}
+
+/// Both instructions leave the region, and the `mload`, of a function type,
+/// fails its type rules. A module that declares a limit skips only the
+/// `mload`; one that declares none skips the function, since the payload
+/// classifier reads whole halt blocks.
+#[test]
+fn evm_region_check_skips_ill_typed_instructions() {
+    let body =
+        "v1.i256 = mload 2048.i256 i256;\n        mstore 2048.i256 v0 i256;\n        return;";
+    for (header, expected) in [("evm_fixed_memory_limit = 0x400", 1), ("", 0)] {
+        for (level, report) in verify_edited_evm_entry(header, body, set_function_type) {
+            let fixed_memory = report
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == DiagnosticCode::EvmFixedMemoryOutOfBounds)
+                .count();
+            assert!(
+                has_code(&report, "IR0605") && fixed_memory == expected,
+                "{level:?} `{header}`: expected IR0605 and {expected} IR0612, got {report}"
+            );
+        }
+    }
+}
+
+/// The deleted `evm_calldata_load` result skips the region check even when
+/// the `mload` type error has filled the report.
+#[test]
+fn evm_region_check_counts_errors_past_max_diagnostics() {
+    let src = r#"
+target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x400
+func public %entry() {
+    block0:
+        v0.i256 = mload 2048.i256 i256;
+        v1.i256 = evm_calldata_load 0.i256;
+        return;
+}
+"#;
+    let module = parse_module(src).expect("module should parse").module;
+    module.func_store.modify(module.funcs()[0], |func| {
+        let block = func.layout.entry_block().expect("entry block should exist");
+        let load = func
+            .layout
+            .first_inst_of(block)
+            .expect("mload should exist");
+        set_function_type(func, load);
+        let calldata_load = func
+            .layout
+            .next_inst_of(load)
+            .expect("evm_calldata_load should exist");
+        let result = func
+            .dfg
+            .inst_result(calldata_load)
+            .expect("result should exist");
+        func.dfg.delete_value(result);
+    });
+    let mut cfg = VerifierConfig::for_level(VerificationLevel::Standard);
+    cfg.max_diagnostics = 1;
+    let report = verify_module(&module, &cfg);
+    assert!(has_code(&report, "IR0605"), "expected IR0605, got {report}");
+}
+
 #[test]
 fn inst_diagnostic_includes_function_name_and_opcode_context() {
     let src = r#"
@@ -4120,9 +4310,9 @@ func public %bad() -> i256 {
 }
 
 #[test]
-fn evm_fixed_memory_limit_is_checked_only_when_declared() {
+fn evm_fixed_memory_limit_defaults_to_0xa0_and_keeps_the_free_pointer_when_undeclared() {
     let cfg = VerifierConfig::for_level(VerificationLevel::Full);
-    let source = |header: &str| {
+    let source = |header: &str, access: &str| {
         format!(
             r#"
 target = "evm-ethereum-osaka"
@@ -4130,27 +4320,104 @@ target = "evm-ethereum-osaka"
 func public %f(v0.i256) {{
     block0:
         mstore 64.i256 v0 i256;
-        mstore 512.i256 v0 i256;
+        {access}
         return;
 }}
 "#
         )
     };
-    assert!(parse_and_verify_module(&source(""), &cfg).is_ok());
-    let Err(ParseVerifyError::Verify(report)) =
-        parse_and_verify_module(&source("evm_fixed_memory_limit = 0x400"), &cfg)
-    else {
-        panic!("a declared limit rejects the free-pointer slot");
-    };
-    assert_eq!(
-        report
+    let rejections = |source: &str| match parse_and_verify_module(source, &cfg) {
+        Ok(_) => 0,
+        Err(ParseVerifyError::Verify(report)) => report
             .diagnostics
             .iter()
             .filter(|d| d.code == DiagnosticCode::EvmFixedMemoryOutOfBounds)
             .count(),
-        1,
-        "{report}"
+        Err(err) => panic!("{err:?}"),
+    };
+    // A module that declares no limit shares the free pointer and gets
+    // `[0, 0xa0)` less the dynamic stack pointer slot.
+    for (access, rejected) in [
+        ("mstore 96.i256 v0 i256;", 0),
+        // solcore-rs reads its zero slot at `0x60`, the last word below the
+        // dynamic stack pointer slot.
+        ("v1.i256 = mload 96.i256 i256;", 0),
+        ("v1.i256 = mload 97.i256 i256;", 1),
+        ("mstore 128.i256 v0 i256;", 1),
+        ("mstore 144.i256 v0 i256;", 1),
+        ("mstore 160.i256 v0 i256;", 1),
+        ("mstore 512.i256 v0 i256;", 1),
+    ] {
+        assert_eq!(rejections(&source("", access)), rejected, "{access}");
+    }
+    // A declared limit covers the high access but rejects the free-pointer
+    // slot.
+    assert_eq!(
+        rejections(&source(
+            "evm_fixed_memory_limit = 0x400",
+            "mstore 512.i256 v0 i256;"
+        )),
+        1
     );
+}
+
+#[test]
+fn evm_halt_payload_may_leave_the_default_region_when_undeclared() {
+    let cfg = VerifierConfig::for_level(VerificationLevel::Full);
+    let rejections = |body: &str| {
+        let source = format!(
+            r#"
+target = "evm-ethereum-osaka"
+func private %g() {{
+    block0:
+        return;
+}}
+func public %f(v0.i256) {{
+    block0:
+        {body}
+}}
+"#
+        );
+        match parse_and_verify_module(&source, &cfg) {
+            Ok(_) => 0,
+            Err(ParseVerifyError::Verify(report)) => report
+                .diagnostics
+                .iter()
+                .filter(|d| d.code == DiagnosticCode::EvmFixedMemoryOutOfBounds)
+                .count(),
+            Err(err) => panic!("{err:?}"),
+        }
+    };
+    // The payload of the halt that follows, and the halt's own read, may lie
+    // anywhere; the same write is checked when something else runs between.
+    for (body, rejected) in [
+        (
+            "mstore 128.i256 v0 i256;\n        evm_return 128.i256 32.i256;",
+            0,
+        ),
+        (
+            "mstore 512.i256 v0 i256;\n        evm_revert 512.i256 32.i256;",
+            0,
+        ),
+        (
+            "mstore 128.i256 v0 i256;\n        v1.i256 = mload 128.i256 i256;\n        evm_return 128.i256 32.i256;",
+            3,
+        ),
+        (
+            "mstore 128.i256 v0 i256;\n        call %g;\n        evm_return 128.i256 32.i256;",
+            2,
+        ),
+        (
+            "mstore 128.i256 v0 i256;\n        v1.i256 = mload 0.i256 i256;\n        evm_return 128.i256 32.i256;",
+            2,
+        ),
+        (
+            "mstore 128.i256 v0 i256;\n        v1.i256 = mload 128.i256 i256;\n        mstore 0.i256 v1 i256;\n        evm_return 0.i256 32.i256;",
+            2,
+        ),
+    ] {
+        assert_eq!(rejections(body), rejected, "{body}");
+    }
 }
 
 #[test]
@@ -4165,6 +4432,7 @@ fn evm_fixed_memory_limit_zero_rejects_every_fixed_access_but_memory_free_termin
         "evm_revert 0.i256 0.i256;",
         "evm_return 0.i256 0.i256;",
         "evm_return_code 0.i256 v0;",
+        "evm_revert_word 1.i256 v0;",
     ] {
         let result = parse_and_verify_module(&module(body), &cfg);
         assert!(result.is_ok(), "{body}: {:?}", result.err());

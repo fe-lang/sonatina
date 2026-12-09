@@ -569,6 +569,9 @@ fn speed_inliner_config() -> InlinerConfig {
         duplicated_block_penalty: 1,
         multi_use_inst_free_allowance: 5,
         multi_use_excess_inst_penalty: 1,
+        // Inlining a call in a loop copies the callee once and saves the
+        // call's overhead on every iteration.
+        loop_calls_skip_multi_use_penalty: true,
         loop_penalty: 32,
         scalarization_bonus_cap: 10,
         scalarization_helper_cluster_bonus: 4,

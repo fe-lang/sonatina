@@ -1,0 +1,40 @@
+target = "evm-ethereum-osaka"
+type @E = enum { #A, #B(i256) };
+type @S = { objref<i256>, i256 };
+
+func private %sink(v0.@S) {
+block0:
+ return;
+}
+
+func private %entry(v100.i1, v101.i1) -> i256 {
+block0:
+ v0.objref<i256> = obj.alloc i256;
+ obj.store v0 1.i256;
+ v1.objref<@E> = obj.alloc @E;
+ enum.write_variant v1 #B 5.i256;
+ v2.objref<@S> = obj.alloc @S;
+ v3.objref<objref<i256>> = obj.proj v2 0.i8;
+ obj.store v3 v0;
+ v4.@S = obj.load v2;
+ v5.objref<@S> = obj.alloc @S;
+ v6.@S = obj.load v5;
+ br v100 block1 block2;
+block1:
+ jump block6;
+block2:
+ br v101 block3 block4;
+block3:
+ jump block5;
+block4:
+ jump block5;
+block5:
+ v40.@S = phi (v6 block3) (v4 block4);
+ jump block6;
+block6:
+ v50.@S = phi (zero.@S block1) (v40 block5);
+ call %sink v50;
+ v51.@E = obj.load v1;
+ v52.i256 = enum.extract v51 #B 0.i8;
+ return v52;
+}

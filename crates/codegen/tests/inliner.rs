@@ -753,6 +753,63 @@ func public %caller(v0.i32, v1.i32) -> i32 {
 }
 
 #[test]
+fn terminating_splice_counts_revert_word_as_its_expansion() {
+    // `%fail` adds five values and reverts with the last: spelled with
+    // `evm_revert_word` or with the two stores and `evm_revert` it stands
+    // for, its body weighs 7 against the cap.
+    let tail = [
+        "evm_revert_word 1313373041.i32 v5;",
+        "mstore 0.i256 35408467139433450592217433187231851964531694900788300625387963629091585785856.i256 i256;\n        mstore 4.i256 v5 i256;\n        evm_revert 0.i256 36.i256;",
+    ];
+    for tail in tail {
+        let source = format!(
+            r#"
+target = "evm-ethereum-osaka"
+
+func private %fail(v0.i256) {{
+    block0:
+        v1.i256 = add v0 1.i256;
+        v2.i256 = add v1 2.i256;
+        v3.i256 = add v2 3.i256;
+        v4.i256 = add v3 4.i256;
+        v5.i256 = add v4 5.i256;
+        {tail}
+}}
+
+func public %caller(v0.i1, v1.i256, v2.i256) {{
+    block0:
+        br v0 block1 block2;
+
+    block1:
+        call %fail v1;
+        return;
+
+    block2:
+        call %fail v2;
+        return;
+}}
+"#
+        );
+        for (cap, spliced) in [(6, 0), (7, 2)] {
+            let mut parsed = sonatina_parser::parse_module(&source)
+                .unwrap_or_else(|errs| panic!("parse failed: {errs:?}"));
+            let stats = Inliner::new(InlinerConfig {
+                splice_max_insts: cap,
+                ..Default::default()
+            })
+            .run(&mut parsed.module);
+            assert_module_verified(&parsed.module);
+            assert_eq!(
+                stats.calls_spliced,
+                spliced,
+                "cap {cap}, tail `{tail}`:\n{}",
+                dump_module(&parsed.module)
+            );
+        }
+    }
+}
+
+#[test]
 fn inliner_splices_multi_result_callees_without_legalizing_them() {
     let source = r#"
 target = "evm-ethereum-osaka"
@@ -2496,6 +2553,34 @@ const STRAIGHT_BODY: &str = "    block0:
         v7.i256 = zext v6 i256;
         return v7;";
 
+/// A one-block `%at` of 14 instructions, for `LOOP_BODY` and
+/// `STRAIGHT_BODY`: its second call site charges 9 for the copy.
+const MIXED_READ: &str = r#"
+target = "evm-ethereum-london"
+
+func private %at(v0.i256, v1.i256, v2.i256) -> i8 {
+    block0:
+        v3.i256 = add v0 v2;
+        v4.i256 = mul v3 v1;
+        v5.i256 = xor v4 v3;
+        v6.i256 = add v5 v4;
+        v7.i256 = mul v6 v5;
+        v8.i256 = xor v7 v6;
+        v9.i256 = add v8 v7;
+        v10.i256 = mul v9 v8;
+        v11.i256 = xor v10 v9;
+        v12.i256 = add v11 v10;
+        v13.i256 = mul v12 v11;
+        v14.i256 = xor v13 v12;
+        v15.i8 = trunc v14 i8;
+        return v15;
+}
+
+func public %caller(v0.i256, v1.i256, v2.i256) -> i256 {
+BODY
+}
+"#;
+
 #[test]
 fn native_inliner_sizes_multi_limb_casts_as_free() {
     // A six-limb modular doubling as multi-limb arithmetic lowers: each limb
@@ -2730,6 +2815,35 @@ fn full_inliner_credits_call_overhead_per_loop_iteration() {
             inlined,
             "scale {scale}:\n{dumped}"
         );
+    }
+}
+
+#[test]
+fn full_inliner_skips_multi_use_penalty_in_loops() {
+    for (body, skip, inlined) in [
+        (LOOP_BODY, false, false),
+        (LOOP_BODY, true, true),
+        (STRAIGHT_BODY, true, false),
+    ] {
+        let source = MIXED_READ.replace("BODY", body);
+        let mut parsed = sonatina_parser::parse_module(&source)
+            .unwrap_or_else(|errs| panic!("parse failed: {errs:?}"));
+        let module = &mut parsed.module;
+
+        let mut cfg = full_only_inliner_test_config();
+        cfg.inline_threshold = 8;
+        cfg.inline_threshold_cold = 4;
+        cfg.loop_calls_skip_multi_use_penalty = skip;
+        let stats = Inliner::new(cfg).run(module);
+        assert_module_verified(module);
+
+        let dumped = dump_module(module);
+        assert_eq!(
+            !dumped.contains("call %at"),
+            inlined,
+            "skip {skip}:\n{dumped}"
+        );
+        assert_eq!(stats.skipped_cost > 0, !inlined, "skip {skip}:\n{dumped}");
     }
 }
 
@@ -3074,6 +3188,70 @@ func public %caller(v0.i1, v1.i32, v2.i32) -> i32 {
     let mut cfg = full_only_inliner_test_config();
     cfg.max_single_use_caller_insts = 0;
     cfg.max_growth_per_caller = 7;
+    cfg.max_total_growth = 64;
+    cfg.inline_threshold = 1000;
+    cfg.inline_threshold_cold = 1000;
+
+    let mut inliner = Inliner::new(cfg);
+    let stats = inliner.run(module);
+    assert_module_verified(module);
+
+    let dumped = dump_module(module);
+    assert_eq!(stats.full_calls_inlined, 1);
+    assert!(
+        dumped.contains("call %left") ^ dumped.contains("call %right"),
+        "one call should remain once the caller growth cap is reached:\n{dumped}"
+    );
+    assert!(stats.skipped_caller_growth > 0);
+}
+
+#[test]
+fn full_inliner_net_growth_counts_revert_word_as_its_expansion() {
+    // Each callee adds a branch, an `evm_revert_word` (two stores and a
+    // revert), an add and a jump: 6 by `inst_size`. A cap of 11 fits one.
+    let source = r#"
+target = "evm-ethereum-osaka"
+
+func private %left(v0.i1, v1.i32) -> i32 {
+    block0:
+        br v0 block1 block2;
+
+    block1:
+        evm_revert_word 1313373041.i32 17.i256;
+
+    block2:
+        v2.i32 = add v1 1.i32;
+        return v2;
+}
+
+func private %right(v0.i1, v1.i32) -> i32 {
+    block0:
+        br v0 block1 block2;
+
+    block1:
+        evm_revert_word 1313373041.i32 17.i256;
+
+    block2:
+        v2.i32 = add v1 2.i32;
+        return v2;
+}
+
+func public %caller(v0.i1, v1.i32, v2.i32) -> i32 {
+    block0:
+        v3.i32 = call %left v0 v1;
+        v4.i32 = call %right v0 v2;
+        v5.i32 = add v3 v4;
+        return v5;
+}
+"#;
+
+    let mut parsed = sonatina_parser::parse_module(source)
+        .unwrap_or_else(|errs| panic!("parse failed: {errs:?}"));
+    let module = &mut parsed.module;
+
+    let mut cfg = full_only_inliner_test_config();
+    cfg.max_single_use_caller_insts = 0;
+    cfg.max_growth_per_caller = 11;
     cfg.max_total_growth = 64;
     cfg.inline_threshold = 1000;
     cfg.inline_threshold_cold = 1000;

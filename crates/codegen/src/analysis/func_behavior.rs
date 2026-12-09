@@ -3,10 +3,13 @@ use std::collections::BTreeSet;
 use cranelift_entity::SecondaryMap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sonatina_ir::{
-    BlockId, ControlFlowGraph, FuncEffectSummary, Function, InstDowncast, Module, OtherEffects,
+    BlockId, ControlFlowGraph, FuncEffectSummary, Function, InstDowncast, Module,
     inst::{
         control_flow,
-        evm::{EvmInvalid, EvmReturn, EvmReturnCode, EvmRevert, EvmSelfDestruct, EvmStop},
+        evm::{
+            EvmInvalid, EvmReturn, EvmReturnCode, EvmRevert, EvmRevertWord, EvmSelfDestruct,
+            EvmStop,
+        },
     },
     module::FuncRef,
 };
@@ -48,9 +51,7 @@ pub(crate) fn export(module: &Module) -> Vec<FuncSummary> {
                 will_return: effects.will_return,
                 reads: effects.may_observe_state(),
                 writes: effects.may_write_memory(),
-                mutates: effects
-                    .other
-                    .intersects(OtherEffects::MUTATE | OtherEffects::ALLOC),
+                mutates: effects.may_mutate_state(),
             }
         })
         .collect()
@@ -534,6 +535,7 @@ pub(crate) fn is_committing_exit(func: &Function, inst: sonatina_ir::InstId) -> 
     }
 
     <&EvmRevert as InstDowncast>::downcast(is, inst_data).is_none()
+        && <&EvmRevertWord as InstDowncast>::downcast(is, inst_data).is_none()
         && <&EvmInvalid as InstDowncast>::downcast(is, inst_data).is_none()
         && <&control_flow::Unreachable as InstDowncast>::downcast(is, inst_data).is_none()
 }
@@ -709,6 +711,74 @@ func private %caller_revert() {
         let caller_revert_effects = module.ctx.func_effects(caller_revert);
         assert!(caller_revert_effects.noreturn);
         assert!(!caller_revert_effects.may_commit_visible_writes);
+    }
+
+    /// A function the analysis has not seen reads what `unknown_call` says, that it may
+    /// do anything, and is exported as one that mutates; analyzed, a function mutates if
+    /// it writes memory, changes other state or allocates, as the passes that elide a
+    /// call read it.
+    #[test]
+    fn export_says_an_unanalyzed_function_mutates() {
+        let module = parse(
+            r#"
+target = "evm-ethereum-osaka"
+
+func private %pure(v0.i256) -> i256 {
+    block0:
+        v1.i256 = add v0 1.i256;
+        return v1;
+}
+
+func private %memory(v0.i256) {
+    block0:
+        mstore 0.i256 v0 i256;
+        return;
+}
+
+func private %storage(v0.i256) {
+    block0:
+        evm_sstore 1.i256 v0;
+        return;
+}
+"#,
+        );
+        let summaries = |module: &Module| -> Vec<_> {
+            let mut summaries: Vec<_> = export(module)
+                .into_iter()
+                .map(|summary| (summary.func.clone(), summary))
+                .collect();
+            summaries.sort_by(|a, b| a.0.cmp(&b.0));
+            summaries
+                .into_iter()
+                .map(|(name, s)| {
+                    (
+                        name,
+                        s.reads,
+                        s.writes,
+                        s.mutates,
+                        s.noreturn,
+                        s.will_return,
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(
+            summaries(&module),
+            [
+                ("memory".to_string(), true, true, true, false, false),
+                ("pure".to_string(), true, true, true, false, false),
+                ("storage".to_string(), true, true, true, false, false),
+            ]
+        );
+        analyze_module(&module);
+        assert_eq!(
+            summaries(&module),
+            [
+                ("memory".to_string(), false, true, true, false, true),
+                ("pure".to_string(), false, false, false, false, true),
+                ("storage".to_string(), false, true, true, false, true),
+            ]
+        );
     }
 
     #[test]

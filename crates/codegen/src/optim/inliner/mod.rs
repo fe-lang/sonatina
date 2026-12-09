@@ -176,6 +176,11 @@ pub struct InlinerConfig {
     pub duplicated_block_penalty: i32,
     pub multi_use_inst_free_allowance: usize,
     pub multi_use_excess_inst_penalty: i32,
+    /// Charge a call inside a loop of its caller no
+    /// `multi_use_excess_inst_penalty`: inlining copies the callee once, while
+    /// the call pays its overhead on every iteration. The size caps, the depth
+    /// limit and the growth budgets still bound the copies.
+    pub loop_calls_skip_multi_use_penalty: bool,
     pub loop_penalty: i32,
     pub scalarization_bonus_cap: i32,
     pub scalarization_helper_cluster_bonus: i32,
@@ -222,6 +227,7 @@ impl Default for InlinerConfig {
             duplicated_block_penalty: 1,
             multi_use_inst_free_allowance: 5,
             multi_use_excess_inst_penalty: 1,
+            loop_calls_skip_multi_use_penalty: false,
             loop_penalty: 20,
             scalarization_bonus_cap: 10,
             scalarization_helper_cluster_bonus: 4,

@@ -9,6 +9,8 @@ use crate::{
     types::{CompoundType, TypeStore},
 };
 
+pub mod terminal_payload;
+
 pub mod space {
     use crate::AddressSpaceId;
 

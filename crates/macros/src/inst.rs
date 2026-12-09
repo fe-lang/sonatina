@@ -257,6 +257,7 @@ impl InstStruct {
         let impl_inst_cast = self.impl_inst_cast();
         let impl_visitable = self.impl_visitable();
         let impl_inst_write = self.impl_inst_write();
+        let impl_record_effects = self.impl_record_effects();
         Ok(quote! {
            #impl_method
            #impl_inst_cast
@@ -264,6 +265,7 @@ impl InstStruct {
            #impl_inst_ext
            #impl_inst_write
            #impl_visitable
+           #impl_record_effects
         })
     }
 
@@ -578,6 +580,25 @@ impl InstStruct {
                 }
             }
         }
+    }
+
+    /// A kind that declares no side effect records none. `effects.rs` models
+    /// every kind that declares one.
+    fn impl_record_effects(&self) -> Option<proc_macro2::TokenStream> {
+        let struct_name = &self.struct_name;
+        self.side_effect.is_none().then(|| {
+            quote! {
+                impl crate::effects::RecordEffects for #struct_name {
+                    fn record_effects(
+                        &self,
+                        _: &crate::DataFlowGraph,
+                        _: crate::InstId,
+                        _: &mut dyn crate::effects::EffectSink,
+                    ) {
+                    }
+                }
+            }
+        })
     }
 
     fn impl_inst_ext(&self) -> proc_macro2::TokenStream {

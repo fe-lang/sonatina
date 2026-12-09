@@ -79,15 +79,21 @@ frontend contract.
   `DYN_SP_SLOT = [0x80, 0xa0)`. This holds whether the address is a literal,
   computed, or loaded from memory: every other nonzero-length access with no
   allocation origin is undefined behavior (U1), whether or not an optimizer
-  could fold its address to a constant. The backend never lets compiler-managed
-  memory (static arena, frames, heap, spills) interfere with a defined access:
-  it places the static arena at or above `L` rounded up to a word whenever some
-  access with no allocation origin has a non-literal address, and otherwise
-  above every literal range it sees. Fixed spill slots share `[0, 0x40)` with
-  such accesses under liveness rules (`fixed_slots.rs`). When the module
-  declares `L`, the verifier rejects constant accesses that leave `[0, L)` or
-  touch a backend-owned slot; it checks nothing for a module that declares
-  none.
+  could fold its address to a constant. A module that declares no limit is
+  promised only `[0, 0xa0)` less the two slots, and the shared free pointer
+  below: an access with no allocation origin at or above `0xa0`, at a literal
+  or a computed address, is undefined unless the module declares a limit that
+  covers it. The backend never lets compiler-managed memory (static arena,
+  frames, heap, spills) interfere with a defined access: it places the static
+  arena at or above `L` rounded up to a word whenever some access with no
+  allocation origin has a non-literal address, and otherwise above every
+  literal range it sees. Fixed spill slots share `[0, 0x40)` with such
+  accesses under liveness rules (`fixed_slots.rs`). When the module declares
+  `L`, the verifier rejects constant accesses that leave `[0, L)` or touch a
+  backend-owned slot. For a module that declares none it rejects constant
+  accesses that end above `0xa0` or touch `[0x80, 0xa0)`, except a halt's
+  payload (below), and leaves the free-pointer slot to the rules below and
+  dynamic-length accesses to the backend.
   - *Shared free pointer.* A module that declares no limit may load and store
     the word at `0x40` through the literal address `0x40`, to share the free
     pointer with `evm_malloc` (solcore-rs), but never through a computed
@@ -136,14 +142,19 @@ frontend contract.
     returns with the slot at or above its value before the call. Every live
     frame lies below the free pointer, out of reach of the module's
     allocations and scratch.
-  - *Fixed address, dynamic length.* In a module that declares a limit, the
-    verifier rejects an access at a literal address with a non-constant
-    length, terminal payloads included, since nothing bounds it by the limit.
-    In a module that declares none, the backend rejects it unless it writes the
-    payload of the `evm_return`/`evm_revert` that follows it; that exemption
-    only lets the backend leave the payload unreserved. Whether the address is literal depends on folding, so
-    `v = add 0 0; evm_keccak256 v n` compiles at `-O0` and is rejected at
-    `-O1`.
+  - *Halt payloads.* The payload of an `evm_return` or `evm_revert` at a
+    literal address is the write just before it when its length is dynamic,
+    or else the block's last effectful instructions, each writing only memory
+    at constant ranges inside it, that together cover it; the terminator's own
+    read belongs to it. In a module that declares no limit, a payload of
+    known or dynamic length may be written at any literal address, and the
+    backend reserves no memory for it. In a module that declares a limit it
+    must lie inside the region, and the verifier rejects an access at a
+    literal address with a non-constant length, payloads included, since
+    nothing bounds it by the limit. In a module that declares none, the
+    backend rejects such an access unless it is a payload. Whether an address
+    is literal depends on folding, so `v = add 0 0; evm_keccak256 v n`
+    compiles at `-O0` and is rejected at `-O1`.
 - **E3.** A pointer written to linear memory and read back preserves its
   allocation origin. A pointer written to storage, transient storage, logs, or
   returndata and read back loses its allocation origin and falls under E2.
@@ -153,6 +164,10 @@ frontend contract.
   higher-IR semantics returns `code[off..off+len]` directly without touching IR
   memory. It lowers to `CODECOPY 0 off len; RETURN 0 len` at machine lowering,
   preserving E2 for contract init sections with zero immutable slots.
+- **E6.** `evm_revert_word sel word` is a memory-free terminal instruction whose
+  higher-IR semantics reverts with the 36 bytes of the four low bytes of `sel`
+  and then `word`, without touching IR memory. It lowers to
+  `MSTORE 0 (sel << 224); MSTORE 4 word; REVERT 0 36` at machine lowering.
 
 ## Undefined Behavior (Complete List)
 

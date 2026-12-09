@@ -1,0 +1,686 @@
+#! A counter that starts at a value and steps up by immediates that cannot
+#! wrap stays at least that value, whatever the value's range. A guard on the
+#! counter dominating the step, or the step's own overflow edge, keeps the
+#! step from wrapping. A guard on the stepped value does not, nor does a
+#! signed one, one a merge bypasses, a dynamic bound that is not strict or
+#! does not bound a unit step, an immediate bound past the step's room in the
+#! counter's width, the overflow edge's other side, or another sum's flag.
+
+target = "evm-ethereum-osaka"
+
+# sameln: func public %start_test_before_guard_folds(v0.i256) -> i256 {
+# not:         br v3
+# check:       br v4 block3 block4;
+func public %start_test_before_guard_folds(v0.i256) -> i256 {
+block0:
+    jump block1;
+
+block1:
+    v2.i256 = phi (v0 block0) (v5 block3);
+    v3.i1 = gt v0 v2;
+    br v3 block4 block2;
+
+block2:
+    v4.i1 = lt v2 3.i256;
+    br v4 block3 block4;
+
+block3:
+    v5.i256 = add v2 1.i256;
+    jump block1;
+
+block4:
+    return v2;
+}
+
+# sameln: func public %start_test_of_stepped_value_folds(v0.i256) -> i256 {
+# check:       br v4 block2 block3;
+# not:         br v5
+# check:       jump block1;
+func public %start_test_of_stepped_value_folds(v0.i256) -> i256 {
+block0:
+    jump block1;
+
+block1:
+    v2.i256 = phi (v0 block0) (v3 block2);
+    v4.i1 = lt v2 3.i256;
+    br v4 block2 block3;
+
+block2:
+    v3.i256 = add v2 1.i256;
+    v5.i1 = gt v0 v3;
+    br v5 block3 block1;
+
+block3:
+    return v2;
+}
+
+# sameln: func public %overflow_edge_bounds_step(v0.i256, v1.i256) -> i256 {
+# not:         br v3
+# check:       br v4 block4 block3;
+func public %overflow_edge_bounds_step(v0.i256, v1.i256) -> i256 {
+block0:
+    jump block1;
+
+block1:
+    v2.i256 = phi (v0 block0) (v5 block3);
+    v3.i1 = lt v2 v0;
+    br v3 block4 block2;
+
+block2:
+    v4.i1 = eq v2 v1;
+    br v4 block4 block3;
+
+block3:
+    (v5.i256, v6.i1) = uaddo v2 2.i256;
+    br v6 block4 block1;
+
+block4:
+    return v2;
+}
+
+# sameln: func public %latches_and_entries_agree(v0.i256, v1.i1) -> i256 {
+# not:         br v3
+# check:       br v4 block3 block4;
+func public %latches_and_entries_agree(v0.i256, v1.i1) -> i256 {
+block0:
+    br v1 block5 block6;
+
+block5:
+    jump block1;
+
+block6:
+    jump block1;
+
+block1:
+    v2.i256 = phi (v0 block5) (v0 block6) (v5 block3) (v7 block7) (v0 block8);
+    v3.i1 = gt v0 v2;
+    br v3 block4 block2;
+
+block2:
+    v4.i1 = le v2 9.i256;
+    br v4 block3 block4;
+
+block3:
+    v5.i256 = add v2 7.i256;
+    v6.i1 = eq v5 v0;
+    br v6 block7 block1;
+
+block7:
+    v7.i256 = add 1.i256 v2;
+    v8.i1 = is_zero v7;
+    br v8 block8 block1;
+
+block8:
+    jump block1;
+
+block4:
+    return v2;
+}
+
+# sameln: func public %offsets_of_start_and_counter(v0.i256) -> i256 {
+# not:         br v6
+# not:         br v8
+# check:       br v4 block3 block4;
+func public %offsets_of_start_and_counter(v0.i256) -> i256 {
+block0:
+    v1.i1 = lt v0 100.i256;
+    br v1 block1 block6;
+
+block6:
+    return 0.i256;
+
+block1:
+    v2.i256 = phi (v0 block0) (v5 block3);
+    v3.i256 = add v2 5.i256;
+    v7.i256 = add v0 3.i256;
+    v6.i1 = lt v3 v7;
+    br v6 block4 block2;
+
+block2:
+    v8.i1 = le v7 v3;
+    br v8 block5 block4;
+
+block5:
+    v4.i1 = lt v2 1000.i256;
+    br v4 block3 block4;
+
+block3:
+    v5.i256 = add v2 1.i256;
+    jump block1;
+
+block4:
+    return v2;
+}
+
+# sameln: func public %unguarded_counter_can_wrap(v0.i256, v1.i256) -> i256 {
+# check:       br v3 block4 block2;
+func public %unguarded_counter_can_wrap(v0.i256, v1.i256) -> i256 {
+block0:
+    jump block1;
+
+block1:
+    v2.i256 = phi (v0 block0) (v5 block3);
+    v3.i1 = gt v0 v2;
+    br v3 block4 block2;
+
+block2:
+    v4.i1 = eq v2 v1;
+    br v4 block4 block3;
+
+block3:
+    v5.i256 = add v2 1.i256;
+    jump block1;
+
+block4:
+    return v2;
+}
+
+# sameln: func public %guard_on_stepped_value_proves_nothing(v0.i256, v1.i256) -> i256 {
+# check:       br v3 block3 block2;
+func public %guard_on_stepped_value_proves_nothing(v0.i256, v1.i256) -> i256 {
+block0:
+    jump block1;
+
+block1:
+    v2.i256 = phi (v0 block0) (v5 block2);
+    v3.i1 = gt v0 v2;
+    br v3 block3 block2;
+
+block2:
+    v5.i256 = add v2 1.i256;
+    v6.i1 = lt v5 v1;
+    br v6 block1 block3;
+
+block3:
+    return v2;
+}
+
+# sameln: func public %dynamic_guard_bounds_only_unit_steps(v0.i256, v1.i256) -> i256 {
+# check:       br v3 block4 block2;
+func public %dynamic_guard_bounds_only_unit_steps(v0.i256, v1.i256) -> i256 {
+block0:
+    jump block1;
+
+block1:
+    v2.i256 = phi (v0 block0) (v5 block3);
+    v3.i1 = gt v0 v2;
+    br v3 block4 block2;
+
+block2:
+    v4.i1 = lt v2 v1;
+    br v4 block3 block4;
+
+block3:
+    v5.i256 = add v2 2.i256;
+    jump block1;
+
+block4:
+    return v2;
+}
+
+# sameln: func public %decreasing_counter_keeps_its_test(v0.i256) -> i256 {
+# check:       br v3 block4 block2;
+func public %decreasing_counter_keeps_its_test(v0.i256) -> i256 {
+block0:
+    jump block1;
+
+block1:
+    v2.i256 = phi (v0 block0) (v5 block3);
+    v3.i1 = gt v0 v2;
+    br v3 block4 block2;
+
+block2:
+    v4.i1 = lt v2 3.i256;
+    br v4 block3 block4;
+
+block3:
+    v5.i256 = add v2 -1.i256;
+    jump block1;
+
+block4:
+    return v2;
+}
+
+# sameln: func public %reset_to_other_value_keeps_test(v0.i256) -> i256 {
+# check:       br v3 block4 block2;
+func public %reset_to_other_value_keeps_test(v0.i256) -> i256 {
+block0:
+    jump block1;
+
+block1:
+    v2.i256 = phi (v0 block0) (v5 block3) (v6 block5);
+    v3.i1 = gt v0 v2;
+    br v3 block4 block2;
+
+block2:
+    v4.i1 = lt v2 3.i256;
+    br v4 block3 block5;
+
+block3:
+    v5.i256 = add v2 1.i256;
+    jump block1;
+
+block5:
+    v6.i256 = shr 1.i256 v2;
+    v7.i1 = is_zero v6;
+    br v7 block4 block1;
+
+block4:
+    return v2;
+}
+
+# sameln: func public %signed_tests_keep_their_branches(v0.i256) -> i256 {
+# check:       br v3 block4 block2;
+# check:       br v8 block4 block3;
+func public %signed_tests_keep_their_branches(v0.i256) -> i256 {
+block0:
+    jump block1;
+
+block1:
+    v2.i256 = phi (v0 block0) (v5 block3);
+    v3.i1 = gt v0 v2;
+    br v3 block4 block2;
+
+block2:
+    v4.i1 = slt v2 3.i256;
+    br v4 block5 block4;
+
+block5:
+    v8.i1 = sgt v0 v2;
+    br v8 block4 block3;
+
+block3:
+    v5.i256 = add v2 1.i256;
+    jump block1;
+
+block4:
+    return v2;
+}
+
+# sameln: func public %counter_kept_on_an_edge_folds(v0.i256, v1.i1) -> i256 {
+# not:         br v3
+# check:       br v4 block5 block4;
+func public %counter_kept_on_an_edge_folds(v0.i256, v1.i1) -> i256 {
+block0:
+    jump block1;
+
+block1:
+    v2.i256 = phi (v0 block0) (v5 block3) (v2 block5);
+    v3.i1 = gt v0 v2;
+    br v3 block4 block2;
+
+block2:
+    v4.i1 = lt v2 3.i256;
+    br v4 block5 block4;
+
+block5:
+    br v1 block3 block1;
+
+block3:
+    v5.i256 = add v2 1.i256;
+    jump block1;
+
+block4:
+    return v2;
+}
+
+# sameln: func public %i8_bound_at_room_folds(v0.i8) -> i8 {
+# not:         br v3
+# check:       br v4 block3 block4;
+func public %i8_bound_at_room_folds(v0.i8) -> i8 {
+block0:
+    jump block1;
+
+block1:
+    v2.i8 = phi (v0 block0) (v5 block3);
+    v3.i1 = gt v0 v2;
+    br v3 block4 block2;
+
+block2:
+    v4.i1 = le v2 249.i8;
+    br v4 block3 block4;
+
+block3:
+    v5.i8 = add v2 6.i8;
+    jump block1;
+
+block4:
+    return v2;
+}
+
+# sameln: func public %i8_strict_bound_at_room_folds(v0.i8) -> i8 {
+# not:         br v3
+# check:       br v4 block3 block4;
+func public %i8_strict_bound_at_room_folds(v0.i8) -> i8 {
+block0:
+    jump block1;
+
+block1:
+    v2.i8 = phi (v0 block0) (v5 block3);
+    v3.i1 = gt v0 v2;
+    br v3 block4 block2;
+
+block2:
+    v4.i1 = lt v2 250.i8;
+    br v4 block3 block4;
+
+block3:
+    v5.i8 = add v2 6.i8;
+    jump block1;
+
+block4:
+    return v2;
+}
+
+# sameln: func public %stepped_counter_differs_from_its_start(v0.i256) -> i256 {
+# check:       br v4 block2 block4;
+# not:         br v6
+# not:         br v7
+func public %stepped_counter_differs_from_its_start(v0.i256) -> i256 {
+block0:
+    jump block1;
+
+block1:
+    v2.i256 = phi (v0 block0) (v5 block5);
+    v4.i1 = lt v2 3.i256;
+    br v4 block2 block4;
+
+block2:
+    v5.i256 = add v2 1.i256;
+    v6.i1 = eq v5 v0;
+    br v6 block4 block3;
+
+block3:
+    v7.i1 = ne v0 v5;
+    br v7 block5 block4;
+
+block5:
+    jump block1;
+
+block4:
+    return v2;
+}
+
+# sameln: func public %zero_bound_and_step_fold(v0.i256) -> i256 {
+# not:         br v3
+# check:       br v4 block3 block4;
+func public %zero_bound_and_step_fold(v0.i256) -> i256 {
+block0:
+    jump block1;
+
+block1:
+    v2.i256 = phi (v0 block0) (v5 block3);
+    v3.i1 = gt v0 v2;
+    br v3 block4 block2;
+
+block2:
+    v4.i1 = le v2 zero.i256;
+    br v4 block3 block4;
+
+block3:
+    v5.i256 = add v2 zero.i256;
+    jump block1;
+
+block4:
+    return v2;
+}
+
+# sameln: func public %guard_bypassed_by_merge_proves_nothing(v0.i256, v1.i1) -> i256 {
+# check:       br v3 block4 block2;
+func public %guard_bypassed_by_merge_proves_nothing(v0.i256, v1.i1) -> i256 {
+block0:
+    jump block1;
+
+block1:
+    v2.i256 = phi (v0 block0) (v5 block3);
+    v3.i1 = gt v0 v2;
+    br v3 block4 block2;
+
+block2:
+    v4.i1 = lt v2 3.i256;
+    br v4 block3 block5;
+
+block5:
+    br v1 block3 block4;
+
+block3:
+    v5.i256 = add v2 1.i256;
+    jump block1;
+
+block4:
+    return v2;
+}
+
+# sameln: func public %overflow_taken_edge_proves_nothing(v0.i256, v1.i256) -> i256 {
+# check:       br v3 block4 block2;
+func public %overflow_taken_edge_proves_nothing(v0.i256, v1.i256) -> i256 {
+block0:
+    jump block1;
+
+block1:
+    v2.i256 = phi (v0 block0) (v5 block3);
+    v3.i1 = lt v2 v0;
+    br v3 block4 block2;
+
+block2:
+    v4.i1 = eq v2 v1;
+    br v4 block4 block3;
+
+block3:
+    (v5.i256, v6.i1) = uaddo v2 2.i256;
+    br v6 block1 block4;
+
+block4:
+    return v2;
+}
+
+# sameln: func public %overflow_flag_is_not_the_sum(v0.i1) -> i1 {
+# check:       br v3 block3 block2;
+func public %overflow_flag_is_not_the_sum(v0.i1) -> i1 {
+block0:
+    jump block1;
+
+block1:
+    v2.i1 = phi (v0 block0) (v6 block2);
+    v3.i1 = lt v2 v0;
+    br v3 block3 block2;
+
+block2:
+    (v5.i1, v6.i1) = uaddo v2 0.i1;
+    br v6 block3 block1;
+
+block3:
+    return v2;
+}
+
+# sameln: func public %non_strict_dynamic_guard_proves_nothing(v0.i256, v1.i256) -> i256 {
+# check:       br v3 block4 block2;
+func public %non_strict_dynamic_guard_proves_nothing(v0.i256, v1.i256) -> i256 {
+block0:
+    jump block1;
+
+block1:
+    v2.i256 = phi (v0 block0) (v5 block3);
+    v3.i1 = gt v0 v2;
+    br v3 block4 block2;
+
+block2:
+    v4.i1 = le v2 v1;
+    br v4 block3 block4;
+
+block3:
+    v5.i256 = add v2 1.i256;
+    jump block1;
+
+block4:
+    return v2;
+}
+
+# sameln: func public %i8_bound_past_room_proves_nothing(v0.i8) -> i8 {
+# check:       br v3 block4 block2;
+func public %i8_bound_past_room_proves_nothing(v0.i8) -> i8 {
+block0:
+    jump block1;
+
+block1:
+    v2.i8 = phi (v0 block0) (v5 block3);
+    v3.i1 = gt v0 v2;
+    br v3 block4 block2;
+
+block2:
+    v4.i1 = le v2 250.i8;
+    br v4 block3 block4;
+
+block3:
+    v5.i8 = add v2 6.i8;
+    jump block1;
+
+block4:
+    return v2;
+}
+
+# sameln: func public %i8_strict_bound_past_room_proves_nothing(v0.i8) -> i8 {
+# check:       br v3 block4 block2;
+func public %i8_strict_bound_past_room_proves_nothing(v0.i8) -> i8 {
+block0:
+    jump block1;
+
+block1:
+    v2.i8 = phi (v0 block0) (v5 block3);
+    v3.i1 = gt v0 v2;
+    br v3 block4 block2;
+
+block2:
+    v4.i1 = lt v2 251.i8;
+    br v4 block3 block4;
+
+block3:
+    v5.i8 = add v2 6.i8;
+    jump block1;
+
+block4:
+    return v2;
+}
+
+# sameln: func public %bound_at_max_proves_nothing(v0.i256) -> i256 {
+# check:       br v3 block4 block2;
+func public %bound_at_max_proves_nothing(v0.i256) -> i256 {
+block0:
+    jump block1;
+
+block1:
+    v2.i256 = phi (v0 block0) (v5 block3);
+    v3.i1 = gt v0 v2;
+    br v3 block4 block2;
+
+block2:
+    v4.i1 = le v2 -1.i256;
+    br v4 block3 block4;
+
+block3:
+    v5.i256 = add v2 1.i256;
+    jump block1;
+
+block4:
+    return v2;
+}
+
+# sameln: func public %flag_of_another_sum_proves_nothing(v0.i256, v1.i256) -> i256 {
+# check:       br v3 block4 block2;
+func public %flag_of_another_sum_proves_nothing(v0.i256, v1.i256) -> i256 {
+block0:
+    jump block1;
+
+block1:
+    v2.i256 = phi (v0 block0) (v7 block3);
+    v3.i1 = lt v2 v0;
+    br v3 block4 block2;
+
+block2:
+    v4.i1 = eq v2 v1;
+    br v4 block4 block3;
+
+block3:
+    (v5.i256, v6.i1) = uaddo v2 1.i256;
+    (v7.i256, v8.i1) = uaddo v2 2.i256;
+    br v6 block4 block1;
+
+block4:
+    return v2;
+}
+
+# sameln: func public %offsets_that_can_wrap_keep_their_test(v0.i256, v1.i256) -> i256 {
+# check:       br v5 block4 block2;
+func public %offsets_that_can_wrap_keep_their_test(v0.i256, v1.i256) -> i256 {
+block0:
+    jump block1;
+
+block1:
+    v2.i256 = phi (v0 block0) (v7 block3);
+    v3.i256 = add v2 5.i256;
+    v4.i256 = add v0 3.i256;
+    v5.i1 = lt v3 v4;
+    br v5 block4 block2;
+
+block2:
+    v6.i1 = eq v2 v1;
+    br v6 block4 block3;
+
+block3:
+    (v7.i256, v8.i1) = uaddo v2 1.i256;
+    br v8 block4 block1;
+
+block4:
+    return v2;
+}
+
+# sameln: func public %counter_can_equal_its_start(v0.i256) -> i256 {
+# check:       br v3 block4 block2;
+# check:       br v6 block4 block5;
+func public %counter_can_equal_its_start(v0.i256) -> i256 {
+block0:
+    jump block1;
+
+block1:
+    v2.i256 = phi (v0 block0) (v5 block3);
+    v3.i1 = eq v2 v0;
+    br v3 block4 block2;
+
+block2:
+    v6.i1 = eq v0 v2;
+    br v6 block4 block5;
+
+block5:
+    v4.i1 = lt v2 3.i256;
+    br v4 block3 block4;
+
+block3:
+    v5.i256 = add v2 1.i256;
+    jump block1;
+
+block4:
+    return v2;
+}
+
+# sameln: func public %dynamic_step_proves_nothing(v0.i256, v1.i256) -> i256 {
+# check:       br v3 block4 block2;
+func public %dynamic_step_proves_nothing(v0.i256, v1.i256) -> i256 {
+block0:
+    jump block1;
+
+block1:
+    v2.i256 = phi (v0 block0) (v5 block3);
+    v3.i1 = gt v0 v2;
+    br v3 block4 block2;
+
+block2:
+    v4.i1 = lt v2 3.i256;
+    br v4 block3 block4;
+
+block3:
+    v5.i256 = add v2 v1;
+    jump block1;
+
+block4:
+    return v2;
+}

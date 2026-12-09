@@ -16,6 +16,7 @@
 
 # Output words are SAR, SHL, SHR for each shift count: 2^64, 2^128, 2^256 - 1.
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x1c0
 
 func public %entry() {
     block0:
@@ -29,16 +30,16 @@ func public %entry() {
         v7.i256 = sar -1.i256 v0;
         v8.i256 = shl -1.i256 v0;
         v9.i256 = shr -1.i256 v0;
-        evm_mstore 0.i256 v1;
-        evm_mstore 32.i256 v2;
-        evm_mstore 64.i256 v3;
-        evm_mstore 96.i256 v4;
-        evm_mstore 128.i256 v5;
-        evm_mstore 160.i256 v6;
-        evm_mstore 192.i256 v7;
-        evm_mstore 224.i256 v8;
-        evm_mstore 256.i256 v9;
-        evm_return 0.i256 288.i256;
+        evm_mstore 160.i256 v1;
+        evm_mstore 192.i256 v2;
+        evm_mstore 224.i256 v3;
+        evm_mstore 256.i256 v4;
+        evm_mstore 288.i256 v5;
+        evm_mstore 320.i256 v6;
+        evm_mstore 352.i256 v7;
+        evm_mstore 384.i256 v8;
+        evm_mstore 416.i256 v9;
+        evm_return 160.i256 288.i256;
 }
 
 object @Contract {

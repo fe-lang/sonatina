@@ -1,8 +1,8 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use sonatina_ir::{
-    BlockId, ControlFlowGraph, Function, Immediate, Linkage, Module,
-    inst::{control_flow, data},
+    BlockId, ControlFlowGraph, EffectCostClass, Function, Immediate, Linkage, Module,
+    inst::{control_flow, data, evm},
     module::{FuncHints, FuncRef},
 };
 
@@ -335,7 +335,9 @@ pub(super) fn decide_inline(
     if request.callee_call_count > 1 && summary.blocks > 1 {
         score += summary.blocks.saturating_sub(1) as i32 * config.duplicated_block_penalty;
     }
-    if request.callee_call_count > 1 {
+    if request.callee_call_count > 1
+        && !(request.call_in_loop && config.loop_calls_skip_multi_use_penalty)
+    {
         score += summary
             .insts
             .saturating_sub(request.reconstruction_insts)
@@ -694,6 +696,13 @@ fn compute_inlinee_summary(
             if func.dfg.is_call(inst_id) {
                 calls += 1;
                 base_cost += 5;
+                continue;
+            }
+
+            // `evm_revert_word` costs what its two stores and revert did.
+            if func.dfg.downcast::<&evm::EvmRevertWord>(inst_id).is_some() {
+                base_cost +=
+                    2 * EffectCostClass::Mutate.base_cost() + EffectCostClass::Control.base_cost();
                 continue;
             }
 

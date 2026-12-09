@@ -96,7 +96,9 @@ pub struct FuncSummary {
     pub reads: bool,
     /// May write memory.
     pub writes: bool,
-    /// May change other state, or allocate.
+    /// May change any state: write memory, change other state, or allocate,
+    /// as the passes that drop an unused call read it. A function nothing
+    /// has analyzed may do anything, so it does.
     pub mutates: bool,
 }
 
@@ -271,8 +273,18 @@ pub struct RangeFacts {
     /// anything.
     pub entry: Vec<(BlockId, Vec<ValueRange>)>,
     /// The `sub` and `usubo` instructions that cannot wrap, as a dominating
-    /// unsigned comparison of their operands proves.
+    /// unsigned comparison of their operands, a subtrahend that is a
+    /// remainder of the minuend or an `and` with it, or a minuend in
+    /// `induction_starts` that starts at the subtrahend proves.
     pub guarded_subs: Vec<InstId>,
+    /// `(iv, start)`: the phi `iv`, in a reachable block, is at least `start`,
+    /// an argument or an instruction result, unsigned, wherever both are
+    /// defined. Each incoming value of `iv` from a reachable predecessor is
+    /// `start`, `iv`, or `iv` plus an immediate, by an `add` or as the sum of a
+    /// `uaddo`, that cannot wrap on its edge: the edge's branch, or a branch
+    /// into a single-predecessor block between `iv`'s block and the edge on the
+    /// dominator tree, bounds `iv` or proves the `uaddo`'s overflow flag false.
+    pub induction_starts: Vec<(ValueId, ValueId)>,
 }
 
 /// A function of the machine module at one point of the machine stage.

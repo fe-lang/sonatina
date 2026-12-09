@@ -237,12 +237,7 @@ impl ObjectLowerToMemory {
                 };
                 alloc_kinds.insert(
                     inst,
-                    self.choose_materialization(
-                        func,
-                        result,
-                        func.dfg.value_ty(result),
-                        local_object_args,
-                    ),
+                    self.choose_materialization(func, result, local_object_args),
                 );
             }
         }
@@ -250,11 +245,15 @@ impl ObjectLowerToMemory {
         alloc_kinds
     }
 
+    /// The walk stops at the first use that could carry a reference into the
+    /// object past the function: a store or packing of a reference, a return,
+    /// a raw pointer that leaves the function, or an unknown use. So a call
+    /// receives the root or a projection of it, and a callee parameter that
+    /// is local, at the passed value's own type, keeps it inside the frame.
     fn choose_materialization(
         &self,
         func: &Function,
         root: ValueId,
-        root_value_ty: Type,
         local_object_args: &LocalObjectArgs,
     ) -> Materialization {
         object_locality::walk_object_root_uses(func, root, |special| match special {
@@ -267,14 +266,13 @@ impl ObjectLowerToMemory {
                 std::ops::ControlFlow::Break(Materialization::Heap)
             }
             SpecialObjectUse::Call { value, call, .. }
-                if value == root
-                    && object_locality::call_passes_object_to_local_args(
-                        func.ctx(),
-                        call,
-                        value,
-                        root_value_ty,
-                        local_object_args,
-                    ) =>
+                if object_locality::call_passes_object_to_local_args(
+                    func.ctx(),
+                    call,
+                    value,
+                    func.dfg.value_ty(value),
+                    local_object_args,
+                ) =>
             {
                 std::ops::ControlFlow::Continue(())
             }
@@ -544,7 +542,7 @@ mod tests {
             test_util::{osaka_backend, prepare_root},
         },
         object::{CompileOptions, compile_all_objects},
-        test_support::{lookup_func, parse_test_module},
+        test_support::{dump_func_by_name, lookup_func, parse_test_module},
     };
     use sonatina_ir::{
         Module,
@@ -626,6 +624,196 @@ mod tests {
                     }
                 }
             });
+        }
+    }
+
+    /// Callees for `call_uses_choose_materialization`: whether each parameter
+    /// is local follows from its body.
+    const CALLEES: &str = r#"
+target = "evm-ethereum-osaka"
+
+type @pair = { i256, i256 };
+type @outer = { @pair, i256 };
+
+func private %read(v0.objref<i256>) -> i256 {
+block0:
+    v1.i256 = obj.load v0;
+    return v1;
+}
+
+func private %write(v0.objref<i256>, v1.i256) {
+block0:
+    obj.store v0 v1;
+    return;
+}
+
+func private %id(v0.objref<i256>) -> objref<i256> {
+block0:
+    return v0;
+}
+
+func private %keep(v0.objref<i256>, v1.objref<objref<i256>>) {
+block0:
+    obj.store v1 v0;
+    return;
+}
+
+func private %leak(v0.objref<i256>) -> i256 {
+block0:
+    v1.*i256 = obj.materialize.stack v0;
+    v2.i256 = ptr_to_int v1 i256;
+    return v2;
+}
+
+func private %rec(v0.objref<i256>, v1.i256) {
+block0:
+    v2.objref<@pair> = obj.alloc @pair;
+    v3.objref<i256> = obj.proj v2 1.i8;
+    obj.store v3 v1;
+    v4.i1 = is_zero v1;
+    br v4 block2 block1;
+
+block1:
+    v5.i256 = sub v1 1.i256;
+    call %rec v3 v5;
+    jump block2;
+
+block2:
+    v6.i256 = obj.load v3;
+    obj.store v0 v6;
+    return;
+}
+"#;
+
+    #[test]
+    fn call_uses_choose_materialization() {
+        use Materialization::{Heap, Stack};
+        for (case, func, probe, expected) in [
+            (
+                "projection to a local parameter",
+                "probe",
+                "func public %probe(v0.i256) -> i256 {
+block0:
+    v1.objref<@pair> = obj.alloc @pair;
+    v2.objref<i256> = obj.proj v1 1.i8;
+    obj.store v2 v0;
+    v3.i256 = call %read v2;
+    return v3;
+}",
+                Stack,
+            ),
+            (
+                "indices through a loop phi to a local parameter",
+                "probe",
+                "func public %probe(v0.i256) -> i256 {
+block0:
+    v1.objref<[i256; 2]> = obj.alloc [i256; 2];
+    v2.objref<i256> = obj.index v1 0.i256;
+    jump block1;
+
+block1:
+    v3.i256 = phi (0.i256 block0) (v5 block1);
+    v4.objref<i256> = phi (v2 block0) (v6 block1);
+    call %write v4 v0;
+    v5.i256 = add v3 1.i256;
+    v6.objref<i256> = obj.index v1 v5;
+    v7.i1 = lt v5 2.i256;
+    br v7 block1 block2;
+
+block2:
+    v8.i256 = obj.load v2;
+    return v8;
+}",
+                Stack,
+            ),
+            // `rec` passes a projection of its object to itself. Its parameter
+            // is only written through, so the summary's fixpoint finds it
+            // local; each activation of a recursive function has its own
+            // dynamic frame, which outlives the inner call.
+            ("recursion", "rec", "", Stack),
+            (
+                "projection to a parameter of another type",
+                "probe",
+                "func public %probe() -> i256 {
+block0:
+    v1.objref<@outer> = obj.alloc @outer;
+    v2.objref<@pair> = obj.proj v1 0.i8;
+    v3.i256 = call %read v2;
+    return v3;
+}",
+                Heap,
+            ),
+            (
+                "projection the callee returns",
+                "probe",
+                "func public %probe(v0.i256) -> i256 {
+block0:
+    v1.objref<@pair> = obj.alloc @pair;
+    v2.objref<i256> = obj.proj v1 1.i8;
+    obj.store v2 v0;
+    v3.objref<i256> = call %id v2;
+    v4.i256 = obj.load v3;
+    return v4;
+}",
+                Heap,
+            ),
+            (
+                "projection the callee stores into another argument",
+                "probe",
+                "func public %probe(v0.objref<objref<i256>>) {
+block0:
+    v1.objref<@pair> = obj.alloc @pair;
+    v2.objref<i256> = obj.proj v1 1.i8;
+    call %keep v2 v0;
+    return;
+}",
+                Heap,
+            ),
+            (
+                "projection the callee turns into a raw pointer",
+                "probe",
+                "func public %probe() -> i256 {
+block0:
+    v1.objref<@pair> = obj.alloc @pair;
+    v2.objref<i256> = obj.proj v1 1.i8;
+    v3.i256 = call %leak v2;
+    return v3;
+}",
+                Heap,
+            ),
+            (
+                "returned projection",
+                "probe",
+                "func public %probe() -> objref<i256> {
+block0:
+    v1.objref<@pair> = obj.alloc @pair;
+    v2.objref<i256> = obj.proj v1 1.i8;
+    return v2;
+}",
+                Heap,
+            ),
+            (
+                "stored projection",
+                "probe",
+                "func public %probe(v0.objref<objref<i256>>) {
+block0:
+    v1.objref<@pair> = obj.alloc @pair;
+    v2.objref<i256> = obj.proj v1 1.i8;
+    obj.store v0 v2;
+    return;
+}",
+                Heap,
+            ),
+        ] {
+            let module = parse_test_module(&format!("{CALLEES}\n{probe}"));
+            ObjectLowerToMemory.run(&module);
+            let dumped = dump_func_by_name(&module, func);
+            let observed = match (dumped.contains("= alloca "), dumped.contains("evm_malloc")) {
+                (true, false) => Stack,
+                (false, true) => Heap,
+                _ => panic!("{case}: expected one allocation:\n{dumped}"),
+            };
+            assert_eq!(observed, expected, "{case}:\n{dumped}");
         }
     }
 
