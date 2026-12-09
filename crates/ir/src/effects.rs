@@ -751,7 +751,14 @@ record_effects! {
     EvmBlobHash, EvmBlobBaseFee, EvmGas => |_, _, _, sink| sink.add_other(OtherEffects::OBSERVE);
     // Frame transaction context reads can halt in an invalid context or
     // with invalid selectors or frame indices.
-    EvmTxParam, EvmFrameDataLoad, EvmFrameParam, EvmHasClaim => |_, _, _, sink| {
+    EvmFrameDataLoad, EvmHasClaim => |_, _, _, sink| {
+        sink.add_other(OtherEffects::OBSERVE | OtherEffects::CONTROL);
+    };
+    EvmTxParam, EvmFrameParam => |param, dfg, _, sink| {
+        // Selector 0x0b observes state gas, which SSTORE can charge or refill.
+        if dfg.value_imm(*param.param()).is_none_or(|imm| imm.as_i256() == I256::from(0x0b)) {
+            sink.read_whole(STORAGE);
+        }
         sink.add_other(OtherEffects::OBSERVE | OtherEffects::CONTROL);
     };
 }
@@ -1317,6 +1324,54 @@ mod tests {
     }
 
     #[test]
+    fn frame_data_and_claim_reads_can_halt_without_touching_memory() {
+        let func = build_i256_evm_func(|builder, is, arg| {
+            builder.insert_inst_with(|| EvmFrameDataLoad::new(is, arg, arg), Type::I256);
+            builder.insert_inst_with(|| EvmHasClaim::new(is, arg, arg, arg), Type::I256);
+            builder.insert_inst_no_result_with(|| Return::new_single(is, arg));
+        });
+
+        for effects in [
+            effects_for_inst::<EvmFrameDataLoad>(&func),
+            effects_for_inst::<EvmHasClaim>(&func),
+        ] {
+            assert_eq!(effects.other, OtherEffects::OBSERVE | OtherEffects::CONTROL);
+            assert!(effects.accesses.is_empty());
+        }
+    }
+
+    #[test]
+    fn transaction_and_frame_parameters_can_halt_and_may_observe_state_gas() {
+        for (selector, reads_storage) in [(Some(11), true), (None, true), (Some(8), false)] {
+            let func = build_i256_evm_func(|builder, is, arg| {
+                let selector = selector.map_or(arg, |n| {
+                    builder.make_imm_value(Immediate::from_i256(I256::from(n), Type::I256))
+                });
+                builder.insert_inst_with(|| EvmTxParam::new(is, selector), Type::I256);
+                builder.insert_inst_with(|| EvmFrameParam::new(is, arg, selector), Type::I256);
+                builder.insert_inst_no_result_with(|| Return::new_single(is, arg));
+            });
+
+            for effects in [
+                effects_for_inst::<EvmTxParam>(&func),
+                effects_for_inst::<EvmFrameParam>(&func),
+            ] {
+                assert_eq!(effects.other, OtherEffects::OBSERVE | OtherEffects::CONTROL);
+                if reads_storage {
+                    let [access] = effects.accesses.as_slice() else {
+                        panic!("one storage read expected, got {:?}", effects.accesses);
+                    };
+                    assert_eq!(access.loc, AccessLoc::WholeSpace);
+                    assert_eq!(access.space, STORAGE);
+                    assert_eq!(access.kind, AccessKind::Read);
+                } else {
+                    assert!(effects.accesses.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn frame_data_copy_writes_memory_and_reads_no_calldata() {
         let func = build_i256_evm_func(|builder, is, arg| {
             builder.insert_inst_no_result_with(|| EvmFrameDataCopy::new(is, arg, arg, arg, arg));
@@ -1327,6 +1382,6 @@ mod tests {
         assert_eq!(effects.accesses.len(), 1);
         assert!(has_access(&effects, MEMORY, AccessKind::Write));
         assert!(!has_access(&effects, CALLDATA, AccessKind::Read));
-        assert!(effects.other.contains(OtherEffects::OBSERVE));
+        assert_eq!(effects.other, OtherEffects::OBSERVE | OtherEffects::CONTROL);
     }
 }

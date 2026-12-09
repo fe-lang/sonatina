@@ -205,6 +205,21 @@ frontend contract.
 
 ## Defined Operations
 
+- **EIP-8141 frame transactions.** `evm_tx_param`, `evm_frame_data_load`,
+  `evm_frame_data_copy`, `evm_frame_param`, and `evm_has_claim` can halt
+  exceptionally outside a frame transaction or in a proof verifier's pure
+  context. Transaction and frame parameter reads also halt on undefined
+  selectors. The frame operations halt on out-of-range frame indices, and
+  frame data reads and copies halt when the source is a proof frame. A
+  zero-length copy still checks its source frame. Reading a frame's status
+  or gas usage requires that frame to have completed. `evm_approve` is a
+  terminator that can revert or halt exceptionally when approval fails.
+  These are defined execution outcomes.
+- **State gas.** Selector `0x0b` in `evm_tx_param` reads the current frame's
+  remaining state gas. The same selector in `evm_frame_param` reads the
+  state gas attributed to a completed frame. Storage writes can change both
+  observations, so the optimizer treats those selectors and dynamic
+  selectors as reading storage.
 - **`unreachable`** traps (EVM emits `INVALID` `0xfe`; Cranelift and Wasm
   trap). No pass propagates branch facts backward from `unreachable`.
 - **Default-less `br_table`** is valid if and only if the scrutinee has type

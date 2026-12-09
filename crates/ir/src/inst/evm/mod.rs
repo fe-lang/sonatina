@@ -580,11 +580,12 @@ pub struct EvmMalloc {
 // Each instruction halts outside a frame transaction and requires the
 // `bogota` target (see `crate::isa::evm::min_evm_version`).
 
-/// `APPROVE` (EIP-8141): end the current call successfully, returning memory
-/// `[addr, addr + len)` as return data exactly like `evm_return`, and update the
-/// transaction-scoped approval context according to the `scope` bitmask
-/// (1: payment, 2: execution, 3: both). It commits transaction-level state, so
-/// it is not a pure exit. Halts outside a frame transaction.
+/// `APPROVE` (EIP-8141). On success, return memory `[addr, addr + len)`
+/// as return data and update the transaction-scoped approval context according
+/// to the `scope` bitmask (1 for payment, 2 for execution, 3 for both).
+/// Invalid approvals can revert. Execution halts exceptionally outside a frame
+/// transaction, in a proof verifier's pure context, or if a required state-gas
+/// charge cannot be paid.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Inst)]
 #[inst(side_effect(crate::inst::SideEffect::Control))]
 #[inst(terminator)]
