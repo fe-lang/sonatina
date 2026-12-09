@@ -10,7 +10,7 @@ object: Contract
   total: 111 bytes
 
 functions:
-  mem: global_dyn_base=0x10e0 arena_base=0x10e0 scratch_peak_words=0 stable_chain_peak_words=0
+  mem: global_dyn_base=0x1100 arena_base=0x1100 scratch_peak_words=0 stable_chain_peak_words=0
   entry: ir_blocks=1 ir_insts=16 vcode_ops=50 fixups=7 imm_bytes=16
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
   load_i8: ir_blocks=1 ir_insts=2 vcode_ops=4 fixups=0 imm_bytes=0
@@ -23,4 +23,4 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
 
 evm:
-  case well_formed_words: calldata_len=128 success reason=Return gas_used=22250 gas_refunded=0 logs=0 output=call len=96 tx_gas=21560 runtime_gas=690
+  case well_formed_words: calldata_len=128 success reason=Return gas_used=22253 gas_refunded=0 logs=0 output=call len=96 tx_gas=21560 runtime_gas=693

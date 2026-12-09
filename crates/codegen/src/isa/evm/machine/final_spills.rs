@@ -6,7 +6,10 @@ use sonatina_ir::{
     BlockId, Function, InstId, InstSetExt, ValueId,
     cfg::ControlFlowGraph,
     inst::evm::inst_set::EvmInstKind,
-    isa::{Isa, evm::Evm},
+    isa::{
+        Isa,
+        evm::{Evm, terminal_payload::dynamic_terminal_payload},
+    },
     module::FuncRef,
 };
 
@@ -35,9 +38,7 @@ use super::{
             self, BackendSpillReserve, FinalScratchReserveRange, MachineStackifyAnalysis,
             StableMode, WORD_BYTES,
         },
-        prepare::{
-            ArenaBaseFacts, SectionMemoryLayout, choose_arena_base, dynamic_terminal_payload,
-        },
+        prepare::{ArenaBaseFacts, SectionMemoryLayout, choose_arena_base},
         static_arena_alloc::StackObjId,
     },
     module::FuncMachineMap,

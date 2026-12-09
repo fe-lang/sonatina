@@ -6,6 +6,7 @@
 # The pressure values are live across the IR store of 0x00, so only the phi defined after
 # it could take the fixed slot there. Its spill store on the incoming edges must not.
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x120
 
 func public %entry() {
 block0:

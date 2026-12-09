@@ -1,9 +1,11 @@
 ---
 source: crates/codegen/tests/evm.rs
+assertion_line: 2516
 expression: opt_ir_snapshot
 input_file: test_files/evm/narrow_aggregate_reads_bool_agg_make.sntn
 ---
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x1100
 
 type @B = {i1, i256};
 
@@ -19,10 +21,10 @@ func public %entry() {
         v2.i256 = call %read 4096.i32;
         v3.i256 = call %read 4160.i32;
         v4.i256 = call %read_element;
-        mstore 0.i32 v2 i256;
-        mstore 32.i32 v3 i256;
-        mstore 64.i32 v4 i256;
-        evm_return 0.i32 96.i32;
+        mstore 160.i32 v2 i256;
+        mstore 192.i32 v3 i256;
+        mstore 224.i32 v4 i256;
+        evm_return 160.i32 96.i32;
 }
 
 func inline(never) private %store(v0.i256) {
