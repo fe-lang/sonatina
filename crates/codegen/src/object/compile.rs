@@ -85,15 +85,17 @@ fn verify_module_for_codegen(
     }
 
     // A level that skips type rules still gets the ones codegen relies on:
-    // multi-result shapes, and the fixed memory region a module declares,
-    // which the arena is placed above.
+    // multi-result shapes, the fixed memory region a module declares, which
+    // the arena is placed above, and enum tags, which lowering truncates.
     if !cfg.should_check_types() {
         let mut type_cfg = cfg.clone();
         type_cfg.level = VerificationLevel::Standard;
         let mut report = verify_module(module, &type_cfg);
         report.diagnostics.retain(|diagnostic| {
-            diagnostic.code == DiagnosticCode::EvmFixedMemoryOutOfBounds
-                || diagnostic_targets_multi_result_inst(module, &diagnostic.primary)
+            matches!(
+                diagnostic.code,
+                DiagnosticCode::EvmFixedMemoryOutOfBounds | DiagnosticCode::EnumTagOutOfRange
+            ) || diagnostic_targets_multi_result_inst(module, &diagnostic.primary)
         });
         if report.has_errors() {
             return Err(vec![ObjectCompileError::VerifierFailed { report }]);
@@ -1245,6 +1247,56 @@ object @O {{
             try_compile_o_default(&fixed_memory_module(None, &inside))
                 .unwrap_or_else(|errs| panic!("`{inside}` with no declared limit: {errs:?}"));
         }
+    }
+
+    /// Enum lowering would truncate `2.enumtag(@E)` to a second `0.i1` key.
+    #[test]
+    fn compile_object_default_rejects_out_of_range_enum_tag() {
+        let errs = try_compile_o_default(
+            r#"
+target = "evm-ethereum-osaka"
+
+type @E = enum { #A, #B };
+
+func public %main() {
+    block0:
+        v0.i256 = evm_calldata_load 0.i256;
+        v1.i1 = lt v0 1.i256;
+        br v1 block1 block2;
+    block1:
+        v2.@E = enum.make @E #A;
+        jump block3;
+    block2:
+        v3.@E = enum.make @E #B;
+        jump block3;
+    block3:
+        v4.@E = phi (v2 block1) (v3 block2);
+        v5.enumtag(@E) = enum.tag v4;
+        br_table v5 block5 (0.enumtag(@E) block4) (2.enumtag(@E) block4);
+    block4:
+        evm_return 0.i256 1.i256;
+    block5:
+        evm_return 0.i256 2.i256;
+}
+
+object @O {
+  section runtime {
+    entry %main;
+  }
+}
+"#,
+        )
+        .expect_err("an out-of-range enum tag should fail verifier preflight");
+        let [ObjectCompileError::VerifierFailed { report }] = errs.as_slice() else {
+            panic!("expected verifier failure, got {errs:?}");
+        };
+        assert!(
+            report
+                .diagnostics
+                .iter()
+                .any(|diagnostic| diagnostic.code == DiagnosticCode::EnumTagOutOfRange),
+            "{report}"
+        );
     }
 
     /// The default level leaves the `add`'s result type to the producer, but

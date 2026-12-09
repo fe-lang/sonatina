@@ -1,0 +1,30 @@
+target = "evm-ethereum-osaka"
+
+type @Flag = enum {
+    #Off,
+    #On,
+};
+
+type @Switch = enum {
+    #Open,
+    #Shut,
+};
+
+# Lowering turns the tag immediates of both enums into `i1` immediates, which
+# equal each other and the `i1` immediates this function already holds. Each
+# equal pair must become one value.
+func private %both_set(v0.@Flag, v1.@Switch) -> i1 {
+block0:
+    v2.enumtag(@Flag) = enum.tag v0;
+    br_table v2 (0.enumtag(@Flag) block3) (1.enumtag(@Flag) block1);
+
+block1:
+    v3.enumtag(@Switch) = enum.tag v1;
+    br_table v3 (0.enumtag(@Switch) block3) (1.enumtag(@Switch) block2);
+
+block2:
+    return 1.i1;
+
+block3:
+    return 0.i1;
+}

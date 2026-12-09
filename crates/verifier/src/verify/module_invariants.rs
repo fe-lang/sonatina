@@ -25,7 +25,8 @@ use crate::{
 };
 
 use super::type_utils::{
-    is_pointer_ty, is_type_inhabited, is_type_valid, is_variadic_arg_ty, iter_nested_types,
+    enum_tag_out_of_range, is_pointer_ty, is_type_inhabited, is_type_valid, is_variadic_arg_ty,
+    iter_nested_types,
 };
 
 pub(super) fn collect_module_invariants(
@@ -1034,6 +1035,17 @@ fn verify_gv_initializer(
                         expected,
                         imm.ty()
                     )),
+                    cfg.max_diagnostics,
+                );
+            }
+            if let Some(variants) = enum_tag_out_of_range(&module.ctx, *imm) {
+                report.push(
+                    Diagnostic::error(
+                        DiagnosticCode::EnumTagOutOfRange,
+                        "global initializer enum tag is not a variant index",
+                        Location::Global(gv_ref),
+                    )
+                    .with_note(format!("found tag {imm}, enum has {variants} variants")),
                     cfg.max_diagnostics,
                 );
             }

@@ -235,6 +235,18 @@ impl GvnSolver {
         });
         debug_assert!(self.classes.len() == 1);
 
+        // Constants get classes through the caches below. A constant missing
+        // from them stays in `INITIAL_CLASS`, congruent to nothing.
+        assert!(
+            func.dfg.values_iter().all(|(value, data)| match *data {
+                Value::Immediate { imm, .. } => func.dfg.immediates.get(&imm) == Some(&value),
+                Value::Global { gv, .. } => func.dfg.globals.get(&gv) == Some(&value),
+                Value::Zero { ty } => func.dfg.zeros.get(&ty) == Some(&value),
+                Value::Inst { .. } | Value::Arg { .. } => true,
+            }),
+            "GVN input has a constant missing from the value caches"
+        );
+
         // Make and assign classes for immediate values.
         for &value in func.dfg.immediates.values() {
             self.assign_class_to_imm_value(value);

@@ -566,6 +566,9 @@ impl<'a> FunctionLegalizer<'a> {
         self.legalize_value_types();
         self.legalize_instructions();
         self.func.rebuild_users();
+        // No instruction reads a source width any more, so constants that
+        // legalized to the same word merge.
+        self.func.dfg.rebuild_value_caches();
         AdceSolver::new().run(self.func);
     }
 
@@ -602,7 +605,16 @@ impl<'a> FunctionLegalizer<'a> {
             self.func.dfg.values[value] = replacement;
         }
 
-        self.func.dfg.rebuild_value_caches();
+        // A narrow constant now holds the same word as a wider one, but
+        // `legalize_instructions` still reads its source width. Drop the
+        // cache entries of rewritten constants; `run` merges them afterwards.
+        let dfg = &mut self.func.dfg;
+        dfg.immediates.retain(|imm, value| {
+            matches!(dfg.values[*value], Value::Immediate { imm: held, .. } if held == *imm)
+        });
+        dfg.zeros.retain(
+            |ty, value| matches!(dfg.values[*value], Value::Zero { ty: held } if held == *ty),
+        );
     }
 
     fn legalize_instructions(&mut self) {
@@ -3217,6 +3229,36 @@ block0:
         ] {
             assert!(dumped.contains(select), "missing `{select}`:\n{dumped}");
         }
+    }
+
+    /// Narrow constants legalize to the words of their `i256` twins and merge
+    /// with them.
+    #[test]
+    fn legalized_narrow_constants_merge_with_their_words() {
+        let parsed = parse(
+            r#"
+target = "evm-ethereum-osaka"
+
+func public %entry(v0.i8, v1.i256) -> i256 {
+block0:
+    v2.i8 = add v0 0.i8;
+    v3.i256 = add v1 0.i256;
+    v4.i8 = sub v2 zero.i8;
+    v5.i256 = sub v3 zero.i256;
+    v6.i256 = zext v4 i256;
+    v7.i256 = add v5 v6;
+    return v7;
+}
+"#,
+        );
+        let funcs = parsed.module.funcs();
+        legalize_evm_section(&parsed.module, &funcs);
+
+        let report = verify_module(
+            &parsed.module,
+            &VerifierConfig::for_level(VerificationLevel::Full),
+        );
+        assert!(!report.has_errors(), "{report}");
     }
 
     #[test]

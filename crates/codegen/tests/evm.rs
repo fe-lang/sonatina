@@ -265,6 +265,117 @@ block0:
 }
 
 #[test]
+fn narrow_zero_compares_at_its_width() {
+    // Legalized, `zero.i8` is the same word as `zero.i256`, but the signed
+    // compare must still read it as an `i8`: 0 > -1 is true, 0 > 255 is false.
+    assert_i64_cases(
+        r#"func public %compare_narrow_zero() -> i64 {
+block0:
+    v0.i256 = evm_calldata_size;
+    v1.i256 = sub v0 1.i256;
+    v2.i256 = add zero.i256 v1;
+    v3.i8 = trunc v2 i8;
+    v4.i1 = sgt zero.i8 v3;
+    v5.i1 = gt zero.i8 v3;
+    v6.i64 = zext v4 i64;
+    v7.i64 = zext v5 i64;
+    v8.i64 = shl 1.i64 v7;
+    v9.i64 = or v6 v8;
+    return v9;
+}
+"#,
+        &[("compare_narrow_zero", 1)],
+    );
+}
+
+#[test]
+fn enum_tag_dispatch_runs_at_all_cleanup_profiles() {
+    // Enum lowering turns `0.enumtag(@R)` into the `0.i1` that block8 already
+    // holds. If the dispatch key stays a second `0.i1` value, GVN finds no
+    // key congruent to the `Ok` tag it infers in block4 and drops block6.
+    // The IR pipeline would fold the dispatch, so only the backend runs.
+    let source = r#"
+target = "evm-ethereum-osaka"
+
+type @R = enum {
+    #Ok(i256),
+    #Err(i256),
+};
+
+func public %f(v0.i256) -> i256 {
+block0:
+    v1.i1 = lt v0 10.i256;
+    br v1 block1 block2;
+
+block1:
+    v2.@R = enum.make @R #Ok v0;
+    jump block3;
+
+block2:
+    v3.@R = enum.make @R #Err v0;
+    jump block3;
+
+block3:
+    v4.@R = phi (v2 block1) (v3 block2);
+    v5.i1 = enum.is_variant v4 #Ok;
+    br v5 block4 block5;
+
+block4:
+    v6.enumtag(@R) = enum.tag v4;
+    br_table v6 (0.enumtag(@R) block6) (1.enumtag(@R) block7);
+
+block5:
+    jump block8;
+
+block6:
+    jump block8;
+
+block7:
+    jump block8;
+
+block8:
+    v7.i256 = phi (2.i256 block5) (0.i256 block6) (1.i256 block7);
+    v8.i1 = phi (1.i1 block5) (0.i1 block6) (1.i1 block7);
+    v9.i256 = zext v8 i256;
+    v10.i256 = add v7 v9;
+    return v10;
+}
+
+func public %entry() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = call %f v0;
+    mstore 0.i256 v1 i256;
+    evm_return 0.i256 32.i256;
+}
+
+object @Contract { section runtime { entry %entry; } }
+"#;
+    for profile in [
+        LateCleanupProfile::Off,
+        LateCleanupProfile::Speed,
+        LateCleanupProfile::Size,
+    ] {
+        let mut harness = EvmHarness::runtime_with_profile(source, profile);
+        for (input, expected) in [(5u8, 0u8), (15, 3)] {
+            let result = harness.call(&IrU256::from(input).to_big_endian());
+            let ExecutionResult::Success {
+                output: Output::Call(actual),
+                ..
+            } = result
+            else {
+                panic!("{profile:?}, f({input}): {result:?}");
+            };
+            assert_eq!(
+                actual.as_ref(),
+                IrU256::from(expected).to_big_endian(),
+                "{profile:?}, f({input})"
+            );
+        }
+    }
+}
+
+#[test]
 fn fresh_aggregate_routes_run_and_fold_at_all_levels() {
     assert_i64_cases(alias_execution::FRESH_SOURCE, alias_execution::FRESH_CASES);
     // The optimized module, folded once more: what the final IR starts from.

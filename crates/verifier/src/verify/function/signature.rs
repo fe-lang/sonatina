@@ -9,7 +9,8 @@ use sonatina_ir::{
 use crate::{
     diagnostic::{Diagnostic, DiagnosticCode, Location},
     verify::{
-        module_invariants::has_by_value_function_type_in_signature, type_utils::is_type_inhabited,
+        module_invariants::has_by_value_function_type_in_signature,
+        type_utils::{enum_tag_out_of_range, is_type_inhabited},
     },
 };
 
@@ -174,16 +175,34 @@ impl FunctionVerifier<'_> {
                             )),
                         );
                     }
-                    if self.is_type_valid(*ty) && !is_type_inhabited(self.ctx, *ty) {
-                        self.emit(Diagnostic::error(
-                            DiagnosticCode::InvalidTypeRef,
-                            "SSA value has an uninhabited type",
-                            Location::Value {
-                                func: self.func_ref,
-                                value: value_id,
-                            },
-                        ));
+                    if let Some(variants) = enum_tag_out_of_range(self.ctx, *imm) {
+                        self.emit(
+                            Diagnostic::error(
+                                DiagnosticCode::EnumTagOutOfRange,
+                                "enum tag immediate is not a variant index",
+                                Location::Value {
+                                    func: self.func_ref,
+                                    value: value_id,
+                                },
+                            )
+                            .with_note(format!("found tag {imm}, enum has {variants} variants")),
+                        );
                     }
+                    let message = if !self.is_type_valid(*ty) {
+                        "immediate value has an invalid type"
+                    } else if !is_type_inhabited(self.ctx, *ty) {
+                        "SSA value has an uninhabited type"
+                    } else {
+                        continue;
+                    };
+                    self.emit(Diagnostic::error(
+                        DiagnosticCode::InvalidTypeRef,
+                        message,
+                        Location::Value {
+                            func: self.func_ref,
+                            value: value_id,
+                        },
+                    ));
                 }
                 Value::Arg { ty, idx } => {
                     if !self.is_type_valid(*ty) {

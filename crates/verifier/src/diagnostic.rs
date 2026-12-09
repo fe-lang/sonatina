@@ -50,10 +50,12 @@ pub enum DiagnosticCode {
     EvmFixedMemoryOutOfBounds,
     NonExhaustiveBrTable,
     MloadBytesLengthOutOfRange,
+    EnumTagOutOfRange,
     UsersSetMismatch,
     InstResultMapBroken,
     ImmediateCacheMismatch,
     GlobalCacheMismatch,
+    ZeroCacheMismatch,
 }
 
 impl DiagnosticCode {
@@ -105,10 +107,12 @@ impl DiagnosticCode {
             Self::EvmFixedMemoryOutOfBounds => 612,
             Self::NonExhaustiveBrTable => 613,
             Self::MloadBytesLengthOutOfRange => 614,
+            Self::EnumTagOutOfRange => 615,
             Self::UsersSetMismatch => 700,
             Self::InstResultMapBroken => 701,
             Self::ImmediateCacheMismatch => 702,
             Self::GlobalCacheMismatch => 703,
+            Self::ZeroCacheMismatch => 704,
         }
     }
 
