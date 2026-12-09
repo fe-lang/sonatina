@@ -5,6 +5,8 @@
 #[path = "support/enum_contract.rs"]
 mod contract;
 
+use std::panic;
+
 use contract::{concrete, execute};
 use sonatina_parser::parse_module;
 use sonatina_verifier::{VerificationLevel, VerifierConfig, verify_module};
@@ -1517,6 +1519,7 @@ fn loads_of_possibly_unwritten_cells_stay_unresolved() {
         );
         assert_ne!(extracted, source);
         for source in [source, &extracted] {
+            assert!(uses_unwritten_reference(source), "{source}");
             assert_eq!(
                 errors(source),
                 ["unknown local reference provenance"],
@@ -1524,6 +1527,134 @@ fn loads_of_possibly_unwritten_cells_stay_unresolved() {
             );
         }
     }
+}
+
+// A holder published on one path only, and then a call that is passed
+// nothing. On the other path the call cannot reach the holder, so its cell
+// may still be unwritten, whichever path reaches the call first.
+#[test]
+fn calls_leave_holders_published_on_some_paths_unwritten() {
+    for source in [
+        include_str!("fixtures/enum_contract/partly-exposed-holder-call-left.sntn"),
+        include_str!("fixtures/enum_contract/partly-exposed-holder-call-right.sntn"),
+    ] {
+        assert!(uses_unwritten_reference(source), "{source}");
+        assert_eq!(
+            errors(source),
+            ["unknown local reference provenance"],
+            "{source}"
+        );
+    }
+}
+
+/// An entry that runs `body`, which returns `v3`, after allocating an enum.
+/// `%init` and `%init_lent` store a fresh reference into the holder they are
+/// passed.
+fn initializer_entry(body: &str) -> String {
+    format!(
+        r#"
+target = "evm-ethereum-osaka"
+type @E = enum {{ #A, #B(i256) }};
+type @Holder = {{ objref<i256> }};
+type @Outer = {{ i256, @Holder }};
+func private %init(v100.objref<@Holder>) {{
+block0:
+ v101.objref<i256> = obj.alloc i256;
+ obj.store v101 7.i256;
+ v102.objref<objref<i256>> = obj.proj v100 0.i8;
+ obj.store v102 v101;
+ return;
+}}
+func private %init_lent(nocapture v100.objref<@Holder>) {{
+block0:
+ v101.objref<i256> = obj.alloc i256;
+ obj.store v101 7.i256;
+ v102.objref<objref<i256>> = obj.proj v100 0.i8;
+ obj.store v102 v101;
+ return;
+}}
+func private %entry(v100.i1) -> i256 {{
+block0:
+ v10.objref<@E> = obj.alloc @E;
+ enum.write_variant v10 #B 5.i256;
+{body}
+ return v3;
+}}
+"#
+    )
+}
+
+// The design trusts a callee to write the objects it is passed, so an
+// unwritten holder or field can be passed to an initializing helper: directly,
+// lent, as a field read through its outer object, and through a phi of two
+// fresh holders.
+#[test]
+fn callees_write_the_objects_they_are_passed() {
+    let read = " v1.objref<objref<i256>> = obj.proj v0 0.i8;
+ v2.objref<i256> = obj.load v1;
+ v3.i256 = obj.load v2;";
+    for body in [
+        format!(" v0.objref<@Holder> = obj.alloc @Holder;\n call %init v0;\n{read}"),
+        format!(" v0.objref<@Holder> = obj.alloc @Holder;\n call %init_lent v0;\n{read}"),
+        // The field projected before the call.
+        " v0.objref<@Holder> = obj.alloc @Holder;
+ v1.objref<objref<i256>> = obj.proj v0 0.i8;
+ call %init v0;
+ v2.objref<i256> = obj.load v1;
+ v3.i256 = obj.load v2;"
+            .to_owned(),
+        " v0.objref<@Outer> = obj.alloc @Outer;
+ v4.objref<@Holder> = obj.proj v0 1.i8;
+ call %init v4;
+ v1.objref<objref<i256>> = obj.proj v0 1.i8 0.i8;
+ v2.objref<i256> = obj.load v1;
+ v3.i256 = obj.load v2;"
+            .to_owned(),
+        format!(
+            " br v100 block1 block2;
+block1:
+ v5.objref<@Holder> = obj.alloc @Holder;
+ jump block3;
+block2:
+ v6.objref<@Holder> = obj.alloc @Holder;
+ jump block3;
+block3:
+ v0.objref<@Holder> = phi (v5 block1) (v6 block2);
+ call %init v0;
+{read}"
+        ),
+    ] {
+        let source = initializer_entry(&body);
+        assert_eq!(execute(&source, 128).returned, 2, "{source}");
+    }
+}
+
+// A call passed one of two holders on each path writes neither for certain:
+// the holder read directly may be the one it was not passed. Read through the
+// phi, it is the one passed.
+#[test]
+fn callees_write_only_the_holder_they_are_passed_on_each_path() {
+    let body = |holder: &str| {
+        format!(
+            " v5.objref<@Holder> = obj.alloc @Holder;
+ v6.objref<@Holder> = obj.alloc @Holder;
+ br v100 block1 block2;
+block1:
+ jump block3;
+block2:
+ jump block3;
+block3:
+ v0.objref<@Holder> = phi (v5 block1) (v6 block2);
+ call %init v0;
+ v1.objref<objref<i256>> = obj.proj {holder} 0.i8;
+ v2.objref<i256> = obj.load v1;
+ v3.i256 = obj.load v2;"
+        )
+    };
+    assert_eq!(execute(&initializer_entry(&body("v0")), 128).returned, 2);
+    let direct = initializer_entry(&body("v5"));
+    assert!(uses_unwritten_reference(&direct));
+    assert_eq!(errors(&direct), ["unknown local reference provenance"]);
 }
 
 // `Some(r)` for a reference `r` asserted `#Some`, merged with `None`: the
@@ -1566,6 +1697,15 @@ fn list_walks_narrow_each_candidate_to_its_own_variants() {
         assert_eq!(run.invalid_reads(), 0);
         assert_eq!(run.returned, 1);
     }
+}
+
+/// Whether a path of the concrete model uses a reference loaded from a cell
+/// that no write reached, which names no object.
+fn uses_unwritten_reference(source: &str) -> bool {
+    let source = source.to_owned();
+    panic::catch_unwind(move || concrete::execute(&source, 128)).is_err_and(|payload| {
+        payload.downcast_ref::<&str>() == Some(&"concrete reference required")
+    })
 }
 
 /// The verifier's error messages, which must agree at Standard and Full.

@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 
-use super::{Ctx, FunctionVerifier, objects::State, solve, transfer};
+use super::{Ctx, FunctionVerifier, imports::Source, objects::State, solve, transfer};
 use crate::VerifierConfig;
 use sonatina_ir::{
     Type, ValueId,
@@ -12,7 +12,7 @@ use sonatina_parser::parse_module;
 use super::{
     value_state::ValueState,
     view_index::ViewIndex,
-    views::{Anchor, Guard, Index, Place, References, Root, Step},
+    views::{Anchor, Guard, Index, Place, References, Root, Step, View},
 };
 
 #[test]
@@ -226,174 +226,199 @@ block0:
         nests.push(value);
     }
 
-    // Every cell by path, with the facts a read of it observes, and whether
-    // each enum on the path can be in the variant the path selects. A scalar
-    // load, `enum.extract` and `extract_value` of a loaded aggregate yield a
-    // cell as `read` does; a call captures what `captured` collects.
-    let meaning = |value: &ValueState| {
-        let mut cells = vec![];
-        let mut pending = vec![(vec![], true, value.clone())];
-        while let Some((path, possible, node)) = pending.pop() {
-            let steps: Vec<_> = match node.ty.resolve_compound(ctx) {
-                Some(CompoundType::Struct(record)) => (0..record.fields.len()).map(cell).collect(),
-                Some(CompoundType::Array { len, .. }) => (0..len)
-                    .map(cell)
-                    .chain([
-                        Step::Index(Index::Unknown),
-                        Step::Index(Index::Symbol(ValueId::from_u32(30))),
-                    ])
-                    .collect(),
-                Some(CompoundType::Enum(enumeration)) => enumeration
-                    .variants
-                    .iter()
-                    .enumerate()
-                    .flat_map(|(v, variant)| {
-                        (0..variant.fields.len()).map(move |i| Step::Payload(v as u32, i))
-                    })
-                    .collect(),
-                _ => vec![],
-            };
-            for step in steps {
-                let mut path = path.clone();
-                path.push(step);
-                let possible = possible
-                    && match step {
-                        Step::Payload(variant, _) => node.possible(variant),
-                        Step::Index(_) => true,
-                    };
-                pending.push((path, possible, node.child(ctx, step)));
-            }
-            cells.push((
-                path,
-                possible,
-                node.complete,
-                node.tag_initialized,
-                node.tags.clone(),
-                node.readable(ctx),
-                node.written,
-                node.captured(ctx),
-                node.ty.is_obj_ref(ctx).then(|| node.references.clone()),
-                node.ty
-                    .is_obj_ref(ctx)
-                    .then(|| node.clone().read(ctx).references.clone()),
-            ));
-        }
-        cells
-    };
-    // The reference alternatives of every stored cell, which calls collect
-    // from exposed values.
-    let stored = |value: &ValueState| {
-        let mut views = BTreeSet::new();
-        let mut pending = vec![value.clone()];
-        while let Some(node) = pending.pop() {
-            if node.ty.is_obj_ref(ctx) {
-                views.extend(node.references.views.iter().cloned());
-            }
-            pending.extend(node.children.values().cloned());
-        }
-        views
-    };
-    // Whether `b` represents every state `a` does, as each transfer observes
-    // them: alternatives, captures and possible tags only grow, while
-    // initialization, writes, readability and equalities only shrink. A null
-    // reference is the bottom. Below a variant `a` cannot be in, only the
-    // retained reference alternatives remain to observe.
-    let alternatives_below = |a: &References, b: &References| {
-        a.undefined || !b.undefined && a.views.is_subset(&b.views) && (!a.unknown || b.unknown)
-    };
-    let references_below = |a: &References, b: &References| {
-        alternatives_below(a, b)
-            && (a.undefined
-                || b.cache.is_none_or(|cache| a.cache == Some(cache))
-                    && b.anchors.is_subset(&a.anchors)
-                    && b.asserted.is_none_or(|variant| a.asserted == Some(variant)))
-    };
-    let below = |a: &ValueState, b: &ValueState| {
-        stored(a).is_subset(&stored(b))
-            && meaning(a).into_iter().zip(meaning(b)).all(
-                |(
-                    (
-                        path,
-                        possible,
-                        complete,
-                        tag_initialized,
-                        tags,
-                        readable,
-                        written,
-                        captured,
-                        refs,
-                        read,
-                    ),
-                    (
-                        b_path,
-                        _,
-                        b_complete,
-                        b_tag_initialized,
-                        b_tags,
-                        b_readable,
-                        b_written,
-                        b_captured,
-                        b_refs,
-                        b_read,
-                    ),
-                )| {
-                    path == b_path
-                        && alternatives_below(&captured, &b_captured)
-                        && refs
-                            .as_ref()
-                            .zip(b_refs.as_ref())
-                            .is_none_or(|(a, b)| alternatives_below(a, b))
-                        && (!possible
-                            || (complete || !b_complete)
-                                && (tag_initialized || !b_tag_initialized)
-                                && b_tags.is_none_or(|b_tags| {
-                                    tags.is_some_and(|tags| tags.is_subset(&b_tags))
-                                })
-                                && (readable || !b_readable)
-                                && (written || !b_written)
-                                && refs
-                                    .zip(b_refs)
-                                    .is_none_or(|(a, b)| references_below(&a, &b))
-                                && read
-                                    .zip(b_read)
-                                    .is_none_or(|(a, b)| references_below(&a, &b)))
-                },
-            )
-    };
     // Each transfer that changes an enum in place takes a join to an upper
     // bound of what it takes either side to. An observation or assumption of a
     // variant leaves an object a reference only may name in its own variants.
-    let transfers: [&dyn Fn(&mut ValueState); 6] = [
+    let transfers: [&dyn Fn(&mut ValueState); 8] = [
         &|value| value.assert_variant(ctx, 1),
         &|value| value.narrow(BTreeSet::from([0])),
         &|value| value.narrow(BTreeSet::from([1])),
         &|value| value.set_tag(ctx, 0),
         &|value| value.set_tag(ctx, 1),
         &|value| value.forget(ctx),
+        &|value| {
+            let source = Source::Unsupported.value(ctx, Root::External, value.ty);
+            value.havoc(ctx, &source)
+        },
+        &|value| value.mark_written(),
     ];
     for cases in [outers, lists, nests] {
         for a in &cases {
-            assert_eq!(meaning(&a.join(ctx, a)), meaning(a), "{a:?}");
+            assert!(canonical(a), "{a:?}");
+            assert_eq!(meaning(ctx, &a.join(ctx, a)), meaning(ctx, a), "{a:?}");
             for b in &cases {
                 let joined = a.join(ctx, b);
-                assert!(below(a, &joined), "{a:?}\n{b:?}");
+                assert!(canonical(&joined), "{a:?}\n{b:?}");
+                assert!(below(ctx, a, &joined), "{a:?}\n{b:?}");
                 for (i, transfer) in transfers.iter().enumerate() {
+                    let after = with(a, transfer);
+                    assert!(canonical(&after), "{i}: {a:?}");
                     assert!(
-                        below(&with(a, transfer), &with(&joined, transfer)),
+                        below(ctx, &after, &with(&joined, transfer)),
                         "{i}: {a:?}\n{b:?}"
                     );
                 }
-                assert_eq!(meaning(&joined), meaning(&b.join(ctx, a)), "{a:?}\n{b:?}");
+                assert_eq!(
+                    meaning(ctx, &joined),
+                    meaning(ctx, &b.join(ctx, a)),
+                    "{a:?}\n{b:?}"
+                );
                 for c in &cases {
                     assert_eq!(
-                        meaning(&joined.join(ctx, c)),
-                        meaning(&a.join(ctx, &b.join(ctx, c))),
+                        meaning(ctx, &joined.join(ctx, c)),
+                        meaning(ctx, &a.join(ctx, &b.join(ctx, c))),
                         "{a:?}\n{b:?}\n{c:?}"
                     );
                 }
             }
         }
     }
+}
+
+/// A cell by path, with the facts a read of it observes, and whether each
+/// enum on the path can be in the variant the path selects. A scalar load,
+/// `enum.extract` and `extract_value` of a loaded aggregate yield a cell as
+/// `read` does; a call captures what `captured` collects.
+#[derive(Debug, PartialEq)]
+struct Cell {
+    path: Vec<Step>,
+    possible: bool,
+    complete: bool,
+    tag_initialized: bool,
+    tags: Option<BTreeSet<u32>>,
+    readable: bool,
+    written: bool,
+    captured: References,
+    references: Option<References>,
+    read: Option<References>,
+}
+
+fn meaning(ctx: &Ctx, value: &ValueState) -> Vec<Cell> {
+    let mut cells = vec![];
+    let mut pending = vec![(vec![], true, value.clone())];
+    while let Some((path, possible, node)) = pending.pop() {
+        let steps: Vec<_> = match node.ty.resolve_compound(ctx) {
+            Some(CompoundType::Struct(record)) => (0..record.fields.len())
+                .map(|i| Step::Index(Index::Constant(i)))
+                .collect(),
+            Some(CompoundType::Array { len, .. }) => (0..len)
+                .map(|i| Step::Index(Index::Constant(i)))
+                .chain([
+                    Step::Index(Index::Unknown),
+                    Step::Index(Index::Symbol(ValueId::from_u32(30))),
+                ])
+                .collect(),
+            Some(CompoundType::Enum(enumeration)) => enumeration
+                .variants
+                .iter()
+                .enumerate()
+                .flat_map(|(v, variant)| {
+                    (0..variant.fields.len()).map(move |i| Step::Payload(v as u32, i))
+                })
+                .collect(),
+            _ => vec![],
+        };
+        for step in steps {
+            let mut path = path.clone();
+            path.push(step);
+            let possible = possible
+                && match step {
+                    Step::Payload(variant, _) => node.possible(variant),
+                    Step::Index(_) => true,
+                };
+            pending.push((path, possible, node.child(ctx, step)));
+        }
+        let reference = node.ty.is_obj_ref(ctx);
+        cells.push(Cell {
+            possible,
+            complete: node.complete,
+            tag_initialized: node.tag_initialized,
+            tags: node.tags.clone(),
+            readable: node.readable(ctx),
+            written: node.written,
+            captured: node.captured(ctx),
+            references: reference.then(|| node.references.clone()),
+            read: reference.then(|| node.clone().read(ctx).references.clone()),
+            path,
+        });
+    }
+    cells
+}
+
+/// The reference alternatives of every stored cell, which calls collect from
+/// exposed values.
+fn stored(ctx: &Ctx, value: &ValueState) -> BTreeSet<View> {
+    let mut views = BTreeSet::new();
+    let mut pending = vec![value.clone()];
+    while let Some(node) = pending.pop() {
+        if node.ty.is_obj_ref(ctx) {
+            views.extend(node.references.views.iter().cloned());
+        }
+        pending.extend(node.children.values().cloned());
+    }
+    views
+}
+
+// Whether `b` represents every state `a` does, as each transfer observes them:
+// alternatives, captures and possible tags only grow, while initialization,
+// writes, readability and equalities only shrink. A null reference is the
+// bottom. Below a variant `a` cannot be in, only the retained reference
+// alternatives remain to observe.
+fn alternatives_below(a: &References, b: &References) -> bool {
+    a.undefined || !b.undefined && a.views.is_subset(&b.views) && (!a.unknown || b.unknown)
+}
+
+fn references_below(a: &References, b: &References) -> bool {
+    alternatives_below(a, b)
+        && (a.undefined
+            || b.cache.is_none_or(|cache| a.cache == Some(cache))
+                && b.anchors.is_subset(&a.anchors)
+                && b.asserted.is_none_or(|variant| a.asserted == Some(variant)))
+}
+
+fn below(ctx: &Ctx, a: &ValueState, b: &ValueState) -> bool {
+    stored(ctx, a).is_subset(&stored(ctx, b))
+        && meaning(ctx, a)
+            .into_iter()
+            .zip(meaning(ctx, b))
+            .all(|(a, b)| {
+                a.path == b.path
+                    && alternatives_below(&a.captured, &b.captured)
+                    && a.references
+                        .as_ref()
+                        .zip(b.references.as_ref())
+                        .is_none_or(|(a, b)| alternatives_below(a, b))
+                    && (!a.possible
+                        || (a.complete || !b.complete)
+                            && (a.tag_initialized || !b.tag_initialized)
+                            && b.tags.is_none_or(|b_tags| {
+                                a.tags.is_some_and(|tags| tags.is_subset(&b_tags))
+                            })
+                            && (a.readable || !b.readable)
+                            && (a.written || !b.written)
+                            && a.references
+                                .zip(b.references)
+                                .is_none_or(|(a, b)| references_below(&a, &b))
+                            && a.read
+                                .zip(b.read)
+                                .is_none_or(|(a, b)| references_below(&a, &b)))
+            })
+}
+
+/// Whether no stored payload of a variant the tag rules out, or a cell below
+/// it, claims a write.
+fn canonical(value: &ValueState) -> bool {
+    let mut pending = vec![(value.clone(), true)];
+    while let Some((node, held)) = pending.pop() {
+        if !held && node.written {
+            return false;
+        }
+        for (&step, child) in &node.children {
+            let held = held && !matches!(step, Step::Payload(v, _) if !node.possible(v));
+            pending.push((child.clone(), held));
+        }
+    }
+    true
 }
 
 #[test]
@@ -439,6 +464,12 @@ fn worklist_order_does_not_change_the_solution() {
         ),
         include_str!("../../../../tests/fixtures/enum_contract/unwritten-holder-load-left.sntn"),
         include_str!("../../../../tests/fixtures/enum_contract/unwritten-holder-load-right.sntn"),
+        include_str!(
+            "../../../../tests/fixtures/enum_contract/partly-exposed-holder-call-left.sntn"
+        ),
+        include_str!(
+            "../../../../tests/fixtures/enum_contract/partly-exposed-holder-call-right.sntn"
+        ),
         r#"
 target = "evm-ethereum-osaka"
 type @E = enum { #None, #Some(i256) };
@@ -604,6 +635,149 @@ block0:
             }
         });
     }
+}
+
+// Each transfer that exposes objects or acts on the exposed ones takes a join
+// of two states to an upper bound of what it takes either state to. The states
+// are block 0's followed by up to two of blocks 1 to 7, which expose, write
+// and initialize objects in different combinations; blocks 8 to 14 are the
+// transfers: calls without arguments, with one and lending one, a raw write, a
+// materialization, a store into a published holder and a view of raw memory.
+#[test]
+fn exposure_transfers_are_monotone() {
+    let parsed = parse_module(
+        r#"
+target = "evm-ethereum-osaka"
+type @E = enum { #A, #B(objref<i256>) };
+type @Holder = { objref<i256> };
+func private %ignore() {
+block0:
+ return;
+}
+func private %init(v0.objref<@Holder>) {
+block0:
+ return;
+}
+func private %lend(nocapture v0.objref<@Holder>) {
+block0:
+ return;
+}
+func private %entry(v100.*i256, v101.*@Holder) {
+block0:
+ v0.objref<@Holder> = obj.alloc @Holder;
+ v1.objref<objref<i256>> = obj.proj v0 0.i8;
+ v2.objref<i256> = obj.alloc i256;
+ v3.objref<@E> = obj.alloc @E;
+ v4.objref<@Holder> = obj.alloc @Holder;
+ v5.objref<objref<i256>> = obj.proj v4 0.i8;
+ jump block1;
+block1:
+ jump block2;
+block2:
+ v10.*@Holder = obj.materialize.stack v0;
+ jump block3;
+block3:
+ obj.store v1 v2;
+ jump block4;
+block4:
+ enum.write_variant v3 #B v2;
+ jump block5;
+block5:
+ v11.*@E = obj.materialize.stack v3;
+ jump block6;
+block6:
+ call %init v0;
+ jump block7;
+block7:
+ v12.*@Holder = obj.materialize.stack v4;
+ jump block8;
+block8:
+ call %ignore;
+ jump block9;
+block9:
+ call %init v0;
+ jump block10;
+block10:
+ call %lend v0;
+ jump block11;
+block11:
+ mstore v100 0.i256 i256;
+ jump block12;
+block12:
+ v13.*@Holder = obj.materialize.stack v0;
+ jump block13;
+block13:
+ obj.store v5 v2;
+ jump block14;
+block14:
+ v14.objref<@Holder> = obj.from_ptr v101;
+ return;
+}
+"#,
+    )
+    .unwrap();
+    let ctx = &Ctx::new(&parsed.module.ctx);
+    let cfg = VerifierConfig::default();
+    let func = parsed.module.funcs()[3];
+    parsed.module.func_store.view(func, |body| {
+        let mut verifier = FunctionVerifier::new(ctx, func, body, &cfg, None);
+        verifier.run();
+        let blocks: Vec<_> = body.layout.iter_block().collect();
+        let run = |block, mut state: State| {
+            verifier.block_to_insts[&block]
+                .iter()
+                .all(|&inst| transfer::instruction(&verifier, ctx, &mut state, inst).continues())
+                .then_some(state)
+        };
+        let start = run(blocks[0], State::boundary(&verifier, ctx)).unwrap();
+        let prefixes = &blocks[1..8];
+        let mut states = vec![];
+        for (i, &first) in prefixes.iter().enumerate() {
+            let state = run(first, start.clone()).unwrap();
+            for &second in &prefixes[i + 1..] {
+                states.push(run(second, state.clone()).unwrap());
+            }
+            states.push(state);
+        }
+        for a in &states {
+            for b in &states {
+                let joined = a.join(ctx, b);
+                assert!(state_below(ctx, a, &joined));
+                for &block in &blocks[8..] {
+                    let Some(lower) = run(block, a.clone()) else {
+                        continue;
+                    };
+                    let upper = run(block, joined.clone()).expect("a join keeps the path");
+                    assert!(state_below(ctx, &lower, &upper), "{block:?}\n{a:?}\n{b:?}");
+                }
+            }
+        }
+    });
+}
+
+/// Whether `b` represents every state `a` does: its objects as `below`
+/// compares values, its SSA values and views (which `b` may lack), its
+/// exposure and its saved observations.
+fn state_below(ctx: &Ctx, a: &State, b: &State) -> bool {
+    a.exposed.is_subset(&b.exposed)
+        && a.objects
+            .iter()
+            .all(|(root, a)| b.objects.get(root).is_some_and(|b| below(ctx, a, b)))
+        && b.values
+            .iter()
+            .all(|(id, b)| a.values.get(id).is_some_and(|a| below(ctx, a, b)))
+        && b.views.iter().all(|(id, b)| {
+            a.views.get(id).is_some_and(|a| {
+                below(ctx, &a.value, &b.value)
+                    && references_below(&a.references, &b.references)
+                    && (a.guards || !b.guards)
+            })
+        })
+        && b.observations.iter().all(|(id, b)| {
+            a.observations
+                .get(id)
+                .is_some_and(|a| alternatives_below(a, b))
+        })
 }
 
 #[test]

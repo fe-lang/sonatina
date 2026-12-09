@@ -456,6 +456,15 @@ impl ValueState {
         self.update_children(.., |_, child| child.unwrite());
     }
 
+    /// Every cell is written, except the payloads of the variants the tag
+    /// rules out.
+    pub fn mark_written(&mut self) {
+        if !self.written {
+            self.written = true;
+        }
+        self.update_children(.., |_, child| child.mark_written());
+    }
+
     pub fn set_tag(&mut self, ctx: &ModuleCtx, variant: u32) {
         if !self.active(variant) {
             let Some(CompoundType::Enum(enumeration)) = self.ty.resolve_compound(ctx) else {
@@ -684,25 +693,55 @@ impl ValueState {
         self.update_children(.., |_, child| child.clear_readability());
     }
 
+    /// Every cell, the unstored ones too, may now hold any reference, and each
+    /// enum any variant, as after a write through an unknown reference. None
+    /// claims a write: the write may have selected a variant without writing
+    /// its payload.
     pub fn forget(&mut self, ctx: &ModuleCtx) {
+        self.replace(ctx, false);
+    }
+
+    /// Every cell may now hold any of `source`'s references, and each enum
+    /// any variant, as code outside this function may leave them. That code
+    /// may leave a cell as it was, so each keeps its write record. It selects
+    /// a variant only with its payload written, as in an imported object, so
+    /// a payload of a variant no path was in is written.
+    pub fn havoc(&mut self, ctx: &ModuleCtx, source: &Self) {
+        self.replace(ctx, true);
+        self.copy_references(ctx, source);
+    }
+
+    /// Drops every fact a replaced cell loses: readability, tags and the
+    /// reference's equalities, and the write record unless `external`.
+    fn replace(&mut self, ctx: &ModuleCtx, external: bool) {
+        let excluded: Vec<_> = match (&self.tags, self.ty.resolve_compound(ctx)) {
+            (Some(tags), Some(CompoundType::Enum(enumeration))) if external => enumeration
+                .variants
+                .iter()
+                .enumerate()
+                .filter(|&(v, _)| !tags.contains(&(v as u32)))
+                .flat_map(|(v, variant)| {
+                    (0..variant.fields.len()).map(move |i| Step::Payload(v as u32, i))
+                })
+                .collect(),
+            _ => vec![],
+        };
         let reference = self.ty.is_obj_ref(ctx);
-        // Replaced cells, the unstored ones too, may now hold any reference,
-        // so a read no longer depends on which were written. None claims a
-        // write, as the payloads the tag ruled out claim none.
         if self.complete
             || self.tag_initialized
             || self.tags.is_some()
-            || self.written
+            || self.written && !external
             || self.unstored != Unstored::Unknown
             || reference
                 && (!self.references.unknown
                     || self.references.cache.is_some()
-                    || !self.references.anchors.is_empty())
+                    || !self.references.anchors.is_empty()
+                    || self.references.asserted.is_some())
         {
             self.complete = false;
             self.tag_initialized = false;
             self.tags = None;
-            self.written = false;
+            self.written &= external;
             self.unstored = Unstored::Unknown;
             if reference {
                 // A replaced null cell may now hold any reference.
@@ -710,12 +749,18 @@ impl ValueState {
                 self.references.undefined = false;
                 self.references.cache = None;
                 self.references.anchors.clear();
+                self.references.asserted = None;
             }
         }
-        self.update_children(.., |_, child| child.forget(ctx));
+        for step in excluded {
+            let mut payload = self.child(ctx, step);
+            payload.mark_written();
+            self.insert_child(step, payload);
+        }
+        self.update_children(.., |_, child| child.replace(ctx, external));
     }
 
-    pub fn copy_references(&mut self, ctx: &ModuleCtx, source: &Self) {
+    fn copy_references(&mut self, ctx: &ModuleCtx, source: &Self) {
         self.combine_references(ctx, source, false);
     }
 
@@ -723,10 +768,10 @@ impl ValueState {
         self.combine_references(ctx, source, true);
     }
 
-    /// Replaces the contents of every cell with `source`'s, written or not, or
-    /// with `merge` joins the two sides' reference provenance and keeps this
-    /// side's writes. The cells neither side stores combine as both sides'
-    /// unstored cells do, so only stored cells need a walk.
+    /// Replaces the references every cell may hold with `source`'s, or with
+    /// `merge` joins both sides'. Each cell keeps this side's write record.
+    /// The cells neither side stores combine as both sides' unstored cells
+    /// do, so only stored cells need a walk.
     fn combine_references(&mut self, ctx: &ModuleCtx, source: &Self, merge: bool) {
         // A sparse source summary replaces reference provenance in existing
         // concrete/symbolic cells too; stale overrides must not shadow it.
@@ -758,9 +803,6 @@ impl ValueState {
                 self.unstored.max(source.unstored),
             )
         } else {
-            if self.written != source.written {
-                self.written = source.written;
-            }
             (source.references.clone(), source.unstored)
         };
         if self.ty.is_obj_ref(ctx) && self.references != references {

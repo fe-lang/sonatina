@@ -484,7 +484,8 @@ impl State {
     /// The effects of a call or raw write on the exposed objects, which can
     /// come to hold any reference in `sources`. A call's `nocapture`
     /// arguments are exposed during it only: `kept` is what stays exposed,
-    /// and the only references its objects can come to hold.
+    /// and the only references its objects can come to hold. An object
+    /// exposed on some paths only keeps its unwritten cells on the others.
     pub fn havoc(
         &mut self,
         ctx: &Ctx,
@@ -503,9 +504,8 @@ impl State {
         };
         for (&root, value) in &mut self.objects {
             if root.externally_accessible(exposed) {
-                value.forget(ctx);
                 let ty = value.ty;
-                value.copy_references(
+                value.havoc(
                     ctx,
                     &Source::RawLoad(sources_of(lent(root))).value(ctx, Root::External, ty),
                 );
@@ -513,7 +513,6 @@ impl State {
         }
         for fact in self.views.values_mut() {
             if fact.references.externally_accessible(exposed) {
-                fact.value.forget(ctx);
                 let ty = fact.value.ty;
                 let lent = fact.references.unknown
                     || fact
@@ -521,7 +520,7 @@ impl State {
                         .views
                         .iter()
                         .any(|view| lent(view.place.root));
-                fact.value.copy_references(
+                fact.value.havoc(
                     ctx,
                     &Source::RawLoad(sources_of(lent)).value(ctx, Root::External, ty),
                 );

@@ -128,7 +128,12 @@ the imported-reference contract. Hidden dereferences
 inside opaque callees and the truth of imported assumptions are outside this
 local proof. Passing a not-yet-initialized field to an initializing helper is
 permitted; ordinary signatures do not express the stronger contract needed to
-check such a call interprocedurally.
+check such a call interprocedurally. The call is trusted to write the objects
+it is passed. An argument names its object on every path, so the write goes
+through the argument: to its own view, and to an object only where the
+argument names no other. A call does not write an object it reaches only
+through earlier exposure: a path that never exposed the object leaves it as it
+was, and so may any other.
 
 Raw loads recover references only from externally accessible typed objects and
 retained aliases, using the same finite subobject vocabulary as calls. They do
@@ -263,7 +268,12 @@ have it, so a cell one path writes and another never does stays possibly
 unwritten, whatever the written path put there. Neither an assertion nor a tag
 observation writes a cell, and a tag change or a write into another variant's
 payload leaves the payload possibly unwritten. A payload that no path can hold
-claims no write. A tag observation or assertion through a reference that may
+claims no write. A write through a reference of unknown provenance leaves no
+cell claiming a write: it may select a variant without writing its payload. A
+call or raw write keeps each exposed cell's record, as it may leave the cell as
+it was. Code outside the function selects a variant only with its payload
+written, as in an imported object, so after it the payload of a variant no path
+was in is written. A tag observation or assertion through a reference that may
 name several objects narrows each to the variants it can be in, so an object
 that cannot be in the observed variant keeps its own. Whatever reads a cell as
 a value (a scalar `obj.load`, `enum.extract`, `extract_value`) gives a

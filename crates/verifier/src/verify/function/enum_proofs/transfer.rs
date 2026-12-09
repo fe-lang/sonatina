@@ -416,6 +416,16 @@ pub(super) fn instruction(
             state.exposed = kept;
             state.close_exposure(ctx);
         }
+        // A callee is trusted to write the objects it is passed, so an
+        // unwritten field can be passed to an initializing helper. An argument
+        // names its object on every path, so the write goes through it: to the
+        // argument's view, and to an object only where it names no other.
+        for &arg in call.into_iter().flat_map(|call| call.args()) {
+            if let Some(ty) = verifier.objref_ty(verifier.func.dfg.value_ty(arg)) {
+                let refs = state.reference(verifier, arg);
+                state.write(ctx, &refs, ty, true, ValueState::mark_written);
+            }
+        }
         let source = match sources.as_ref() {
             Some(sources) if call.is_some() => {
                 Source::Call(kept_sources.as_ref().unwrap_or(sources))
