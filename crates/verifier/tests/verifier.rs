@@ -4329,6 +4329,7 @@ fn evm_fixed_memory_limit_zero_rejects_every_fixed_access_but_memory_free_termin
         "evm_revert 0.i256 0.i256;",
         "evm_return 0.i256 0.i256;",
         "evm_return_code 0.i256 v0;",
+        "evm_revert_word 1.i256 v0;",
     ] {
         let result = parse_and_verify_module(&module(body), &cfg);
         assert!(result.is_ok(), "{body}: {:?}", result.err());
