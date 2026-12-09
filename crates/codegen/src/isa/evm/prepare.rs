@@ -18,17 +18,17 @@ use crate::{
     stackalloc::{Action, StackifyAlloc},
 };
 use sonatina_ir::{
-    AccessKind, AccessLoc, BlockId, Function, GlobalVariableRef, InstDowncast, InstId, InstSetExt,
-    MemoryAccess, Module, ValueId,
+    AccessKind, AccessLoc, BlockId, Function, GlobalVariableRef, InstId, InstSetExt, MemoryAccess,
+    Module, ValueId,
     cfg::ControlFlowGraph,
     inst::{
         cast::{Bitcast, IntToPtr},
-        evm::{EvmReturn, EvmRevert, inst_set::EvmInstKind, machine_inst_set::EvmMachineInstKind},
+        evm::{inst_set::EvmInstKind, machine_inst_set::EvmMachineInstKind},
     },
     ir_writer::{FuncWriteCtx, InstStatement, IrWrite},
     isa::{
         Isa,
-        evm::{Evm, EvmMachine, space::MEMORY},
+        evm::{Evm, EvmMachine, space::MEMORY, terminal_payload::terminal_payload_insts},
     },
     module::{FuncRef, ModuleCtx},
     object::EmbedSymbol,
@@ -406,7 +406,7 @@ pub(crate) fn function_free_ptr_slot_facts(
     backend: &EvmBackend,
 ) -> FreePtrSlotFacts {
     // Only its own terminal reads a terminal payload, so no malloc can observe it.
-    let terminal_payload_scratch = terminal_payload_scratch_insts(function, backend);
+    let terminal_payload_scratch = terminal_payload_insts(function);
     // A write on a path that never returns cannot change the free pointer the
     // caller continues with, so only writes that reach a return count.
     let mut cfg = ControlFlowGraph::new();
@@ -636,174 +636,6 @@ fn memory_layout_reservation_from_effect(
     }
 }
 
-fn immediate_memory_access_range(function: &Function, access: &MemoryAccess) -> Option<(u32, u32)> {
-    let (start, len) = match &access.loc {
-        AccessLoc::LinearExact { addr, bytes, .. } => (value_imm_u32(function, *addr)?, *bytes),
-        AccessLoc::LinearExactImm { addr, bytes, .. } => (immediate_u32(*addr)?, *bytes),
-        AccessLoc::LinearRange { addr, len } => (
-            value_imm_u32(function, *addr)?,
-            value_imm_u32(function, *len)?,
-        ),
-        AccessLoc::WholeSpace | AccessLoc::Unknown | AccessLoc::KeyedExact { .. } => return None,
-    };
-
-    let end = start.checked_add(len)?;
-    Some((start, end))
-}
-
-/// A terminal `evm_return`/`evm_revert` of `[start, start + len)` with a dynamic `len`,
-/// whose payload is produced entirely by the immediately preceding instruction: a
-/// single memory write of the same range, e.g. `evm_code_copy 0 off len` before
-/// `evm_return 0 len`. Nothing executes between the write and the terminal, so the
-/// write needs no layout reservation; the only value live across it is `len`.
-pub(crate) struct DynamicTerminalPayload {
-    pub(crate) write: InstId,
-    pub(crate) start: u32,
-    pub(crate) len: ValueId,
-}
-
-/// Recognizes a [`DynamicTerminalPayload`] ending at `terminal`. Works on both the
-/// source and the machine instruction sets.
-pub(crate) fn dynamic_terminal_payload(
-    function: &Function,
-    terminal: InstId,
-) -> Option<DynamicTerminalPayload> {
-    let is = function.inst_set();
-    let data = function.dfg.inst(terminal);
-    let (addr, len) = match <&EvmReturn as InstDowncast>::downcast(is, data) {
-        Some(ret) => (*ret.addr(), *ret.len()),
-        None => {
-            let revert = <&EvmRevert as InstDowncast>::downcast(is, data)?;
-            (*revert.addr(), *revert.len())
-        }
-    };
-    let start = value_imm_u32(function, addr)?;
-    if function.dfg.value_is_imm(len) {
-        return None;
-    }
-    let write = function.layout.prev_inst_of(terminal)?;
-    let effects = function.dfg.effects(write);
-    let mut memory_accesses = effects
-        .accesses
-        .iter()
-        .filter(|access| access.space == MEMORY);
-    let access = memory_accesses.next()?;
-    let covers = memory_accesses.next().is_none()
-        && access.kind == AccessKind::Write
-        && matches!(access.loc, AccessLoc::LinearRange { addr: write_addr, len: write_len }
-            if write_len == len && value_imm_u32(function, write_addr) == Some(start));
-    covers.then_some(DynamicTerminalPayload { write, start, len })
-}
-
-fn terminal_payload_range(
-    function: &Function,
-    backend: &EvmBackend,
-    inst: InstId,
-) -> Option<(u32, u32)> {
-    match backend.isa.inst_set().resolve_inst(function.dfg.inst(inst)) {
-        EvmInstKind::EvmReturn(ret) => {
-            let start = value_imm_u32(function, *ret.addr())?;
-            let len = value_imm_u32(function, *ret.len())?;
-            Some((start, start.checked_add(len)?))
-        }
-        EvmInstKind::EvmRevert(revert) => {
-            let start = value_imm_u32(function, *revert.addr())?;
-            let len = value_imm_u32(function, *revert.len())?;
-            Some((start, start.checked_add(len)?))
-        }
-        _ => None,
-    }
-}
-
-fn access_is_terminal_payload_write(
-    function: &Function,
-    access: &MemoryAccess,
-    payload_start: u32,
-    payload_end: u32,
-) -> Option<(u32, u32)> {
-    if access.space != MEMORY || access.kind != AccessKind::Write {
-        return None;
-    }
-
-    let (start, end) = immediate_memory_access_range(function, access)?;
-    (payload_start <= start && end <= payload_end).then_some((start, end))
-}
-
-fn ranges_cover(range_start: u32, range_end: u32, ranges: &mut [(u32, u32)]) -> bool {
-    if range_start == range_end {
-        return true;
-    }
-
-    ranges.sort_unstable();
-    let mut covered_until = range_start;
-    for &(start, end) in ranges.iter() {
-        if end <= covered_until {
-            continue;
-        }
-        if covered_until < start {
-            return false;
-        }
-        covered_until = end;
-        if range_end <= covered_until {
-            return true;
-        }
-    }
-    false
-}
-
-fn terminal_payload_scratch_insts(function: &Function, backend: &EvmBackend) -> FxHashSet<InstId> {
-    let mut out = FxHashSet::default();
-    for block in function.layout.iter_block() {
-        let insts: Vec<_> = function.layout.iter_inst(block).collect();
-        let Some(&terminal) = insts.last() else {
-            continue;
-        };
-        if let Some(payload) = dynamic_terminal_payload(function, terminal) {
-            out.extend([payload.write, terminal]);
-            continue;
-        }
-        let Some((payload_start, payload_end)) =
-            terminal_payload_range(function, backend, terminal)
-        else {
-            continue;
-        };
-
-        let mut suffix_insts = Vec::new();
-        let mut write_ranges = Vec::new();
-        for &inst in insts.iter().rev() {
-            let effects = function.dfg.effects(inst);
-            if inst == terminal {
-                suffix_insts.push(inst);
-                continue;
-            }
-            if effects.accesses.is_empty() && effects.other.is_empty() {
-                continue;
-            }
-
-            let mut inst_write_ranges = Vec::new();
-            for access in &effects.accesses {
-                let Some(range) =
-                    access_is_terminal_payload_write(function, access, payload_start, payload_end)
-                else {
-                    break;
-                };
-                inst_write_ranges.push(range);
-            }
-            if inst_write_ranges.len() != effects.accesses.len() || !effects.other.is_empty() {
-                break;
-            }
-
-            suffix_insts.push(inst);
-            write_ranges.extend(inst_write_ranges);
-        }
-
-        if ranges_cover(payload_start, payload_end, &mut write_ranges) {
-            out.extend(suffix_insts);
-        }
-    }
-    out
-}
-
 fn reserve_function_memory_layout(
     layout: &mut SectionMemoryLayout,
     func: FuncRef,
@@ -811,7 +643,7 @@ fn reserve_function_memory_layout(
     backend: &EvmBackend,
     prov: &SecondaryMap<ValueId, Provenance>,
 ) -> Result<(), String> {
-    let terminal_payload_scratch = terminal_payload_scratch_insts(function, backend);
+    let terminal_payload_scratch = terminal_payload_insts(function);
 
     for block in function.layout.iter_block() {
         for inst in function.layout.iter_inst(block) {

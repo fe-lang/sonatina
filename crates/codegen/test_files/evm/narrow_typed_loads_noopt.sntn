@@ -4,6 +4,7 @@
 #!   expect: return u256(200) u256(1) u256(96)
 
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x1100
 
 # Narrow typed loads of well-formed words (upper bits zero, R3) give the word's
 # value: an `i8` load of 200 and an `i1` load of 1. A loaded `i8` used as an

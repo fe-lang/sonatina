@@ -1,32 +1,32 @@
 ---
 source: crates/codegen/tests/evm.rs
-assertion_line: 2461
+assertion_line: 2514
 expression: "String::from_utf8(out).unwrap()"
 input_file: test_files/evm/word_sign_idioms.sntn
 ---
 evm.config: stack_reach=16 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false opt=2
 
 object: Contract
-  section runtime: 38 bytes
-  total: 38 bytes
+  section runtime: 41 bytes
+  total: 41 bytes
 
 functions:
   mem: global_dyn_base=0x0 arena_base=0x0 scratch_peak_words=0 stable_chain_peak_words=0
-  entry: ir_blocks=1 ir_insts=12 vcode_ops=29 fixups=0 imm_bytes=9
+  entry: ir_blocks=1 ir_insts=12 vcode_ops=29 fixups=0 imm_bytes=10
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
 
 evm:
-  case input_0: calldata_len=32 success reason=Return gas_used=21233 gas_refunded=0 logs=0 output=call len=160 tx_gas=21128 runtime_gas=105
-  case input_1: calldata_len=32 success reason=Return gas_used=21245 gas_refunded=0 logs=0 output=call len=160 tx_gas=21140 runtime_gas=105
-  case input_2: calldata_len=32 success reason=Return gas_used=21245 gas_refunded=0 logs=0 output=call len=160 tx_gas=21140 runtime_gas=105
-  case input_3: calldata_len=32 success reason=Return gas_used=21245 gas_refunded=0 logs=0 output=call len=160 tx_gas=21140 runtime_gas=105
-  case input_4: calldata_len=32 success reason=Return gas_used=21245 gas_refunded=0 logs=0 output=call len=160 tx_gas=21140 runtime_gas=105
-  case input_5: calldata_len=32 success reason=Return gas_used=21245 gas_refunded=0 logs=0 output=call len=160 tx_gas=21140 runtime_gas=105
-  case input_6: calldata_len=32 success reason=Return gas_used=21617 gas_refunded=0 logs=0 output=call len=160 tx_gas=21512 runtime_gas=105
-  case input_7: calldata_len=32 success reason=Return gas_used=21245 gas_refunded=0 logs=0 output=call len=160 tx_gas=21140 runtime_gas=105
-  case input_8: calldata_len=32 success reason=Return gas_used=21617 gas_refunded=0 logs=0 output=call len=160 tx_gas=21512 runtime_gas=105
-  case input_9: calldata_len=32 success reason=Return gas_used=21617 gas_refunded=0 logs=0 output=call len=160 tx_gas=21512 runtime_gas=105
-  case input_10: calldata_len=32 success reason=Return gas_used=21617 gas_refunded=0 logs=0 output=call len=160 tx_gas=21512 runtime_gas=105
+  case input_0: calldata_len=32 success reason=Return gas_used=21250 gas_refunded=0 logs=0 output=call len=160 tx_gas=21128 runtime_gas=122
+  case input_1: calldata_len=32 success reason=Return gas_used=21262 gas_refunded=0 logs=0 output=call len=160 tx_gas=21140 runtime_gas=122
+  case input_2: calldata_len=32 success reason=Return gas_used=21262 gas_refunded=0 logs=0 output=call len=160 tx_gas=21140 runtime_gas=122
+  case input_3: calldata_len=32 success reason=Return gas_used=21262 gas_refunded=0 logs=0 output=call len=160 tx_gas=21140 runtime_gas=122
+  case input_4: calldata_len=32 success reason=Return gas_used=21262 gas_refunded=0 logs=0 output=call len=160 tx_gas=21140 runtime_gas=122
+  case input_5: calldata_len=32 success reason=Return gas_used=21262 gas_refunded=0 logs=0 output=call len=160 tx_gas=21140 runtime_gas=122
+  case input_6: calldata_len=32 success reason=Return gas_used=21634 gas_refunded=0 logs=0 output=call len=160 tx_gas=21512 runtime_gas=122
+  case input_7: calldata_len=32 success reason=Return gas_used=21262 gas_refunded=0 logs=0 output=call len=160 tx_gas=21140 runtime_gas=122
+  case input_8: calldata_len=32 success reason=Return gas_used=21634 gas_refunded=0 logs=0 output=call len=160 tx_gas=21512 runtime_gas=122
+  case input_9: calldata_len=32 success reason=Return gas_used=21634 gas_refunded=0 logs=0 output=call len=160 tx_gas=21512 runtime_gas=122
+  case input_10: calldata_len=32 success reason=Return gas_used=21634 gas_refunded=0 logs=0 output=call len=160 tx_gas=21512 runtime_gas=122
 
 
 --------------- DEBUG ---------------
@@ -39,27 +39,27 @@ entry:
     DUP1  // v3.i256 = evm_signextend v2 v1;
     PUSH1 0x1e (30)
     SIGNEXTEND
-    PUSH0  // evm_mstore v0 v3;
+    PUSH1 0xa0 (160)  // evm_mstore v4 v3;
     MSTORE
-    DUP1  // v5.i256 = evm_signextend v4 v1;
+    DUP1  // v6.i256 = evm_signextend v5 v1;
     PUSH1 0x17 (23)
     SIGNEXTEND
-    PUSH1 0x20 (32)  // evm_mstore v6 v5;
+    PUSH1 0xc0 (192)  // evm_mstore v7 v6;
     MSTORE
-    DUP1  // v8.i256 = evm_signextend v7 v1;
+    DUP1  // v9.i256 = evm_signextend v8 v1;
     PUSH1 0xf (15)
     SIGNEXTEND
-    PUSH1 0x40 (64)  // evm_mstore v9 v8;
+    PUSH1 0xe0 (224)  // evm_mstore v10 v9;
     MSTORE
-    DUP1  // v11.i256 = evm_signextend v10 v1;
+    DUP1  // v12.i256 = evm_signextend 1.i256 v1;
     PUSH1 0x1 (1)
     SIGNEXTEND
-    PUSH1 0x60 (96)  // evm_mstore 96.i256 v11;
+    PUSH2 0x100 (256)  // evm_mstore 256.i256 v12;
     MSTORE
-    PUSH0  // v13.i256 = evm_signextend v0 v1;
+    PUSH0  // v14.i256 = evm_signextend v0 v1;
     SIGNEXTEND
-    PUSH1 0x80 (128)  // evm_mstore 128.i256 v13;
+    PUSH2 0x120 (288)  // evm_mstore 288.i256 v14;
     MSTORE
-    PUSH1 0xa0 (160)  // evm_return v0 160.i256;
-    PUSH0
+    PUSH1 0xa0 (160)  // evm_return v4 v4;
+    DUP1
     RETURN

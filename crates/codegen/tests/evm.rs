@@ -130,6 +130,10 @@ fn parse_sona(content: &str) -> ParsedModule {
     }
 }
 
+/// Where generated test entries store their results: above the backend
+/// slots, in a fixed region the module declares (`docs/memory.md`, E2).
+const PAYLOAD: usize = 0xa0;
+
 #[test]
 fn object_alias_execution_matrix_at_all_optimization_levels() {
     for (body, cases, expected_calls, expect_promotion) in [
@@ -171,23 +175,25 @@ fn object_alias_execution_matrix_at_all_optimization_levels() {
             true,
         ),
     ] {
-        let mut source =
-            format!("target = \"evm-ethereum-osaka\"\n{body}\nfunc public %entry() {{\nblock0:\n");
+        let size = cases.len() * 32;
+        let limit = PAYLOAD + size;
+        let mut source = format!(
+            "target = \"evm-ethereum-osaka\"\nevm_fixed_memory_limit = {limit}\n{body}\nfunc public %entry() {{\nblock0:\n"
+        );
         let mut stores = String::new();
         for (index, &(name, _)) in cases.iter().enumerate() {
             let result = index * 2;
             let extended = result + 1;
-            let offset = index * 32;
+            let offset = PAYLOAD + index * 32;
             source.push_str(&format!(
                 "v{result}.i64 = call %{name};\nv{extended}.i256 = zext v{result} i256;\n"
             ));
             stores.push_str(&format!("mstore {offset}.i256 v{extended} i256;\n"));
         }
-        // Store after the last call: the backend reserves low memory for
-        // spills and the free and dynamic stack pointers.
+        // Store after the last call, above the backend slots, in the fixed
+        // region the module declares for the results.
         source.push_str(&stores);
-        let size = cases.len() * 32;
-        source.push_str(&format!("evm_return 0.i256 {size}.i256;\n}}\nobject @Contract {{ section runtime {{ entry %entry; }} }}\n"));
+        source.push_str(&format!("evm_return {PAYLOAD}.i256 {size}.i256;\n}}\nobject @Contract {{ section runtime {{ entry %entry; }} }}\n"));
         let config = VerifierConfig::for_level(VerificationLevel::Full);
         for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2] {
             let module = parse_sona(&source).module;
@@ -285,24 +291,26 @@ fn fresh_aggregate_routes_run_and_fold_at_all_levels() {
 /// `i64` result of each case in turn, and checks the results at every
 /// optimization level.
 fn assert_i64_cases(body: &str, cases: &[(&str, i64)]) {
-    let mut source =
-        format!("target = \"evm-ethereum-osaka\"\n{body}\nfunc public %entry() {{\nblock0:\n");
+    let size = cases.len() * 32;
+    let limit = PAYLOAD + size;
+    let mut source = format!(
+        "target = \"evm-ethereum-osaka\"\nevm_fixed_memory_limit = {limit}\n{body}\nfunc public %entry() {{\nblock0:\n"
+    );
     let mut stores = String::new();
     for (index, &(name, _)) in cases.iter().enumerate() {
         let result = index * 2;
         let extended = result + 1;
-        let offset = index * 32;
+        let offset = PAYLOAD + index * 32;
         source.push_str(&format!(
             "v{result}.i64 = call %{name};\nv{extended}.i256 = zext v{result} i256;\n"
         ));
         stores.push_str(&format!("mstore {offset}.i256 v{extended} i256;\n"));
     }
-    // Store after the last call: the backend reserves low memory for spills
-    // and the free and dynamic stack pointers.
+    // Store after the last call, above the backend slots, in the fixed region
+    // the module declares for the results.
     source.push_str(&stores);
-    let size = cases.len() * 32;
     source.push_str(&format!(
-        "evm_return 0.i256 {size}.i256;\n}}\nobject @Contract {{ section runtime {{ entry %entry; }} }}\n"
+        "evm_return {PAYLOAD}.i256 {size}.i256;\n}}\nobject @Contract {{ section runtime {{ entry %entry; }} }}\n"
     ));
     let config = VerifierConfig::for_level(VerificationLevel::Full);
     for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2, OptLevel::Os] {
@@ -464,13 +472,13 @@ block0:
 
 func public %entry() {
 block0:
-    mstore 128.i256 99.i256 i256;
+    mstore 96.i256 99.i256 i256;
     v0.i256 = evm_calldata_load 0.i256;
     v1.i256 = sym_addr $payload;
     v2.i256 = add v0 v1;
     v3.i256 = call %read v2;
     v4.i256 = evm_code_load -1.i256;
-    v5.i256 = mload 128.i256 i256;
+    v5.i256 = mload 96.i256 i256;
     mstore 0.i256 v3 i256;
     mstore 32.i256 v5 i256;
     mstore 64.i256 v4 i256;
@@ -774,6 +782,7 @@ fn loaded_argument_return_preserves_local_lifetime() {
 fn callee_heap_returns_preserve_heap_and_borrowed_values_across_calls() {
     let source = r#"
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x140
 func inline(never) private %allocate(v0.i256) -> i256 {
 block0:
     v1.*i256 = evm_malloc 32.i256;
@@ -832,12 +841,12 @@ block0:
     v13.i256 = call %forward 101.i256;
     v14.i256 = mload v13 i256;
     v15.i256 = mload v11 i256;
-    mstore 0.i256 v5 i256;
-    mstore 32.i256 v10 i256;
-    mstore 64.i256 v12 i256;
-    mstore 96.i256 v14 i256;
-    mstore 128.i256 v15 i256;
-    evm_return 0.i256 160.i256;
+    mstore 160.i256 v5 i256;
+    mstore 192.i256 v10 i256;
+    mstore 224.i256 v12 i256;
+    mstore 256.i256 v14 i256;
+    mstore 288.i256 v15 i256;
+    evm_return 160.i256 160.i256;
 }
 object @Contract { section runtime { entry %entry; } }
 "#;
@@ -957,6 +966,7 @@ fn frame_buffers_stay_live_across_heap_allocating_calls() {
     // and their encoded addresses show the allocator advancing past the first.
     let source = r#"
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x2a0
 func inline(never) private %allocate(v0.i256) -> i256 {
 block0:
     v1.*i8 = evm_malloc 32.i256;
@@ -1006,70 +1016,71 @@ object @Contract { section runtime { entry %entry; } }
 }
 
 #[test]
-fn terminal_payload_bases_preserve_overlaps_values_and_halts() {
-    let bases = [
-        IrU256::from(64),
-        IrU256::from(257),
-        IrU256::from(1024),
-        IrU256::from(8192),
-        IrU256::zero(),
-        IrU256::MAX - IrU256::from(16),
-    ];
+fn terminal_payload_bases_preserve_overlaps_and_values() {
     let offsets = [-4i64, 0, 4, 36, 32, 64, 96, 128];
     let patterns = [0x31u8, 0x42, 0x53, 0x64, 0x75, 0x86, 0x97, 0xa8];
-    for terminal in ["evm_return", "evm_revert"] {
-        let mut functions = String::new();
-        let mut expected = Vec::new();
-        for (idx, base) in bases.iter().enumerate() {
-            let mut body = String::new();
-            let mut output = vec![0u8; 160];
-            for (store, (&offset, &pattern)) in offsets.iter().zip(&patterns).enumerate() {
-                let address = if offset < 0 {
-                    base.overflowing_sub(IrU256::from(offset.unsigned_abs())).0
-                } else {
-                    base.overflowing_add(IrU256::from(offset as u64)).0
-                };
-                // Three independently varying words plus the address exercise
-                // the complete four-parameter budget, interspersed with literals.
-                let byte = if [1, 3, 5].contains(&store) {
-                    pattern.wrapping_add(idx as u8)
-                } else {
-                    pattern
-                };
-                let word = IrU256::from_big_endian(&[byte; 32]);
-                body.push_str(&format!("evm_mstore {address}.i256 {word}.i256;\n"));
-                for (at, value) in output.iter_mut().enumerate() {
-                    if (offset..offset + 32).contains(&(at as i64)) {
-                        *value = byte;
+    // The store at `base - 4` overlaps the start of the payload without being
+    // part of it, so it must lie in the module's fixed region off the backend
+    // slots: in `[0, 0x40)` or `[0x60, 0x80)` in a module that declares no
+    // limit, inside the declared region otherwise.
+    for (bases, header) in [
+        (&[4u64, 100][..], ""),
+        (&[257, 1024, 8192][..], "evm_fixed_memory_limit = 0x2100\n"),
+    ] {
+        let bases: Vec<_> = bases.iter().map(|&base| IrU256::from(base)).collect();
+        for terminal in ["evm_return", "evm_revert"] {
+            let mut functions = String::new();
+            let mut expected = Vec::new();
+            for (idx, base) in bases.iter().enumerate() {
+                let mut body = String::new();
+                let mut output = vec![0u8; 160];
+                for (store, (&offset, &pattern)) in offsets.iter().zip(&patterns).enumerate() {
+                    let address = if offset < 0 {
+                        base.overflowing_sub(IrU256::from(offset.unsigned_abs())).0
+                    } else {
+                        base.overflowing_add(IrU256::from(offset as u64)).0
+                    };
+                    // Three independently varying words plus the address exercise
+                    // the complete four-parameter budget, interspersed with literals.
+                    let byte = if [1, 3, 5].contains(&store) {
+                        pattern.wrapping_add(idx as u8)
+                    } else {
+                        pattern
+                    };
+                    let word = IrU256::from_big_endian(&[byte; 32]);
+                    body.push_str(&format!("evm_mstore {address}.i256 {word}.i256;\n"));
+                    for (at, value) in output.iter_mut().enumerate() {
+                        if (offset..offset + 32).contains(&(at as i64)) {
+                            *value = byte;
+                        }
                     }
                 }
+                body.push_str(&format!("{terminal} {base}.i256 160.i256;"));
+                for function in [idx, idx + bases.len()] {
+                    functions.push_str(&format!(
+                        "func inline(never) private %payload{function}() {{\nblock0:\n{body}\n}}\n"
+                    ));
+                }
+                expected.push(output);
             }
-            body.push_str(&format!("{terminal} {base}.i256 160.i256;"));
-            for function in [idx, idx + bases.len()] {
-                functions.push_str(&format!(
-                    "func inline(never) private %payload{function}() {{\nblock0:\n{body}\n}}\n"
-                ));
-            }
-            expected.push(output);
-        }
-        // Duplicate each payload in separate functions so exact outlining first
-        // creates helpers, and the base-sharing path must rewrite those helpers.
-        expected.extend_from_within(..);
-        let arms = expected.iter().enumerate().map(|(idx, _)| {
+            // Duplicate each payload in separate functions so exact outlining first
+            // creates helpers, and the base-sharing path must rewrite those helpers.
+            expected.extend_from_within(..);
+            let arms = expected.iter().enumerate().map(|(idx, _)| {
             let next = idx + 1;
             format!("block{idx}:\nv{next}.i1 = eq v0 {idx}.i256;\nbr v{next} block{} block{next};\n", idx + expected.len() + 1)
         }).collect::<String>();
-        let dispatch = expected
-            .iter()
-            .enumerate()
-            .map(|(idx, _)| {
-                let block = idx + expected.len() + 1;
-                format!("block{block}:\ncall %payload{idx};\nevm_revert 0.i256 0.i256;\n")
-            })
-            .collect::<String>();
-        let source = format!(
-            r#"target = "evm-ethereum-osaka"
-{functions}
+            let dispatch = expected
+                .iter()
+                .enumerate()
+                .map(|(idx, _)| {
+                    let block = idx + expected.len() + 1;
+                    format!("block{block}:\ncall %payload{idx};\nevm_revert 0.i256 0.i256;\n")
+                })
+                .collect::<String>();
+            let source = format!(
+                r#"target = "evm-ethereum-osaka"
+{header}{functions}
 func public %entry() {{
 block100:
 v0.i256 = evm_calldata_load 0.i256;
@@ -1081,82 +1092,78 @@ evm_revert 0.i256 0.i256;
 }}
 object @Contract {{ section runtime {{ entry %entry; }} }}
 "#,
-            expected.len()
-        );
-        for profile in [
-            LateCleanupProfile::Off,
-            LateCleanupProfile::Speed,
-            LateCleanupProfile::Size,
-        ] {
-            let parsed = parse_sona(&source);
-            let backend = EvmBackend::new(Evm::new(parsed.module.ctx.triple))
-                .with_late_cleanup_profile(profile);
-            let entry = *parsed.debug.func_order.last().unwrap();
-            let prepared = backend
-                .prepare_section(SectionWorkModule::from_roots(
-                    &parsed.module,
-                    entry,
-                    &[],
-                    &[],
-                ))
-                .unwrap();
-            let mut lowered = prepared
-                .funcs()
-                .iter()
-                .map(|&func| (func, backend.lower_function(&prepared, func).unwrap()))
-                .collect();
-            let units = backend.post_lower_section(&prepared, &mut lowered).unwrap();
-            let shared_payload = units.iter().any(|unit| {
-                unit.block_order.iter().any(|&block| {
-                    let ops = unit
-                        .vcode
-                        .block_insns(block)
-                        .map(|inst| unit.vcode.insts[inst] as u8)
-                        .collect::<Vec<_>>();
-                    ops.len() >= 2
-                        && ops[ops.len() - 2] == OpCode::SWAP1 as u8
-                        && ops.contains(&(OpCode::MSTORE as u8))
-                })
-            });
-            assert_eq!(
-                shared_payload,
-                profile == LateCleanupProfile::Size
-                    || profile == LateCleanupProfile::Speed && terminal == "evm_revert",
-                "sharing must actually fire under the intended {profile:?} {terminal} policy"
+                expected.len()
             );
-            let artifact = compile_object(
-                &parsed.module,
-                &backend,
-                "Contract",
-                &CompileOptions::default(),
-            )
-            .unwrap();
-            let runtime = artifact
-                .sections
-                .iter()
-                .find(|(name, _)| name.0 == "runtime")
+            for profile in [
+                LateCleanupProfile::Off,
+                LateCleanupProfile::Speed,
+                LateCleanupProfile::Size,
+            ] {
+                let parsed = parse_sona(&source);
+                let backend = EvmBackend::new(Evm::new(parsed.module.ctx.triple))
+                    .with_late_cleanup_profile(profile);
+                let entry = *parsed.debug.func_order.last().unwrap();
+                let prepared = backend
+                    .prepare_section(SectionWorkModule::from_roots(
+                        &parsed.module,
+                        entry,
+                        &[],
+                        &[],
+                    ))
+                    .unwrap();
+                let mut lowered = prepared
+                    .funcs()
+                    .iter()
+                    .map(|&func| (func, backend.lower_function(&prepared, func).unwrap()))
+                    .collect();
+                let units = backend.post_lower_section(&prepared, &mut lowered).unwrap();
+                let shared_payload = units.iter().any(|unit| {
+                    unit.block_order.iter().any(|&block| {
+                        let ops = unit
+                            .vcode
+                            .block_insns(block)
+                            .map(|inst| unit.vcode.insts[inst] as u8)
+                            .collect::<Vec<_>>();
+                        ops.len() >= 2
+                            && ops[ops.len() - 2] == OpCode::SWAP1 as u8
+                            && ops.contains(&(OpCode::MSTORE as u8))
+                    })
+                });
+                assert_eq!(
+                    shared_payload,
+                    profile == LateCleanupProfile::Size
+                        || profile == LateCleanupProfile::Speed && terminal == "evm_revert",
+                    "sharing must actually fire under the intended {profile:?} {terminal} policy"
+                );
+                let artifact = compile_object(
+                    &parsed.module,
+                    &backend,
+                    "Contract",
+                    &CompileOptions::default(),
+                )
                 .unwrap();
-            let mut harness = EvmHarness::from_runtime(&runtime.1.bytes);
-            for (idx, output) in expected.iter().enumerate() {
-                let result = harness.call(&IrU256::from(idx).to_big_endian());
-                if idx % bases.len() >= 4 {
-                    assert!(
-                        matches!(result, ExecutionResult::Halt { .. }),
-                        "{profile:?} {terminal} case {idx}: {result:?}"
-                    );
-                    continue;
+                let runtime = artifact
+                    .sections
+                    .iter()
+                    .find(|(name, _)| name.0 == "runtime")
+                    .unwrap();
+                let mut harness = EvmHarness::from_runtime(&runtime.1.bytes);
+                for (idx, output) in expected.iter().enumerate() {
+                    let result = harness.call(&IrU256::from(idx).to_big_endian());
+                    let actual = match result {
+                        ExecutionResult::Success {
+                            output: Output::Call(actual),
+                            ..
+                        } if terminal == "evm_return" => actual,
+                        ExecutionResult::Revert { output: actual, .. }
+                            if terminal == "evm_revert" =>
+                        {
+                            actual
+                        }
+                        _ => panic!("{profile:?} {terminal} case {idx}: {result:?}"),
+                    };
+                    assert_eq!(actual.as_ref(), output, "{profile:?} {terminal} case {idx}");
                 }
-                let actual = match result {
-                    ExecutionResult::Success {
-                        output: Output::Call(actual),
-                        ..
-                    } if terminal == "evm_return" => actual,
-                    ExecutionResult::Revert { output: actual, .. } if terminal == "evm_revert" => {
-                        actual
-                    }
-                    _ => panic!("{profile:?} {terminal} case {idx}: {result:?}"),
-                };
-                assert_eq!(actual.as_ref(), output, "{profile:?} {terminal} case {idx}");
             }
         }
     }
@@ -1186,6 +1193,7 @@ fn machine_snapshot_copies_preserve_dynamic_aliases_and_wrapping_failures() {
         body.push_str(&stores);
         let source = format!(
             r#"target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x900
 func public %entry() {{
 block0:
     evm_calldata_copy 256.i256 64.i256 2048.i256;
@@ -1308,6 +1316,7 @@ fn machine_copies_preserve_words_guards_and_overlap_semantics() {
         let return_len = len + 64;
         let source = format!(
             r#"target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x800
 func public %entry() {{
 block0:
     evm_calldata_copy {src}.i256 0.i256 {len}.i256;
@@ -1379,6 +1388,7 @@ object @Contract {{ section runtime {{ entry %entry; }} }}
 fn private_return_lanes_preserve_values_storage_and_reverts() {
     let source = r#"
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x140
 func private %mixed(v0.i256, v1.i256) -> (i256, i256, i256, i256) {
 block0:
     evm_sstore 0.i256 v0;
@@ -1405,12 +1415,12 @@ block0:
     v6.i256 = call %effects_only v0 v1;
     v7.i256 = evm_sload 0.i256;
     v8.i256 = evm_sload 1.i256;
-    evm_mstore 0.i256 v2;
-    evm_mstore 32.i256 v3;
-    evm_mstore 64.i256 v5;
-    evm_mstore 96.i256 v7;
-    evm_mstore 128.i256 v8;
-    evm_return 0.i256 160.i256;
+    evm_mstore 160.i256 v2;
+    evm_mstore 192.i256 v3;
+    evm_mstore 224.i256 v5;
+    evm_mstore 256.i256 v7;
+    evm_mstore 288.i256 v8;
+    evm_return 160.i256 160.i256;
 }
 object @Contract { section runtime { entry %entry; } }
 "#;
@@ -1718,18 +1728,25 @@ fn aggregate_const_loads_execute_at_all_optimization_levels() {
 /// Calls each named function, with the calldata index when it takes one, and
 /// checks its result for indices 0 and 1 at every optimization level.
 fn assert_const_data_cases(functions: &str, cases: &[(&str, bool, [u64; 2])]) {
-    let mut source = functions.to_string();
+    let size = cases.len() * 32;
+    let limit = PAYLOAD + size;
+    // The target line is matched without its line ending: the file may be checked out with CRLF.
+    let target = "target = \"evm-ethereum-osaka\"";
+    let mut source = functions.replacen(
+        target,
+        &format!("{target}\nevm_fixed_memory_limit = {limit}"),
+        1,
+    );
     source.push_str("\nfunc public %entry() {\nblock0:\nv0.i256 = evm_calldata_load 0.i256;\n");
     for (index, (name, takes_index, _)) in cases.iter().enumerate() {
         let result = index + 1;
-        let offset = index * 32;
+        let offset = PAYLOAD + index * 32;
         let args = if *takes_index { " v0" } else { "" };
         source.push_str(&format!(
             "v{result}.i256 = call %{name}{args};\nmstore {offset}.i256 v{result} i256;\n"
         ));
     }
-    let size = cases.len() * 32;
-    source.push_str(&format!("evm_return 0.i256 {size}.i256;\n}}\nobject @Contract {{ section runtime {{ entry %entry; }} }}\n"));
+    source.push_str(&format!("evm_return {PAYLOAD}.i256 {size}.i256;\n}}\nobject @Contract {{ section runtime {{ entry %entry; }} }}\n"));
     let config = VerifierConfig::for_level(VerificationLevel::Full);
     for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2] {
         let module = parse_sona(&source).module;

@@ -22,6 +22,7 @@ use smallvec::SmallVec;
 
 use crate::{
     InstSetBase, ValueId,
+    effects::RecordEffects,
     ir_writer::{FuncWriteCtx, IrWrite},
     visitor::{Visitable, VisitableMut},
 };
@@ -32,7 +33,14 @@ pub struct InstId(pub u32);
 cranelift_entity::entity_impl!(InstId);
 
 pub trait Inst:
-    inst_set::sealed::Registered + DynClone + Any + Send + Sync + Visitable + VisitableMut
+    inst_set::sealed::Registered
+    + DynClone
+    + Any
+    + Send
+    + Sync
+    + Visitable
+    + VisitableMut
+    + RecordEffects
 {
     fn declared_effect_hint(&self) -> SideEffect;
     fn arity(&self) -> InstArity;

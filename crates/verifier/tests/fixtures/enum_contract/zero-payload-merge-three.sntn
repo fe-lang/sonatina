@@ -1,0 +1,44 @@
+target = "evm-ethereum-osaka"
+type @Pair = { objref<i256>, i256 };
+type @Outer = enum { #None, #Some(@Pair) };
+
+func private %entry(v100.i1, v101.i1) -> i256 {
+block0:
+ v0.objref<i256> = obj.alloc i256;
+ obj.store v0 7.i256;
+ v1.objref<i256> = obj.alloc i256;
+ obj.store v1 9.i256;
+ br v100 block1 block2;
+block1:
+ v10.@Pair = agg.make @Pair v0 1.i256;
+ v11.@Outer = enum.make @Outer #Some v10;
+ jump block6;
+block2:
+ br v101 block3 block4;
+block3:
+ v20.enumtag(@Outer) = enum.tag zero.@Outer;
+ br_table v20 (0.enumtag(@Outer) block10) (1.enumtag(@Outer) block11);
+block10:
+ jump block6;
+block11:
+ return 0.i256;
+block4:
+ v30.objref<@Outer> = obj.alloc @Outer;
+ v31.@Pair = agg.make @Pair v1 2.i256;
+ enum.write_variant v30 #Some v31;
+ enum.set_tag v30 #None;
+ v32.@Outer = obj.load v30;
+ jump block6;
+block6:
+ v50.@Outer = phi (v11 block1) (zero.@Outer block10) (v32 block4);
+ v51.enumtag(@Outer) = enum.tag v50;
+ br_table v51 (1.enumtag(@Outer) block7) (0.enumtag(@Outer) block8);
+block7:
+ enum.assert_variant v50 #Some;
+ v52.@Pair = enum.extract v50 #Some 0.i8;
+ v53.objref<i256> = extract_value v52 0.i8;
+ v54.i256 = obj.load v53;
+ return v54;
+block8:
+ return 0.i256;
+}

@@ -6,6 +6,7 @@
 # Mapping-slot hashing through an alloca preimage under the same pressure. The arena
 # lies above the fixed slots, so the spills between the stores still use them.
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x120
 
 func public %entry() {
 block0:

@@ -19,6 +19,7 @@
 #!   expect: return u256(115792089237316195423570985008687907853269984665640564039457584007913129639904) u256(1) u256(115792089237316195423570985008687907853269984665640564039457584007913129639935) u256(115792089237316195423570985008687907853269984665640564039457584007913129639904) u256(1)
 
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x140
 func public %entry() {
 block0:
  v0.i256 = evm_calldata_load 0.i256;
@@ -27,12 +28,12 @@ block0:
  (v4.i256, v5.i1) = umulo 32.i256 v0;
  v6.i256 = zext v2 i256;
  v7.i256 = zext v5 i256;
- mstore 0.i256 v1 i256;
- mstore 32.i256 v6 i256;
- mstore 64.i256 v3 i256;
- mstore 96.i256 v4 i256;
- mstore 128.i256 v7 i256;
- evm_return 0.i256 160.i256;
+ mstore 160.i256 v1 i256;
+ mstore 192.i256 v6 i256;
+ mstore 224.i256 v3 i256;
+ mstore 256.i256 v4 i256;
+ mstore 288.i256 v7 i256;
+ evm_return 160.i256 160.i256;
 }
 object @Contract {
  section runtime { entry %entry; }

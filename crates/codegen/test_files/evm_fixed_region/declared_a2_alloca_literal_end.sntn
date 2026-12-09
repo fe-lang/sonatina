@@ -4,6 +4,7 @@
 #!   expect: return u256(1) u256(99)
 
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0xc0
 
 func public %entry() {
 block0:

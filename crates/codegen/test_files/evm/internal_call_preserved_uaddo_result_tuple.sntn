@@ -4,6 +4,7 @@
 #!   expect: return u256(42)
 
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x220
 
 type @pair = { i256, i256 };
 

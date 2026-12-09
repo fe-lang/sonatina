@@ -4,6 +4,7 @@
 #!   expect: return u256(0) u256(0) u256(0) u256(0)
 
 target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x1100
 
 type @P = { i8, i8 };
 type @words = { i256, i256, i256 };
@@ -23,18 +24,18 @@ func public %entry() {
         mstore 4096.i32 v0 i256;
         call %store_make;
         v3.i256 = call %read;
-        mstore 0.i32 v3 i256;
+        mstore 160.i32 v3 i256;
         v5.i256 = evm_calldata_load 64.i32;
         call %dirty v0 v0 v0;
         v4.i256 = call %phi_read v2;
-        mstore 32.i32 v4 i256;
+        mstore 192.i32 v4 i256;
         call %dirty v0 v0 v0;
         v6.i256 = call %nested_read v2;
-        mstore 64.i32 v6 i256;
+        mstore 224.i32 v6 i256;
         call %dirty v0 v0 v0;
         v7.i256 = call %dynamic_read v2 v5;
-        mstore 96.i32 v7 i256;
-        evm_return 0.i32 128.i32;
+        mstore 256.i32 v7 i256;
+        evm_return 160.i32 128.i32;
 }
 
 func inline(never) private %store_make() {

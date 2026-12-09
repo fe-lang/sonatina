@@ -4,7 +4,7 @@ use crate::{
     cfg_edit::CfgEditor,
     domtree::DomTree,
     loop_analysis::LoopTree,
-    range_analysis::{RangeAnalysis, RangeEnv, condition_truth_in_env},
+    range_analysis::{RangeAnalysis, RangeEnv},
 };
 
 #[derive(Default)]
@@ -53,7 +53,7 @@ impl RangeBranchSimplify {
                     continue;
                 }
 
-                if let Some(plan) = plan_branch(func, block, &env, inst) {
+                if let Some(plan) = plan_branch(func, &analysis, block, &env, inst) {
                     self.plans.push(plan);
                 }
 
@@ -81,6 +81,7 @@ pub(crate) fn has_conditional_branch(func: &Function) -> bool {
 
 fn plan_branch(
     func: &Function,
+    analysis: &RangeAnalysis,
     block: BlockId,
     env: &RangeEnv,
     term: InstId,
@@ -90,7 +91,7 @@ fn plan_branch(
         return None;
     };
 
-    let truth = condition_truth_in_env(func, env, *br.cond())?;
+    let truth = analysis.condition_truth(func, env, *br.cond())?;
     Some(RewritePlan {
         block,
         term,

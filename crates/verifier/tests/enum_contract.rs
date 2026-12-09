@@ -5,6 +5,8 @@
 #[path = "support/enum_contract.rs"]
 mod contract;
 
+use std::panic;
+
 use contract::{concrete, execute};
 use sonatina_parser::parse_module;
 use sonatina_verifier::{VerificationLevel, VerifierConfig, verify_module};
@@ -1469,6 +1471,282 @@ block0:
     }
 }
 
+// A reference loaded from an unwritten cell is unresolved, and a phi with a
+// defined reference keeps it so: a read through the phi is rejected, as one
+// through the loaded reference alone is.
+#[test]
+fn phis_keep_loaded_unwritten_references_unresolved() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+type @E = enum { #None, #Some(i256) };
+type @UnknownHolder = { objref<i256> };
+func private %entry(v100.i1) -> i256 {
+block0:
+ v0.objref<@E> = obj.alloc @E;
+ enum.write_variant v0 #Some (17.i256);
+ br v100 block1 block2;
+block1:
+ v20.objref<@UnknownHolder> = obj.alloc @UnknownHolder;
+ v21.objref<objref<i256>> = obj.proj v20 0.i8;
+ v22.objref<i256> = obj.load v21;
+ jump block3;
+block2:
+ v1.objref<i256> = obj.alloc i256;
+ obj.store v1 5.i256;
+ jump block3;
+block3:
+ v2.objref<i256> = phi (v22 block1) (v1 block2);
+ v3.i256 = obj.load v2;
+ return v3;
+}
+"#;
+    assert_eq!(errors(source), ["unknown local reference provenance"]);
+}
+
+// A holder cell that one path stores and the other never writes may still be
+// unwritten after the merge, whichever path reaches it first. The reference
+// loaded from it is unresolved, by a scalar load or by `extract_value` of the
+// loaded holder.
+#[test]
+fn loads_of_possibly_unwritten_cells_stay_unresolved() {
+    for source in [
+        include_str!("fixtures/enum_contract/unwritten-holder-load-left.sntn"),
+        include_str!("fixtures/enum_contract/unwritten-holder-load-right.sntn"),
+    ] {
+        let extracted = source.replace(
+            " v2.objref<i256> = obj.load v11;",
+            " v12.@Holder = obj.load v1;\n v2.objref<i256> = extract_value v12 0.i8;",
+        );
+        assert_ne!(extracted, source);
+        for source in [source, &extracted] {
+            assert!(uses_unwritten_reference(source), "{source}");
+            assert_eq!(
+                errors(source),
+                ["unknown local reference provenance"],
+                "{source}"
+            );
+        }
+    }
+}
+
+// A holder published on one path only, and then a call that is passed
+// nothing. On the other path the call cannot reach the holder, so its cell
+// may still be unwritten, whichever path reaches the call first.
+#[test]
+fn calls_leave_holders_published_on_some_paths_unwritten() {
+    for source in [
+        include_str!("fixtures/enum_contract/partly-exposed-holder-call-left.sntn"),
+        include_str!("fixtures/enum_contract/partly-exposed-holder-call-right.sntn"),
+    ] {
+        assert!(uses_unwritten_reference(source), "{source}");
+        assert_eq!(
+            errors(source),
+            ["unknown local reference provenance"],
+            "{source}"
+        );
+    }
+}
+
+/// Loads the reference in holder `v0` and dereferences it into `v3`.
+const READ_HOLDER: &str = " v1.objref<objref<i256>> = obj.proj v0 0.i8;
+ v2.objref<i256> = obj.load v1;
+ v3.i256 = obj.load v2;";
+
+/// An entry that runs `body`, which returns `v3`, after allocating an enum.
+/// `%init` and `%init_lent` store a fresh reference into the holder they are
+/// passed, `%ro_lent` only takes it `readonly`, and `%ro_init` stores into
+/// the holder it is passed second.
+fn initializer_entry(body: &str) -> String {
+    format!(
+        r#"
+target = "evm-ethereum-osaka"
+type @E = enum {{ #A, #B(i256) }};
+type @Holder = {{ objref<i256> }};
+type @Outer = {{ i256, @Holder }};
+func private %init(v100.objref<@Holder>) {{
+block0:
+ v101.objref<i256> = obj.alloc i256;
+ obj.store v101 7.i256;
+ v102.objref<objref<i256>> = obj.proj v100 0.i8;
+ obj.store v102 v101;
+ return;
+}}
+func private %init_lent(nocapture v100.objref<@Holder>) {{
+block0:
+ v101.objref<i256> = obj.alloc i256;
+ obj.store v101 7.i256;
+ v102.objref<objref<i256>> = obj.proj v100 0.i8;
+ obj.store v102 v101;
+ return;
+}}
+func private %ro_lent(nocapture readonly v100.objref<@Holder>) {{
+block0:
+ return;
+}}
+func private %ro_init(readonly v100.objref<@Holder>, v101.objref<@Holder>) {{
+block0:
+ v102.objref<i256> = obj.alloc i256;
+ obj.store v102 7.i256;
+ v103.objref<objref<i256>> = obj.proj v101 0.i8;
+ obj.store v103 v102;
+ return;
+}}
+func private %entry(v100.i1) -> i256 {{
+block0:
+ v10.objref<@E> = obj.alloc @E;
+ enum.write_variant v10 #B 5.i256;
+{body}
+ return v3;
+}}
+"#
+    )
+}
+
+// The design trusts a callee to write the objects it is passed, so an
+// unwritten holder or field can be passed to an initializing helper: directly,
+// lent, as a field read through its outer object, and through a phi of two
+// fresh holders.
+#[test]
+fn callees_write_the_objects_they_are_passed() {
+    for body in [
+        format!(" v0.objref<@Holder> = obj.alloc @Holder;\n call %init v0;\n{READ_HOLDER}"),
+        format!(" v0.objref<@Holder> = obj.alloc @Holder;\n call %init_lent v0;\n{READ_HOLDER}"),
+        // The field projected before the call.
+        " v0.objref<@Holder> = obj.alloc @Holder;
+ v1.objref<objref<i256>> = obj.proj v0 0.i8;
+ call %init v0;
+ v2.objref<i256> = obj.load v1;
+ v3.i256 = obj.load v2;"
+            .to_owned(),
+        " v0.objref<@Outer> = obj.alloc @Outer;
+ v4.objref<@Holder> = obj.proj v0 1.i8;
+ call %init v4;
+ v1.objref<objref<i256>> = obj.proj v0 1.i8 0.i8;
+ v2.objref<i256> = obj.load v1;
+ v3.i256 = obj.load v2;"
+            .to_owned(),
+        format!(
+            " br v100 block1 block2;
+block1:
+ v5.objref<@Holder> = obj.alloc @Holder;
+ jump block3;
+block2:
+ v6.objref<@Holder> = obj.alloc @Holder;
+ jump block3;
+block3:
+ v0.objref<@Holder> = phi (v5 block1) (v6 block2);
+ call %init v0;
+{READ_HOLDER}"
+        ),
+    ] {
+        let source = initializer_entry(&body);
+        assert_eq!(execute(&source, 128).returned, 2, "{source}");
+    }
+}
+
+// A call passed one of two holders on each path writes neither for certain:
+// the holder read directly may be the one it was not passed. Read through the
+// phi, it is the one passed.
+#[test]
+fn callees_write_only_the_holder_they_are_passed_on_each_path() {
+    let body = |holder: &str| {
+        format!(
+            " v5.objref<@Holder> = obj.alloc @Holder;
+ v6.objref<@Holder> = obj.alloc @Holder;
+ br v100 block1 block2;
+block1:
+ jump block3;
+block2:
+ jump block3;
+block3:
+ v0.objref<@Holder> = phi (v5 block1) (v6 block2);
+ call %init v0;
+ v1.objref<objref<i256>> = obj.proj {holder} 0.i8;
+ v2.objref<i256> = obj.load v1;
+ v3.i256 = obj.load v2;"
+        )
+    };
+    assert_eq!(execute(&initializer_entry(&body("v0")), 128).returned, 2);
+    let direct = initializer_entry(&body("v5"));
+    assert!(uses_unwritten_reference(&direct));
+    assert_eq!(errors(&direct), ["unknown local reference provenance"]);
+}
+
+// A callee writes nothing through a `readonly` argument, so a fresh holder
+// passed only as one stays unwritten, lent or not. Passed as another,
+// writable argument too, it is written through that one.
+#[test]
+fn callees_do_not_write_readonly_arguments() {
+    for source in [
+        include_str!("fixtures/enum_contract/readonly-argument-call.sntn").to_owned(),
+        initializer_entry(&format!(
+            " v0.objref<@Holder> = obj.alloc @Holder;\n call %ro_lent v0;\n{READ_HOLDER}"
+        )),
+    ] {
+        assert!(uses_unwritten_reference(&source), "{source}");
+        assert_eq!(
+            errors(&source),
+            ["unknown local reference provenance"],
+            "{source}"
+        );
+    }
+    let both = initializer_entry(&format!(
+        " v0.objref<@Holder> = obj.alloc @Holder;\n call %ro_init v0 v0;\n{READ_HOLDER}"
+    ));
+    assert_eq!(execute(&both, 128).returned, 2, "{both}");
+}
+
+// `Some(r)` for a reference `r` asserted `#Some`, merged with `None`: the
+// unwritten payload of `None` holds no reference, so under `Some` the merged
+// payload keeps `r`'s assertion, directly or in a field.
+#[test]
+fn payload_merges_keep_asserted_references() {
+    for source in [
+        include_str!("fixtures/enum_contract/asserted-reference-payload-merge.sntn"),
+        include_str!("fixtures/enum_contract/asserted-reference-pair-payload-merge.sntn"),
+    ] {
+        let run = execute(source, 128);
+        assert_eq!(run.invalid_reads(), 0);
+        assert!(run.returned > 0);
+    }
+}
+
+// A holder a call returns may be a published local one. The verifier does not
+// track the returned holder's field and takes it as possibly unwritten, so the
+// reference loaded from it stays unresolved after the merge with the local
+// holder's field. The concrete model reads a `#None` object through it.
+#[test]
+fn call_returned_holder_loads_stay_unresolved() {
+    let source = include_str!("fixtures/enum_contract/call-returned-holder-load.sntn");
+    assert_eq!(execute(source, 128).invalid_reads(), 1);
+    assert_eq!(errors(source), ["unknown local reference provenance"]);
+}
+
+// A loop walks a list that ends in a `#Nil` node. When the branch on `#Cons`,
+// or an assertion of it, narrows the loop's reference, each object it may
+// name keeps its own variants: the `#Nil` node's unwritten `#Cons` payload
+// does not make the next node's reference unresolved or unreadable.
+#[test]
+fn list_walks_narrow_each_candidate_to_its_own_variants() {
+    for source in [
+        include_str!("fixtures/enum_contract/list-walk-assert.sntn"),
+        include_str!("fixtures/enum_contract/list-walk-branch.sntn"),
+    ] {
+        let run = execute(source, 128);
+        assert_eq!(run.invalid_reads(), 0);
+        assert_eq!(run.returned, 1);
+    }
+}
+
+/// Whether a path of the concrete model uses a reference loaded from a cell
+/// that no write reached, which names no object.
+fn uses_unwritten_reference(source: &str) -> bool {
+    let source = source.to_owned();
+    panic::catch_unwind(move || concrete::execute(&source, 128)).is_err_and(|payload| {
+        payload.downcast_ref::<&str>() == Some(&"concrete reference required")
+    })
+}
+
 /// The verifier's error messages, which must agree at Standard and Full.
 fn errors(source: &str) -> Vec<String> {
     let parsed = parse_module(source).unwrap();
@@ -1480,6 +1758,45 @@ fn errors(source: &str) -> Vec<String> {
     });
     assert_eq!(standard, full, "{source}");
     standard
+}
+
+// A `None` inner enum stores no reference. Merged through a phi chain with a
+// `Some` holding one, it must not make that reference unknown at the read,
+// whichever arm reaches the merge first. A reference of unknown provenance
+// in either arm still reaches the read.
+#[test]
+fn nested_enum_phi_chains_keep_payload_reference_provenance() {
+    let unknown = " v60.objref<@UnknownHolder> = obj.alloc @UnknownHolder;
+ v61.objref<objref<i256>> = obj.proj v60 0.i8;
+ v62.objref<i256> = obj.load v61;
+ v63.objref<i256> = call %identity v62;
+";
+    for source in [
+        include_str!("fixtures/enum_contract/nested-enum-phi-chain.sntn"),
+        include_str!("fixtures/enum_contract/nested-enum-tuple-phi-chain.sntn"),
+    ] {
+        let run = execute(source, 128);
+        assert_eq!(run.invalid_reads(), 0);
+        assert_eq!(run.returned, 4);
+        let source = source
+            .replace(
+                "type @Inner",
+                "type @UnknownHolder = { objref<i256> };\ntype @Inner",
+            )
+            .replace(
+                "func private %entry",
+                "func private %identity(v0.objref<i256>) -> objref<i256> {\nblock0:\n return v0;\n}\nfunc private %entry",
+            );
+        for value in ["v10", "v30"] {
+            let none = format!(" {value}.@Inner = enum.make @Inner #None;");
+            let some = format!("{unknown} {value}.@Inner = enum.make @Inner #Some v63;");
+            assert_eq!(
+                errors(&source.replace(&none, &some)),
+                ["unknown local reference provenance"],
+                "{value}: {source}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -1766,4 +2083,86 @@ block5:
     let run = execute(source, 128);
     assert_eq!(run.invalid_reads(), 0);
     assert_eq!(run.returned, 2);
+}
+
+// A phi of three enum values joins them two at a time, in an order set by the
+// worklist, and a chain of two phis in an association set by the CFG. Each
+// pair below differs only in that association; the verdict must not depend on
+// it. The cells of `zero`
+// hold null references, which add nothing to a merge: in the first pair, those
+// of an inactive payload; in the second, a struct field neither other side
+// stores. In the last pair, an imported argument's inactive payload retains its
+// references, which reach the read in either order.
+#[test]
+fn joins_do_not_depend_on_their_association() {
+    for source in [
+        include_str!("fixtures/enum_contract/zero-payload-merge-three.sntn"),
+        include_str!("fixtures/enum_contract/zero-payload-merge-left.sntn"),
+        include_str!("fixtures/enum_contract/zero-payload-merge-right.sntn"),
+        include_str!("fixtures/enum_contract/zero-field-merge-left.sntn"),
+        include_str!("fixtures/enum_contract/zero-field-merge-right.sntn"),
+    ] {
+        let run = execute(source, 128);
+        assert_eq!(run.invalid_reads(), 0);
+        assert!(run.returned > 0);
+    }
+    assert_eq!(
+        errors(include_str!(
+            "fixtures/enum_contract/imported-array-payload-merge-left.sntn"
+        )),
+        errors(include_str!(
+            "fixtures/enum_contract/imported-array-payload-merge-right.sntn"
+        )),
+    );
+}
+
+// An assertion that an unwritten payload is readable holds on no execution, so
+// the payload's cells hold no reference there, though the verifier now reads
+// them as initialized. A call given the payload, merged with an unwritten one,
+// publishes nothing, whichever arm reaches the merge first.
+#[test]
+fn asserted_unwritten_payloads_hold_no_reference() {
+    for source in [
+        include_str!("fixtures/enum_contract/asserted-unwritten-payload-call-left.sntn"),
+        include_str!("fixtures/enum_contract/asserted-unwritten-payload-call-right.sntn"),
+    ] {
+        let run = execute(source, 128);
+        assert_eq!(run.invalid_reads(), 0);
+        assert_eq!(run.assumptions_pruned, 1);
+        assert_eq!(run.returned, 1);
+        assert!(errors(source).is_empty(), "{source}");
+    }
+}
+
+// Valid programs: `agg.make` writes every element of an array, so a phi with
+// it adds no unknown element to a dynamic read; a payload of `zero` holds null
+// references, whichever tag is set, so a call captures none of them.
+#[test]
+fn fully_written_arrays_and_zero_payloads_hold_no_unknown_reference() {
+    let payload = include_str!("fixtures/enum_contract/zero-payload-set-tag-call.sntn");
+    for source in [
+        include_str!("fixtures/enum_contract/agg-make-array-phi.sntn"),
+        payload,
+        &payload.replace("enum.set_tag v1 #Some;", "enum.set_tag v1 #None;"),
+    ] {
+        let run = execute(source, 128);
+        assert_eq!(run.invalid_reads(), 0);
+        assert!(run.returned > 0);
+    }
+}
+
+// A store through a reference of unknown provenance may put a private
+// object's reference in any cell, including those of a `zero` or unwritten
+// aggregate that no child stores. A call given that aggregate's object, or
+// external code given it after a `set_tag` leaves the cell unreadable, can
+// then retag the private object, so its proof must not survive.
+#[test]
+fn forgotten_cells_hold_unknown_references() {
+    for source in [
+        include_str!("fixtures/enum_contract/forgotten-zero-cells-call.sntn"),
+        include_str!("fixtures/enum_contract/forgotten-unwritten-cells-call.sntn"),
+        include_str!("fixtures/enum_contract/forgotten-payload-set-tag-exposure.sntn"),
+    ] {
+        assert_eq!(execute(source, 128).invalid_reads(), 1);
+    }
 }

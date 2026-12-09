@@ -1,0 +1,42 @@
+target = "evm-ethereum-osaka"
+type @E = enum { #A, #B(i256) };
+type @Box = { objref<@E> };
+type @H = enum { #N, #S(@Box) };
+type @W = { objref<@Box> };
+
+func private %publish(v0.objref<@W>, v1.@Box) {
+block0:
+ return;
+}
+
+func private %entry(v100.*i256) -> i256 {
+block0:
+ v0.objref<@H> = obj.alloc @H;
+ v20.objref<@Box> = enum.proj v0 #S 0.i8;
+ v1.objref<@W> = obj.alloc @W;
+ v2.objref<objref<@Box>> = obj.proj v1 0.i8;
+ obj.store v2 v20;
+ call %publish v1 zero.@Box;
+ v3.objref<@Box> = obj.load v2;
+ v4.objref<@W> = obj.alloc @W;
+ v5.@W = obj.load v4;
+ obj.store v1 v5;
+ v6.objref<@Box> = obj.alloc @Box;
+ v7.@Box = obj.load v6;
+ obj.store v20 v7;
+ obj.store v2 v20;
+ obj.store v3 v7;
+ v8.objref<@Box> = obj.load v2;
+ obj.store v1 v5;
+ obj.store v0 zero.@H;
+ v9.objref<@E> = obj.alloc @E;
+ v10.@Box = agg.make @Box v9;
+ obj.store v8 v10;
+ enum.write_variant v9 #B 5.i256;
+ enum.set_tag v0 #S;
+ v11.*@H = obj.materialize.stack v0;
+ mstore v100 0.i256 i256;
+ v12.@E = obj.load v9;
+ v13.i256 = enum.extract v12 #B 0.i8;
+ return v13;
+}
