@@ -178,6 +178,18 @@ block0:
     let made_unwritten = variant(outer, 1, Some(ValueState::new(pair_ty, false)));
     outers.push(with(&made_unwritten, &|value| value.assert_variant(ctx, 1)));
     outers.push(made_unwritten);
+    // A store through a view of `#Some`'s field after `set_tag #None` writes
+    // a payload no path holds, which claims no write.
+    let stray = with(&variant(outer, 0, None), &|value| {
+        value.update(ctx, &[some, cell(0)], true, &|target| {
+            *target = written(recent(0))
+        })
+    });
+    assert_eq!(
+        with(&stray, &|value| value.narrow(BTreeSet::from([0]))),
+        stray
+    );
+    outers.push(stray);
     let mut lists = common(list);
     let mut imported = ValueState::new(array_ty, true);
     imported.insert_child(

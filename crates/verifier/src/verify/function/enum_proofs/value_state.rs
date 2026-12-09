@@ -180,7 +180,12 @@ impl ValueState {
         value
     }
 
-    pub fn insert_child(&mut self, step: Step, child: Self) {
+    /// Stores `child` at `step`. A payload of a variant the tag rules out
+    /// claims no write, as no path holds it.
+    pub fn insert_child(&mut self, step: Step, mut child: Self) {
+        if matches!(step, Step::Payload(v, _) if !self.possible(v)) {
+            child.unwrite();
+        }
         // Rebuilding an equal entry discards sharing between SSA snapshots.
         // Keep absent keys distinct from explicit default facts.
         if self.children.get(&step) != Some(&child) {
@@ -427,17 +432,21 @@ impl ValueState {
         self.select(tags);
     }
 
-    /// Sets the possible tags to `tags`. No path holds a payload of a variant
-    /// this rules out: its cells keep what they may contain, but no claim
-    /// that they were written, as for the cells no child stores.
+    /// Sets the possible tags to `tags`. The payloads of the variants this
+    /// rules out keep what their cells may contain, and are stored again so
+    /// that they claim no write.
     fn select(&mut self, tags: BTreeSet<u32>) {
-        self.update_children(.., |step, child| {
-            if matches!(step, Step::Payload(v, _) if !tags.contains(&v)) {
-                child.unwrite();
-            }
-        });
         self.tags = Some(tags);
         self.tag_initialized = true;
+        let payloads: Vec<_> = self
+            .children
+            .iter()
+            .filter(|(step, _)| matches!(step, Step::Payload(..)))
+            .map(|(&step, child)| (step, child.clone()))
+            .collect();
+        for (step, child) in payloads {
+            self.insert_child(step, child);
+        }
     }
 
     fn unwrite(&mut self) {
