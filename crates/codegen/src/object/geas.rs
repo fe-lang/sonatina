@@ -445,6 +445,12 @@ fn write_target(out: &mut impl Write, target: &impl fmt::Display, version: &str)
 // Keep this match exhaustive so new enum entries require an explicit choice.
 fn geas_mnemonic(op: OpCode, fork: Fork) -> Option<&'static str> {
     Some(match op {
+        OpCode::APPROVE
+        | OpCode::TXPARAM
+        | OpCode::FRAMEDATALOAD
+        | OpCode::FRAMEDATACOPY
+        | OpCode::FRAMEPARAM
+        | OpCode::HASCLAIM => return None,
         OpCode::STOP => "stop",
         OpCode::ADD => "add",
         OpCode::MUL => "mul",
@@ -618,6 +624,24 @@ mod tests {
 
     use super::*;
     use crate::machinst::vcode::VCode;
+
+    #[test]
+    fn geas_frame_transaction_opcodes_are_raw_bytes() {
+        for (op, expected) in [
+            (OpCode::APPROVE, "    #bytes 0xaa ; APPROVE"),
+            (OpCode::TXPARAM, "    #bytes 0xb0 ; TXPARAM"),
+            (OpCode::FRAMEDATALOAD, "    #bytes 0xb1 ; FRAMEDATALOAD"),
+            (OpCode::FRAMEDATACOPY, "    #bytes 0xb2 ; FRAMEDATACOPY"),
+            (OpCode::FRAMEPARAM, "    #bytes 0xb3 ; FRAMEPARAM"),
+            (OpCode::HASCLAIM, "    #bytes 0xb4 ; HASCLAIM"),
+        ] {
+            assert!(geas_mnemonic(op, Fork::Osaka).is_none());
+            assert!(geas_mnemonic(op, Fork::Amsterdam).is_none());
+            let mut line = String::new();
+            write_raw_opcode(&mut line, op, &[]).unwrap();
+            assert_eq!(line, expected);
+        }
+    }
 
     #[test]
     fn geas_fork_pragma_follows_the_requested_fork() {
