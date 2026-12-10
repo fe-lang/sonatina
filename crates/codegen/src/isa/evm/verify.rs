@@ -1,7 +1,10 @@
 use rustc_hash::FxHashSet;
 use sonatina_ir::{
     Function, InstSetExt, Module, Type,
-    inst::{control_flow, evm::inst_set::EvmInstKind},
+    inst::{
+        control_flow,
+        evm::{EvmSetCodeFrom, EvmSetSelfDelegate, inst_set::EvmInstKind},
+    },
     isa::{
         Isa,
         evm::{Evm, min_evm_version},
@@ -10,6 +13,28 @@ use sonatina_ir::{
     types::{CompoundType, CompoundTypeRef},
 };
 use sonatina_triple::{OperatingSystem, TargetTriple};
+
+/// Neither object selection nor optimization can disambiguate a module
+/// that uses both draft meanings of the same opcode.
+pub(crate) fn check_delegation_opcode_conflict(module: &Module) -> Result<(), String> {
+    let mut set_self_delegate = false;
+    let mut set_code_from = false;
+    for func in module.funcs() {
+        module.func_store.view(func, |function| {
+            for inst in function.layout.iter_all_insts() {
+                set_self_delegate |= function.dfg.downcast::<&EvmSetSelfDelegate>(inst).is_some();
+                set_code_from |= function.dfg.downcast::<&EvmSetCodeFrom>(inst).is_some();
+            }
+        });
+        if set_self_delegate && set_code_from {
+            return Err(
+                "`evm_set_self_delegate` (EIP-7851) and `evm_set_code_from` (EIP-8298) both use opcode 0xa7 and cannot appear in the same module"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
 
 /// Check the functions selected for emission before their IR is transformed.
 /// Report each unsupported instruction kind once per function.

@@ -25,7 +25,7 @@ use super::{
     memory_plan::{ArenaCostModel, ObjLoc, StableMode, WORD_BYTES},
     opcode::OpCode,
     prepare::{self, EvmPreparedSection},
-    verify::instruction_fork_errors,
+    verify::{check_delegation_opcode_conflict, instruction_fork_errors},
 };
 use cranelift_entity::SecondaryMap;
 
@@ -361,6 +361,7 @@ impl EvmBackend {
 
     /// Prepare a section whose module target matches this backend's target.
     pub fn prepare_section(&self, work: SectionWorkModule) -> Result<EvmPreparedSection, String> {
+        check_delegation_opcode_conflict(work.module())?;
         self.prepare_section_for_codegen(work)
             .map_err(|error| match error {
                 PrepareSectionError::UnsupportedTarget { messages, .. } => messages.join("\n"),

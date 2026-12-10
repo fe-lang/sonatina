@@ -65,7 +65,8 @@ pub(crate) use ptr_escape::{PtrEscapeSummaries, compute_ptr_escape_summaries};
 pub(crate) use sonatina_ir::isa::evm::Evm;
 pub(crate) use sonatina_ir::module::FuncRef;
 pub(crate) use verify::{
-    collect_unsupported_evm_calls, instruction_fork_errors, validate_supported_lowering_ir,
+    check_delegation_opcode_conflict, collect_unsupported_evm_calls, instruction_fork_errors,
+    validate_supported_lowering_ir,
 };
 
 #[cfg(test)]

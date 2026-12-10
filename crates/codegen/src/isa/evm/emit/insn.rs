@@ -338,6 +338,7 @@ impl EvmMachineFunctionLowering<'_> {
             EvmMachineInstKind::EvmFrameParam(_) => basic_op(ctx, &[OpCode::FRAMEPARAM]),
             EvmMachineInstKind::EvmHasClaim(_) => basic_op(ctx, &[OpCode::HASCLAIM]),
             EvmMachineInstKind::EvmSetSelfDelegate(_) => basic_op(ctx, &[OpCode::SETSELFDELEGATE]),
+            EvmMachineInstKind::EvmSetCodeFrom(_) => basic_op(ctx, &[OpCode::SETSELFDELEGATE]),
             EvmMachineInstKind::EvmTxTrace(_) => basic_op(ctx, &[OpCode::TXTRACE]),
             EvmMachineInstKind::EvmEventDataCopy(_) => basic_op(ctx, &[OpCode::EVENTDATACOPY]),
             EvmMachineInstKind::GetFunctionPtr(get_fn) => {

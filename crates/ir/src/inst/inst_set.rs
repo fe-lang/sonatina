@@ -195,6 +195,7 @@ define_inst_set_base! {
         evm::EvmFrameParam,
         evm::EvmHasClaim,
     evm::EvmSetSelfDelegate,
+    evm::EvmSetCodeFrom,
     evm::EvmTxTrace,
     evm::EvmEventDataCopy,
 

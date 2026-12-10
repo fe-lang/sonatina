@@ -11,6 +11,7 @@
 //! boundary from its stack checker, as can raw opcodes and indirect jumps.
 
 use std::{
+    cell::LazyCell,
     collections::BTreeSet,
     fmt::{self, Write},
     ops::Range,
@@ -18,7 +19,7 @@ use std::{
 };
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use sonatina_ir::Module;
+use sonatina_ir::{Module, inst::evm::EvmSetCodeFrom};
 use sonatina_triple::TargetTriple;
 
 use super::{
@@ -114,7 +115,7 @@ impl GeasSource {
                     && let Some((line, opcode)) = &source.0.macro_terminator
                 {
                     out.write_str(&body[..line.start])?;
-                    write_raw_opcode(out, *opcode, &[])?;
+                    write_raw_opcode(out, *opcode, &[], None)?;
                     out.write_str(&body[line.end..])?;
                 } else {
                     out.write_str(body)?;
@@ -139,6 +140,22 @@ pub(super) fn render_section(
 ) -> GeasSource {
     let target = module.ctx.triple;
     let fork = geas_fork(&target.operating_system.to_string()).1;
+    // Both IR instructions share an opcode entry. The module-level check
+    // makes their mnemonic a section-wide choice even after outlining.
+    let set_code_from_mnemonic = LazyCell::new(|| {
+        layout
+            .functions()
+            .keys()
+            .any(|&func| {
+                module.func_store.view(func, |function| {
+                    function
+                        .layout
+                        .iter_all_insts()
+                        .any(|inst| function.dfg.downcast::<&EvmSetCodeFrom>(inst).is_some())
+                })
+            })
+            .then_some("SETCODEFROM")
+    });
     let units = layout
         .functions()
         .iter()
@@ -230,7 +247,11 @@ pub(super) fn render_section(
             let name = geas_mnemonic(op, fork).filter(|_| !raw_terminators.contains(&pc));
             let Some(name) = name else {
                 assert!(reloc.is_none(), "geas relocation on raw opcode {op:?}");
-                write_raw_opcode(&mut body, op, immediate).unwrap();
+                let raw_name = match op {
+                    OpCode::SETSELFDELEGATE => *set_code_from_mnemonic,
+                    _ => None,
+                };
+                write_raw_opcode(&mut body, op, immediate, raw_name).unwrap();
                 body.push('\n');
                 continue;
             };
@@ -366,10 +387,18 @@ fn write_hex(out: &mut impl Write, bytes: &[u8]) -> fmt::Result {
     Ok(())
 }
 
-fn write_raw_opcode(out: &mut impl Write, op: OpCode, immediate: &[u8]) -> fmt::Result {
+fn write_raw_opcode(
+    out: &mut impl Write,
+    op: OpCode,
+    immediate: &[u8],
+    name: Option<&str>,
+) -> fmt::Result {
     write!(out, "    #bytes 0x{:02x}", op as u8)?;
     write_hex(out, immediate)?;
-    write!(out, " ; {op:?}")
+    match name {
+        Some(name) => write!(out, " ; {name}"),
+        None => write!(out, " ; {op:?}"),
+    }
 }
 
 // Osaka in geas b2e2b0003c01765e5a9bd68d992dddfc2067d0b0,
@@ -639,7 +668,7 @@ mod tests {
             assert!(geas_mnemonic(op, Fork::Osaka).is_none());
             assert!(geas_mnemonic(op, Fork::Amsterdam).is_none());
             let mut line = String::new();
-            write_raw_opcode(&mut line, op, &[]).unwrap();
+            write_raw_opcode(&mut line, op, &[], None).unwrap();
             assert_eq!(line, expected);
         }
     }

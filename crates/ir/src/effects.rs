@@ -18,8 +18,9 @@ use crate::{
             EvmLog1, EvmLog2, EvmLog3, EvmLog4, EvmMalloc, EvmMcopy, EvmMload, EvmMloadBytes,
             EvmMsize, EvmMstore, EvmMstore8, EvmNumber, EvmOrigin, EvmPrevRandao, EvmReturn,
             EvmReturnCode, EvmReturnDataCopy, EvmReturnDataSize, EvmRevert, EvmRevertWord,
-            EvmSelfBalance, EvmSelfDestruct, EvmSetSelfDelegate, EvmSload, EvmSstore,
-            EvmStaticCall, EvmStop, EvmTimestamp, EvmTload, EvmTstore, EvmTxParam, EvmTxTrace,
+            EvmSelfBalance, EvmSelfDestruct, EvmSetCodeFrom, EvmSetSelfDelegate, EvmSload,
+            EvmSstore, EvmStaticCall, EvmStop, EvmTimestamp, EvmTload, EvmTstore, EvmTxParam,
+            EvmTxTrace,
         },
     },
     isa::evm::space::{CALLDATA, CODE, MEMORY, RETURNDATA, STORAGE, TRANSIENT},
@@ -746,7 +747,7 @@ record_effects! {
         sink.add_other(OtherEffects::ALLOC);
     };
     EvmSelfDestruct => |_, _, _, sink| sink.add_other(OtherEffects::MUTATE | OtherEffects::CONTROL);
-    EvmSetSelfDelegate => |_, _, _, sink| {
+    EvmSetSelfDelegate, EvmSetCodeFrom => |_, _, _, sink| {
         sink.add_other(OtherEffects::OBSERVE | OtherEffects::MUTATE | OtherEffects::CONTROL);
     };
     EvmMsize => |_, _, _, sink| {
