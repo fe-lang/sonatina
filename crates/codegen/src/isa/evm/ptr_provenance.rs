@@ -501,6 +501,7 @@ fn unmodeled_write(data: &EvmInstKind, untracked: UntrackedMemory) -> Option<Unm
         EvmInstKind::Memzero(memzero) => Some(fragments(*memzero.dest())),
         EvmInstKind::EvmCalldataCopy(copy) => Some(UnmodeledWrite::PointerFree(*copy.dst_addr())),
         EvmInstKind::EvmFrameDataCopy(copy) => Some(UnmodeledWrite::PointerFree(*copy.dst_addr())),
+        EvmInstKind::EvmEventDataCopy(copy) => Some(UnmodeledWrite::PointerFree(*copy.dst_addr())),
         EvmInstKind::EvmCodeCopy(copy) => Some(UnmodeledWrite::PointerFree(*copy.dst_addr())),
         EvmInstKind::EvmExtCodeCopy(copy) => Some(external(*copy.dst_addr())),
         EvmInstKind::EvmReturnDataCopy(copy) => Some(external(*copy.dst_addr())),

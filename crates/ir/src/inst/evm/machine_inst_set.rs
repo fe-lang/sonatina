@@ -106,6 +106,8 @@ pub struct EvmMachineInstSet(
     evm::EvmFrameParam,
     evm::EvmHasClaim,
     evm::EvmSetSelfDelegate,
+    evm::EvmTxTrace,
+    evm::EvmEventDataCopy,
     evm::EvmStop,
     evm::EvmInvalid,
 );

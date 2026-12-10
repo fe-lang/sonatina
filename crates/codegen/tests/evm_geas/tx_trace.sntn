@@ -1,0 +1,16 @@
+target = "evm-ethereum-bogota"
+
+# A trace query can halt even if the result is unused. The range check in
+# EVENTDATACOPY still runs for a zero-length copy.
+func public %runtime() {
+    block0:
+        v0.i256 = evm_tx_trace 17.i256 1.i256;
+        evm_event_data_copy 1.i256 0.i256 2.i256 0.i256;
+        evm_stop;
+}
+
+object @Contract {
+    section runtime {
+        entry %runtime;
+    }
+}

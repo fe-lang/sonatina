@@ -270,7 +270,7 @@ fn opcode_stack_summary(op: OpCode) -> StackSummary {
             min_before: 1,
             delta: 0,
         },
-        OpCode::FRAMEDATALOAD | OpCode::FRAMEPARAM => StackSummary {
+        OpCode::FRAMEDATALOAD | OpCode::FRAMEPARAM | OpCode::TXTRACE => StackSummary {
             min_before: 2,
             delta: -1,
         },
@@ -282,7 +282,7 @@ fn opcode_stack_summary(op: OpCode) -> StackSummary {
             min_before: 3,
             delta: -3,
         },
-        OpCode::FRAMEDATACOPY => StackSummary {
+        OpCode::FRAMEDATACOPY | OpCode::EVENTDATACOPY => StackSummary {
             min_before: 4,
             delta: -4,
         },

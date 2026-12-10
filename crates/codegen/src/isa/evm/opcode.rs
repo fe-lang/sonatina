@@ -156,7 +156,11 @@ pub enum OpCode {
     FRAMEDATACOPY = 0xB2,
     FRAMEPARAM = 0xB3,
     HASCLAIM = 0xB4,
-    // B5-EF unused
+    // B5 unused
+    // Draft transaction trace opcodes from EIP-7906.
+    TXTRACE = 0xB6,
+    EVENTDATACOPY = 0xB7,
+    // B8-EF unused
     CREATE = 0xF0,
     CALL = 0xF1,
     CALLCODE = 0xF2,

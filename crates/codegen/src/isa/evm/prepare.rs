@@ -787,6 +787,9 @@ fn machine_fixed_memory_write_range(
         EvmMachineInstKind::EvmFrameDataCopy(copy) => {
             fixed_write_range_from_len_value(function, inst, *copy.dst_addr(), *copy.len())
         }
+        EvmMachineInstKind::EvmEventDataCopy(copy) => {
+            fixed_write_range_from_len_value(function, inst, *copy.dst_addr(), *copy.len())
+        }
         EvmMachineInstKind::EvmCodeCopy(copy) => {
             fixed_write_range_from_len_value(function, inst, *copy.dst_addr(), *copy.len())
         }

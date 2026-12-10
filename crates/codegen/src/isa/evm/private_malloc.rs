@@ -210,6 +210,15 @@ impl<'a> PrivateMallocUseAnalysis<'a> {
             {
                 self.value_addr_range_within_alloc(*copy.dst_addr(), *copy.len(), alloc_size)
             }
+            EvmInstKind::EvmEventDataCopy(copy)
+                if self.values_are_not_derived([
+                    *copy.index(),
+                    *copy.data_offset(),
+                    *copy.len(),
+                ]) =>
+            {
+                self.value_addr_range_within_alloc(*copy.dst_addr(), *copy.len(), alloc_size)
+            }
             EvmInstKind::EvmCodeCopy(copy)
                 if self.values_are_not_derived([*copy.code_offset(), *copy.len()]) =>
             {
