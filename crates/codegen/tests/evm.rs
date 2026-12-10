@@ -1,5 +1,9 @@
 mod alias_execution;
 mod evm_directives;
+mod evm_geas;
+// The lowering-record integration target also uses the assembler helper.
+#[path = "evm_geas/layout.rs"]
+mod evm_geas_layout;
 mod evm_switch;
 mod zero_values;
 
@@ -2637,12 +2641,13 @@ fn test_evm(fixture: Fixture<&str>) {
         emit_symtab: false,
         emit_observability,
         emit_lowering: false,
-        emit_geas: false,
+        emit_geas: evm_geas::binary().is_some(),
         verifier_cfg: VerifierConfig::for_level(VerificationLevel::Fast),
     };
 
     let artifacts = compile_all_objects(&parsed.module, &backend, &opts)
         .unwrap_or_else(|errs| panic!("{}: object compile failed: {errs:?}", fixture.path()));
+    evm_geas::check_artifacts(fixture.path(), &artifacts);
 
     let mut out = Vec::new();
     let opt_pipeline_suffix = if opt_pipeline == EvmOptPipeline::O0 {
@@ -3929,7 +3934,7 @@ fn test_evm_fixed_region(fixture: Fixture<&str>) {
         emit_symtab: false,
         emit_observability: false,
         emit_lowering: false,
-        emit_geas: false,
+        emit_geas: evm_geas::binary().is_some(),
         verifier_cfg: VerifierConfig::for_level(VerificationLevel::Fast),
     };
     for opt_pipeline in [
@@ -3953,6 +3958,7 @@ fn test_evm_fixed_region(fixture: Fixture<&str>) {
         let backend = evm_test_backend(opt_pipeline, stack_reach);
         let artifacts = compile_all_objects(&parsed.module, &backend, &opts)
             .unwrap_or_else(|errs| panic!("{name}: {errs:?}"));
+        evm_geas::check_artifacts(&name, &artifacts);
         let runtime = artifacts[0]
             .sections
             .iter()
@@ -4116,10 +4122,12 @@ fn assert_evm_cases_at_all_optimization_levels(name: &str, source: &str) {
         let parsed = parse_sona(source);
         let cases = evm_directives::parse_evm_cases(&parsed.debug.module_comments).unwrap();
         assert!(!cases.is_empty(), "{name}: missing evm.case directives");
-        let compiler = Compile::new(parsed.module, EvmCompiler::default()).with_opt_level(level);
+        let backend = EvmCompiler::default().with_geas(evm_geas::binary().is_some());
+        let compiler = Compile::new(parsed.module, backend).with_opt_level(level);
         let artifacts = compiler
             .compile()
             .unwrap_or_else(|errors| panic!("{name} {level:?}: {errors:?}"));
+        evm_geas::check_artifacts(&format!("{name} {level:?}"), &artifacts);
         let runtime = artifacts[0]
             .sections
             .iter()

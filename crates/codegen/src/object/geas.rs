@@ -609,3 +609,99 @@ fn geas_mnemonic(op: OpCode, fork: Fork) -> Option<&'static str> {
         }
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use smallvec::{SmallVec, smallvec};
+    use sonatina_ir::BlockId;
+    use sonatina_parser::parse_module;
+
+    use super::*;
+    use crate::machinst::vcode::VCode;
+
+    #[test]
+    fn geas_fork_pragma_follows_the_requested_fork() {
+        for fork in [
+            "frontier",
+            "homestead",
+            "tangerinewhistle",
+            "spuriousdragon",
+            "byzantium",
+            "petersburg",
+            "constantinople",
+            "istanbul",
+            "berlin",
+            "london",
+            "paris",
+            "shanghai",
+            "cancun",
+            "prague",
+            "osaka",
+            "amsterdam",
+        ] {
+            let target = format!("evm-ethereum-{fork}");
+            let mut out = String::new();
+            write_target(&mut out, &target, fork).unwrap();
+            assert_eq!(out, format!("#pragma target \"{fork}\"\n"));
+        }
+
+        for fork in ["bogota", "future-fork"] {
+            let target = format!("evm-ethereum-{fork}");
+            let mut out = String::new();
+            write_target(&mut out, &target, fork).unwrap();
+            assert_eq!(
+                out,
+                format!(
+                    ";; target {target} (geas has no definition for it; assembled as osaka, newer instructions as #bytes)\n#pragma target \"osaka\"\n"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn geas_mnemonics_follow_the_selected_fork() {
+        assert_eq!(
+            geas_mnemonic(OpCode::PREVRANDAO, Fork::London),
+            Some("difficulty")
+        );
+        assert_eq!(
+            geas_mnemonic(OpCode::PREVRANDAO, Fork::Paris),
+            Some("random")
+        );
+        assert_eq!(
+            geas_mnemonic(OpCode::SELFDESTRUCT, Fork::Shanghai),
+            Some("selfdestruct")
+        );
+        assert_eq!(
+            geas_mnemonic(OpCode::SELFDESTRUCT, Fork::Cancun),
+            Some("sendall")
+        );
+        assert_eq!(geas_mnemonic(OpCode::PUSH0, Fork::Paris), None);
+        assert_eq!(geas_mnemonic(OpCode::CLZ, Fork::Cancun), None);
+        assert_eq!(geas_mnemonic(OpCode::CLZ, Fork::Osaka), Some("clz"));
+    }
+
+    #[test]
+    fn geas_preserves_immediates_of_unknown_opcodes() {
+        let module = parse_module(
+            "target = \"evm-ethereum-osaka\"\nfunc public %entry() {\nblock0:\nevm_stop;\n}\n",
+        )
+        .unwrap()
+        .module;
+        let block = BlockId(0);
+        let mut vcode = VCode::default();
+        // Use INVALID as an unknown opcode stand-in with a synthetic immediate.
+        let inst = vcode.add_inst_to_block(OpCode::INVALID, None, block);
+        vcode.inst_imm_bytes.insert((inst, smallvec![0x00, 0x11]));
+        let mut layout =
+            ObjectLayout::new(vec![(module.funcs()[0], vcode, vec![block])], vec![], 0);
+        layout
+            .resize(&mut |_, _| SmallVec::new(), &mut |_, _| {}, 0)
+            .unwrap();
+        let listing = render_section(&module, &layout, &FxHashMap::default(), &[], &[]).to_string();
+        assert!(
+            listing.contains("    #bytes 0xfe0011 ; INVALID\n"),
+            "{listing}"
+        );
+    }
+}

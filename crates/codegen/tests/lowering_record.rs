@@ -1,6 +1,8 @@
 //! The lowering record (`EvmCompile::with_lowering_record`): recording it
 //! changes no byte, and what it says agrees with the bytes and with itself.
 
+mod evm_geas;
+
 use dir_test::{Fixture, dir_test};
 use sonatina_codegen::{
     EvmCompile, OptLevel,
@@ -17,16 +19,22 @@ use sonatina_ir::{BlockId, isa::evm::Evm};
 use sonatina_parser::parse_module;
 use std::collections::{BTreeMap, BTreeSet};
 
-fn try_compile(source: &str, opt: OptLevel, record: bool) -> Option<Vec<ObjectArtifact>> {
+fn try_compile(
+    source: &str,
+    opt: OptLevel,
+    record: bool,
+    emit_geas: bool,
+) -> Option<Vec<ObjectArtifact>> {
     EvmCompile::new(parse_module(source).expect("fixture parses").module)
         .with_opt_level(opt)
         .with_lowering_record(record)
+        .with_geas(emit_geas)
         .compile()
         .ok()
 }
 
 fn compile(source: &str, opt: OptLevel, record: bool) -> Vec<ObjectArtifact> {
-    try_compile(source, opt, record).expect("fixture compiles")
+    try_compile(source, opt, record, false).expect("fixture compiles")
 }
 
 /// The offsets at which instructions start, decoding from the start of the
@@ -572,13 +580,17 @@ fn check_placement(lowering: &SectionLowering) -> usize {
 
 /// Compiles `source` at each of `levels` with and without the record: the
 /// bytes are the same, and the record agrees with them.
-fn check_fixture(source: &str, levels: &[OptLevel]) {
+fn check_fixture(source: &str, levels: &[OptLevel], geas_fixture: Option<&str>) {
+    let emit_geas = geas_fixture.is_some() && evm_geas::binary().is_some();
     for &opt in levels {
-        let Some(plain) = try_compile(source, opt, false) else {
-            assert!(try_compile(source, opt, true).is_none());
+        let Some(plain) = try_compile(source, opt, false, false) else {
+            assert!(try_compile(source, opt, true, emit_geas).is_none());
             continue;
         };
-        let recorded = compile(source, opt, true);
+        let recorded = try_compile(source, opt, true, emit_geas).expect("fixture compiles");
+        if let Some(path) = geas_fixture {
+            evm_geas::check_artifacts(&format!("{path} {opt:?}"), &recorded);
+        }
         assert_eq!(plain.len(), recorded.len());
         for (plain, recorded) in plain.iter().zip(&recorded) {
             for ((name, plain), (_, recorded)) in plain.sections.iter().zip(&recorded.sections) {
@@ -600,6 +612,7 @@ fn lowering_record_is_metadata_and_agrees_with_bytes(fixture: Fixture<&str>) {
         check_fixture(
             fixture.content(),
             &[OptLevel::O0, OptLevel::O1, OptLevel::Os],
+            Some(fixture.path()),
         );
     }
 }
@@ -609,7 +622,7 @@ fn lowering_record_is_metadata_and_agrees_with_bytes(fixture: Fixture<&str>) {
 #[dir_test(dir: "$CARGO_MANIFEST_DIR/test_files/evm", glob: "*.sntn")]
 fn lowering_record_of_evm_fixtures_agrees_with_bytes(fixture: Fixture<&str>) {
     if fixture.content().contains("\nobject ") {
-        check_fixture(fixture.content(), &[OptLevel::O0]);
+        check_fixture(fixture.content(), &[OptLevel::O0], None);
     }
 }
 
@@ -847,7 +860,7 @@ object @Contract {
 }
 "#;
     let levels = [OptLevel::O0, OptLevel::O1, OptLevel::Os];
-    check_fixture(source, &levels);
+    check_fixture(source, &levels, None);
     for opt in levels {
         let artifacts = compile(source, opt, true);
         let lowering = |section: &str| {
@@ -938,7 +951,7 @@ fn lowering_record_omits_stores_back_to_a_shared_word() {
 /// The lowering records of the sections of `source`, compiled at O0 and
 /// checked.
 fn o0_records(source: &str) -> Vec<SectionLowering> {
-    check_fixture(source, &[OptLevel::O0]);
+    check_fixture(source, &[OptLevel::O0], None);
     compile(source, OptLevel::O0, true)
         .iter()
         .flat_map(|artifact| artifact.sections.values())
@@ -1107,7 +1120,7 @@ fn lowering_record_gives_restores_reserves_and_fixed_slots() {
 #[test]
 fn lowering_record_of_revert_word() {
     let source = evm_fixture("revert_word.sntn");
-    check_fixture(&source, &[OptLevel::O0, OptLevel::O1, OptLevel::Os]);
+    check_fixture(&source, &[OptLevel::O0, OptLevel::O1, OptLevel::Os], None);
     let artifacts = compile(&source, OptLevel::O0, true);
     let lowering = artifacts[0]
         .sections
