@@ -12,14 +12,14 @@ use crate::{
             EvmAddress, EvmApprove, EvmBalance, EvmBaseFee, EvmBlobBaseFee, EvmBlobHash,
             EvmBlockHash, EvmCall, EvmCallCode, EvmCallValue, EvmCalldataCopy, EvmCalldataLoad,
             EvmCalldataSize, EvmCaller, EvmChainId, EvmCodeCopy, EvmCodeLoad, EvmCodeSize,
-            EvmCoinBase, EvmCreate, EvmCreate2, EvmDelegateCall, EvmExtCodeCopy, EvmExtCodeHash,
-            EvmExtCodeSize, EvmFrameDataCopy, EvmFrameDataLoad, EvmFrameParam, EvmGas, EvmGasLimit,
-            EvmGasPrice, EvmHasClaim, EvmInvalid, EvmKeccak256, EvmLog0, EvmLog1, EvmLog2, EvmLog3,
-            EvmLog4, EvmMalloc, EvmMcopy, EvmMload, EvmMloadBytes, EvmMsize, EvmMstore, EvmMstore8,
-            EvmNumber, EvmOrigin, EvmPrevRandao, EvmReturn, EvmReturnCode, EvmReturnDataCopy,
-            EvmReturnDataSize, EvmRevert, EvmRevertWord, EvmSelfBalance, EvmSelfDestruct,
-            EvmSetSelfDelegate, EvmSload, EvmSstore, EvmStaticCall, EvmStop, EvmTimestamp,
-            EvmTload, EvmTstore, EvmTxParam,
+            EvmCoinBase, EvmCreate, EvmCreate2, EvmDelegateCall, EvmEventDataCopy, EvmExtCodeCopy,
+            EvmExtCodeHash, EvmExtCodeSize, EvmFrameDataCopy, EvmFrameDataLoad, EvmFrameParam,
+            EvmGas, EvmGasLimit, EvmGasPrice, EvmHasClaim, EvmInvalid, EvmKeccak256, EvmLog0,
+            EvmLog1, EvmLog2, EvmLog3, EvmLog4, EvmMalloc, EvmMcopy, EvmMload, EvmMloadBytes,
+            EvmMsize, EvmMstore, EvmMstore8, EvmNumber, EvmOrigin, EvmPrevRandao, EvmReturn,
+            EvmReturnCode, EvmReturnDataCopy, EvmReturnDataSize, EvmRevert, EvmRevertWord,
+            EvmSelfBalance, EvmSelfDestruct, EvmSetSelfDelegate, EvmSload, EvmSstore,
+            EvmStaticCall, EvmStop, EvmTimestamp, EvmTload, EvmTstore, EvmTxParam, EvmTxTrace,
         },
     },
     isa::evm::space::{CALLDATA, CODE, MEMORY, RETURNDATA, STORAGE, TRANSIENT},
@@ -682,6 +682,10 @@ record_effects! {
         sink.write_range(MEMORY, *copy.dst_addr(), *copy.len());
         sink.add_other(OtherEffects::OBSERVE | OtherEffects::CONTROL);
     };
+    EvmEventDataCopy => |copy, _, _, sink| {
+        sink.write_range(MEMORY, *copy.dst_addr(), *copy.len());
+        sink.add_other(OtherEffects::OBSERVE | OtherEffects::CONTROL);
+    };
     // EIP-5656: a zero-length copy does not access or expand memory,
     // regardless of either address. Positive-length self-copies still can.
     EvmMcopy => |mcopy, dfg, _, sink| {
@@ -753,9 +757,9 @@ record_effects! {
     EvmGasPrice, EvmExtCodeSize, EvmReturnDataSize, EvmExtCodeHash, EvmBlockHash, EvmCoinBase,
     EvmTimestamp, EvmNumber, EvmPrevRandao, EvmGasLimit, EvmChainId, EvmSelfBalance, EvmBaseFee,
     EvmBlobHash, EvmBlobBaseFee, EvmGas => |_, _, _, sink| sink.add_other(OtherEffects::OBSERVE);
-    // Frame transaction context reads can halt in an invalid context or
+    // Frame and trace context reads can halt in an invalid context or
     // with invalid selectors or frame indices.
-    EvmFrameDataLoad, EvmHasClaim => |_, _, _, sink| {
+    EvmFrameDataLoad, EvmHasClaim, EvmTxTrace => |_, _, _, sink| {
         sink.add_other(OtherEffects::OBSERVE | OtherEffects::CONTROL);
     };
     EvmTxParam, EvmFrameParam => |param, dfg, _, sink| {

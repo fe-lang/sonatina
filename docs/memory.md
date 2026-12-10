@@ -175,6 +175,9 @@ frontend contract.
   transaction-level state, so it is a committing exit and never a pure one. Its
   payload write gets none of the terminal-payload exemptions of `evm_return`
   and `evm_revert` described under E2. Both need `evm-ethereum-bogota`.
+- **E8.** `evm_event_data_copy index dst data_offset len` writes
+  `[dst, dst + len)` from the indexed transaction trace event's data. It
+  requires `evm-ethereum-bogota`.
 
 ## Undefined Behavior (Complete List)
 
@@ -215,6 +218,10 @@ frontend contract.
   or gas usage requires that frame to have completed. `evm_approve` is a
   terminator that can revert or halt exceptionally when approval fails.
   These are defined execution outcomes.
+- **EIP-7906 transaction trace.** `evm_tx_trace` and `evm_event_data_copy`
+  can halt exceptionally outside an assertion frame or on an invalid trace
+  request. An out-of-bounds event data offset can halt even when the copy
+  length is zero.
 - **State gas.** Selector `0x0b` in `evm_tx_param` reads the current frame's
   remaining state gas. The same selector in `evm_frame_param` reads the
   state gas attributed to a completed frame. Storage writes can change both

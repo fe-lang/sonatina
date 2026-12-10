@@ -14,6 +14,14 @@ const INSTRUCTIONS: &[(&str, &str)] = &[
     ("evm_approve", "evm_approve 0.i256 0.i256 3.i256;"),
     ("evm_set_self_delegate", "evm_set_self_delegate 1.i256;"),
     (
+        "evm_tx_trace",
+        "v0.i256 = evm_tx_trace 17.i256 1.i256;\n    evm_stop;",
+    ),
+    (
+        "evm_event_data_copy",
+        "evm_event_data_copy 1.i256 0.i256 2.i256 0.i256;\n    evm_stop;",
+    ),
+    (
         "evm_tx_param",
         "v0.i256 = evm_tx_param 0.i256;\n    evm_stop;",
     ),

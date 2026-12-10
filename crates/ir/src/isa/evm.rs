@@ -7,8 +7,9 @@ use crate::{
     AddressSpaceDesc, AddressSpaceId, AddressSpaceInfo, AddressSpaceKind, Inst, InstDowncast,
     InstSetBase, Type,
     inst::evm::{
-        EvmApprove, EvmFrameDataCopy, EvmFrameDataLoad, EvmFrameParam, EvmHasClaim,
-        EvmSetSelfDelegate, EvmTxParam, inst_set::EvmInstSet, machine_inst_set::EvmMachineInstSet,
+        EvmApprove, EvmEventDataCopy, EvmFrameDataCopy, EvmFrameDataLoad, EvmFrameParam,
+        EvmHasClaim, EvmSetSelfDelegate, EvmTxParam, EvmTxTrace, inst_set::EvmInstSet,
+        machine_inst_set::EvmMachineInstSet,
     },
     types::{CompoundType, TypeStore},
 };
@@ -29,7 +30,9 @@ pub fn min_evm_version(is: &dyn InstSetBase, inst: &dyn Inst) -> EvmVersion {
         || <&EvmFrameDataCopy as InstDowncast>::downcast(is, inst).is_some()
         || <&EvmFrameParam as InstDowncast>::downcast(is, inst).is_some()
         || <&EvmHasClaim as InstDowncast>::downcast(is, inst).is_some()
-        || <&EvmSetSelfDelegate as InstDowncast>::downcast(is, inst).is_some();
+        || <&EvmSetSelfDelegate as InstDowncast>::downcast(is, inst).is_some()
+        || <&EvmTxTrace as InstDowncast>::downcast(is, inst).is_some()
+        || <&EvmEventDataCopy as InstDowncast>::downcast(is, inst).is_some();
     if is_bogota {
         EvmVersion::Bogota
     } else {

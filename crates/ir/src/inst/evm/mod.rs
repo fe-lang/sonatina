@@ -660,3 +660,37 @@ pub struct EvmHasClaim {
 pub struct EvmSetSelfDelegate {
     delegate: ValueId,
 }
+
+// The instructions below follow the draft EIP-7906 (transaction trace), which
+// builds on frame transactions. Their opcode byte values may change with the
+// draft. Both halt unless they run in an assertion frame of a frame transaction
+// and require the `bogota` target (see `crate::isa::evm::min_evm_version`).
+
+/// `TXTRACE` (EIP-7906): read the value of the net state change of the
+/// transaction selected by `param` and `index`, taken from the start of the
+/// transaction to the point of execution. It reads transaction state and does
+/// not access memory. The first operand is the top of the stack. Halts
+/// outside an assertion frame of a frame transaction, and when the request
+/// names nothing. Opcode byte follows the draft and may change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Inst)]
+#[inst(side_effect(crate::inst::SideEffect::Read))]
+pub struct EvmTxTrace {
+    param: ValueId,
+    index: ValueId,
+}
+
+/// `EVENTDATACOPY` (EIP-7906): copy `len` bytes starting at `data_offset` of the
+/// data of event `index` of the transaction into memory at `dst_addr`. A range
+/// past the end of the data halts, unlike `evm_calldata_copy`. The first
+/// operand, `index`, is the top of the stack, which differs from
+/// `evm_frame_data_copy`, whose frame index is the last operand. Halts outside
+/// an assertion frame of a frame transaction. Opcode byte follows the draft and
+/// may change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Inst)]
+#[inst(side_effect(crate::inst::SideEffect::Write))]
+pub struct EvmEventDataCopy {
+    index: ValueId,
+    dst_addr: ValueId,
+    data_offset: ValueId,
+    len: ValueId,
+}

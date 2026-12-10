@@ -275,6 +275,7 @@ fn gives_wider_word(kind: EvmInstKind<'_>, width: ScalarWidth) -> bool {
         | EvmInstKind::EvmTxParam(_)
         | EvmInstKind::EvmFrameDataLoad(_)
         | EvmInstKind::EvmFrameParam(_)
+        | EvmInstKind::EvmTxTrace(_)
         | EvmInstKind::EvmCreate2(_) => true,
         // A narrow value sign-extended to 256 bits. Its operands share the result type, so at
         // `i1` it gives 0 or 1.
@@ -432,7 +433,8 @@ fn gives_wider_word(kind: EvmInstKind<'_>, width: ScalarWidth) -> bool {
         | EvmInstKind::EvmSelfDestruct(_)
         | EvmInstKind::EvmApprove(_)
         | EvmInstKind::EvmSetSelfDelegate(_)
-        | EvmInstKind::EvmFrameDataCopy(_) => false,
+        | EvmInstKind::EvmFrameDataCopy(_)
+        | EvmInstKind::EvmEventDataCopy(_) => false,
     }
 }
 

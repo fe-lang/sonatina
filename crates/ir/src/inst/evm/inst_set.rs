@@ -182,4 +182,6 @@ pub struct EvmInstSet(
     evm::EvmFrameParam,
     evm::EvmHasClaim,
     evm::EvmSetSelfDelegate,
+    evm::EvmTxTrace,
+    evm::EvmEventDataCopy,
 );
