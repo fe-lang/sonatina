@@ -40,4 +40,5 @@ rayon = "1"
 # fails to build without one.
 derive_more = { version = "1", default-features = false, features = ["full"] }
 revm = { version = "18.0.0", default-features = false, features = ["std"] }
+sonatina-interpreter = { path = "../interpreter", version = "0.1.0" }
 sonatina-parser = { path = "../parser", version = "0.1.0" }
