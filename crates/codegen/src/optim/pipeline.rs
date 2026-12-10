@@ -129,8 +129,12 @@ pub enum Pass {
     /// condition (native pipelines only).
     BoolPhiFold,
     /// Turn trees of branches on comparisons of one integer with constants into
-    /// a `br_table` (native pipelines only).
+    /// a `br_table` (native pipelines only, up to 64-bit integer keys).
     SwitchFormation,
+    /// Turn trees of branches on comparisons of one integer (including small
+    /// unsigned `i256` keys) with constants into a `br_table` (EVM expected-runs
+    /// pipeline only).
+    SwitchFormationEvm,
     /// Fuse an unsigned comparison with the subtractions of its operands it
     /// dominates into `usubo` (native pipelines only).
     CompareSubFusion,
@@ -288,6 +292,11 @@ impl Pass {
             },
             Pass::SwitchFormation => PassInfo {
                 name: "switch_formation",
+                needs_func_behavior: false,
+                invalidates_func_behavior: true,
+            },
+            Pass::SwitchFormationEvm => PassInfo {
+                name: "switch_formation_evm",
                 needs_func_behavior: false,
                 invalidates_func_behavior: true,
             },
@@ -518,6 +527,8 @@ const PRE_RUNS_UNROLL_PASSES: &[Pass] = &[
 const POST_RUNS_UNROLL_CLEANUP_PASSES: &[Pass] = &[
     Pass::CfgCleanup,
     Pass::Sccp,
+    Pass::JumpThread,
+    Pass::SwitchFormationEvm,
     Pass::ScalarCanonicalize,
     Pass::Gvn,
     Pass::KnownBitsSimplify,
@@ -525,6 +536,16 @@ const POST_RUNS_UNROLL_CLEANUP_PASSES: &[Pass] = &[
     Pass::BranchCanonicalize,
     Pass::CodeSink,
     Pass::BitScan,
+    Pass::CfgCleanup,
+];
+
+const POST_FINAL_RUNS_UNROLL_PASSES: &[Pass] = &[
+    Pass::CfgCleanup,
+    Pass::Sccp,
+    Pass::JumpThread,
+    Pass::SwitchFormationEvm,
+    Pass::BranchCanonicalize,
+    Pass::CodeSink,
     Pass::CfgCleanup,
 ];
 
@@ -785,7 +806,7 @@ impl Pipeline {
             runs,
             runtime_size_budget,
         });
-        p.add_step(Step::FuncPasses(POST_DEAD_ARG_CLEANUP_PASSES.to_vec()));
+        p.add_step(Step::FuncPasses(POST_FINAL_RUNS_UNROLL_PASSES.to_vec()));
         p.add_step(Step::DeadFuncElim);
         p
     }
@@ -1313,6 +1334,10 @@ fn run_pass(
         Pass::SwitchFormation => {
             let _span = trace_span!("sonatina.optim.pipeline.pass.switch_formation").entered();
             SwitchFormation::new().run(func)
+        }
+        Pass::SwitchFormationEvm => {
+            let _span = trace_span!("sonatina.optim.pipeline.pass.switch_formation_evm").entered();
+            SwitchFormation::new().with_small_i256_keys(true).run(func)
         }
         Pass::CompareSubFusion => {
             let _span = trace_span!("sonatina.optim.pipeline.pass.compare_sub_fusion").entered();
