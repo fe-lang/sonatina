@@ -2728,6 +2728,7 @@ dependencies = [
  "sonatina-triple",
  "sonatina-verifier",
  "sonatina-wasm",
+ "tempfile",
  "tracing",
  "tracing-subscriber",
 ]
