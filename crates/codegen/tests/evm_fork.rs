@@ -12,15 +12,6 @@ use sonatina_triple::{EvmVersion, OperatingSystem};
 
 const INSTRUCTIONS: &[(&str, &str)] = &[
     ("evm_approve", "evm_approve 0.i256 0.i256 3.i256;"),
-    ("evm_set_self_delegate", "evm_set_self_delegate 1.i256;"),
-    (
-        "evm_tx_trace",
-        "v0.i256 = evm_tx_trace 17.i256 1.i256;\n    evm_stop;",
-    ),
-    (
-        "evm_event_data_copy",
-        "evm_event_data_copy 1.i256 0.i256 2.i256 0.i256;\n    evm_stop;",
-    ),
     (
         "evm_tx_param",
         "v0.i256 = evm_tx_param 0.i256;\n    evm_stop;",
@@ -40,6 +31,19 @@ const INSTRUCTIONS: &[(&str, &str)] = &[
     (
         "evm_has_claim",
         "v0.i256 = evm_has_claim 0.i256 0.i256 0.i256;\n    evm_stop;",
+    ),
+    ("evm_set_self_delegate", "evm_set_self_delegate 1.i256;"),
+    (
+        "evm_tx_trace",
+        "v0.i256 = evm_tx_trace 17.i256 1.i256;\n    evm_stop;",
+    ),
+    (
+        "evm_event_data_copy",
+        "evm_event_data_copy 1.i256 0.i256 2.i256 0.i256;\n    evm_stop;",
+    ),
+    (
+        "evm_set_code_from",
+        "v0.i256 = evm_set_code_from 1.i256;\n    evm_stop;",
     ),
 ];
 
@@ -78,6 +82,54 @@ fn assert_fork_error<T>(result: Result<T, Vec<ObjectCompileError>>, fork: EvmVer
         message.contains(inst) && message.contains("bogota"),
         "{message}"
     );
+}
+
+#[test]
+fn module_rejects_both_meanings_of_opcode_a7_across_objects() {
+    let input = r#"
+target = "evm-ethereum-bogota"
+
+func public %delegate() {
+block0:
+    evm_set_self_delegate 1.i256;
+}
+
+func public %copy_code() {
+block0:
+    v0.i256 = evm_set_code_from 2.i256;
+    evm_stop;
+}
+
+object @Contract {
+    section runtime {
+        entry %delegate;
+    }
+}
+
+object @CopyCode {
+    section runtime {
+        entry %copy_code;
+    }
+}
+"#;
+    let module = parse(input);
+    let backend = EvmBackend::new(Evm::new(module.ctx.triple));
+    let opts = CompileOptions::default();
+
+    let all = compile_all_objects(&module, &backend, &opts);
+    let one = compile_object(&module, &backend, "Contract", &opts);
+    let optimized = EvmCompile::new(parse(input))
+        .with_opt_level(OptLevel::O2)
+        .compile();
+    for result in [all.map(|_| ()), one.map(|_| ()), optimized.map(|_| ())] {
+        let errors = result.expect_err("the module uses both meanings of opcode 0xa7");
+        let [ObjectCompileError::UnsupportedTarget { message, .. }] = errors.as_slice() else {
+            panic!("unexpected errors {errors:?}");
+        };
+        for required in ["evm_set_self_delegate", "evm_set_code_from", "0xa7"] {
+            assert!(message.contains(required), "{message}");
+        }
+    }
 }
 
 #[test]

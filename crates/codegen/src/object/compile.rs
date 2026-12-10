@@ -22,7 +22,8 @@ use super::{
 };
 use crate::{
     isa::evm::{
-        EvmBackend, PrepareSectionError, collect_unsupported_evm_calls, is_runtime_section_name,
+        EvmBackend, PrepareSectionError, check_delegation_opcode_conflict,
+        collect_unsupported_evm_calls, is_runtime_section_name,
     },
     machinst::{
         assemble::CodeUnitOwner,
@@ -266,6 +267,12 @@ fn verify_module_for_codegen(
     if report.has_errors() {
         return Err(vec![ObjectCompileError::VerifierFailed { report }]);
     }
+    check_delegation_opcode_conflict(module).map_err(|message| {
+        vec![ObjectCompileError::UnsupportedTarget {
+            target: module.ctx.triple,
+            message,
+        }]
+    })?;
 
     // A level that skips type rules still gets the ones codegen relies on:
     // multi-result shapes, the fixed memory region a module declares, which

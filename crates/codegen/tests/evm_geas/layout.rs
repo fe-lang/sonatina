@@ -349,3 +349,16 @@ fn geas_tx_trace_keeps_unused_read_and_empty_copy_and_round_trips() {
         ],
     );
 }
+
+#[test]
+fn geas_set_code_from_keeps_unused_result_and_round_trips() {
+    check_extension_fixture(
+        "set_code_from.sntn",
+        include_str!("set_code_from.sntn"),
+        &[(
+            "evm_set_code_from",
+            &[0x61, 0x02, 0x00, 0xa7],
+            "#bytes 0xa7 ; SETCODEFROM",
+        )],
+    );
+}

@@ -11,8 +11,8 @@ use crate::{
     backend::{Backend, BackendOptions, SizeRetryAction, SizeRetryContext},
     isa::evm::{
         EIP170_RUNTIME_LIMIT, EvmBackend, EvmCostPolicy, ImmediateMaterializationMode,
-        LateCleanupProfile, MIN_EVM_FORK, RunsTarget, instruction_fork_errors,
-        is_runtime_section_name,
+        LateCleanupProfile, MIN_EVM_FORK, RunsTarget, check_delegation_opcode_conflict,
+        instruction_fork_errors, is_runtime_section_name,
     },
     machinst::lower::build_section_membership,
     object::{CompileOptions, ObjectArtifact, ObjectCompileError, compile_all_objects},
@@ -519,6 +519,8 @@ impl Backend for EvmCompiler {
     fn validate_before_optimization(&self, module: &Module) -> Result<(), Vec<Self::Error>> {
         let target = module.ctx.triple;
         validate_evm_target(target)?;
+        check_delegation_opcode_conflict(module)
+            .map_err(|message| vec![ObjectCompileError::UnsupportedTarget { target, message }])?;
         let roots = collect_object_roots(module);
         let Some((&entry, includes)) = roots.split_first() else {
             return Ok(());

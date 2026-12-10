@@ -146,6 +146,10 @@ pub enum OpCode {
     LOG3 = 0xA3,
     LOG4 = 0xA4,
     // A5-A6 unused
+    // SETCODEFROM shares byte 0xA7 with SETSELFDELEGATE, though SETSELFDELEGATE
+    // terminates the frame with no result while SETCODEFROM falls through with a
+    // word result. The IR keeps them distinct, the backend rejects using both in
+    // one module, and late VCode merging treats 0xA7 conservatively.
     SETSELFDELEGATE = 0xA7,
     // A8-A9 unused
     // Frame transaction opcodes from EIP-8141 (rev d44d2fd4, 2026-12-07).

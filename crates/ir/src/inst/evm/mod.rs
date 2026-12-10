@@ -694,3 +694,13 @@ pub struct EvmEventDataCopy {
     data_offset: ValueId,
     len: ValueId,
 }
+
+/// `SETCODEFROM` (EIP-8298) schedules an update of the current account's code
+/// hash from the account at the low 160 bits of `source`. Yields `1` on success
+/// or `0` for an invalid source. It can halt exceptionally, for example in a
+/// static context or a frame entered by DELEGATECALL or CALLCODE. Requires Bogota.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Inst)]
+#[inst(side_effect(crate::inst::SideEffect::Write))]
+pub struct EvmSetCodeFrom {
+    source: ValueId,
+}
