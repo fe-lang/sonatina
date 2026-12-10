@@ -14,8 +14,9 @@
 //! A range test expands into a key per value, so a region whose keys
 //! outnumber its comparisons by more than [`MAX_KEYS_PER_TEST`] stays as it
 //! is. Native backends lower a `br_table` to jump tables and a search over
-//! them; the EVM backend has its own switch lowering, so this pass belongs in
-//! native pipelines.
+//! them for up to 64-bit integer keys; EVM pipelines can opt into small
+//! unsigned `i256` keys via [`SwitchFormation::with_small_i256_keys`] so
+//! comparison chains fold into a `br_table` for EVM switch lowering.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use sonatina_ir::{
@@ -37,11 +38,22 @@ const MAX_KEYS_PER_TEST: u128 = 8;
 const MAX_KEYS: u128 = 1024;
 
 #[derive(Default)]
-pub struct SwitchFormation;
+pub struct SwitchFormation {
+    small_i256_keys: bool,
+}
 
 impl SwitchFormation {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// Allow unsigned `i256` comparisons against constants strictly below
+    /// `u64::MAX` to form a `br_table` using `u64::MAX` as the default-range
+    /// sentinel. Disabled by default so native Cranelift and Wasm pipelines
+    /// remain unchanged.
+    pub fn with_small_i256_keys(mut self, allow: bool) -> Self {
+        self.small_i256_keys = allow;
+        self
     }
 
     pub fn run(&mut self, func: &mut Function) -> bool {
@@ -50,8 +62,8 @@ impl SwitchFormation {
         blocks.reverse();
         let mut changed = false;
         for block in blocks {
-            changed |=
-                editor.func().layout.is_block_inserted(block) && form_switch(&mut editor, block);
+            changed |= editor.func().layout.is_block_inserted(block)
+                && form_switch(&mut editor, block, self.small_i256_keys);
         }
         changed
     }
@@ -69,32 +81,50 @@ struct Test {
     cond_inst: InstId,
 }
 
-fn test_of(func: &Function, block: BlockId) -> Option<Test> {
+fn test_of(func: &Function, block: BlockId, small_i256_keys: bool) -> Option<Test> {
     let term = func.layout.last_inst_of(block)?;
     let br = func.dfg.downcast::<&Br>(term)?;
     let (nz, z) = (*br.nz_dest(), *br.z_dest());
     let cond_inst = func.dfg.value_inst(*br.cond())?;
-    let (kind, value, constant) = match func.dfg.inst(cond_inst).kind() {
+    let (kind, value, constant_u256) = match func.dfg.inst(cond_inst).kind() {
         InstClassKind::Unary(UnaryInstKind::IsZero) => (
             BinaryInstKind::Eq,
             func.dfg.inst(cond_inst).collect_values()[0],
-            0,
+            U256::zero(),
         ),
         _ => {
             let (_, kind, lhs, rhs) = compare_value(func, *br.cond())?;
             // `k < v` is `v > k`.
             match (func.dfg.value_imm(lhs), func.dfg.value_imm(rhs)) {
-                (None, Some(k)) => (kind, lhs, k.as_i256().to_u256().low_u64()),
-                (Some(k), None) => (mirror(kind), rhs, k.as_i256().to_u256().low_u64()),
+                (None, Some(k)) => (kind, lhs, k.as_i256().to_u256()),
+                (Some(k), None) => (mirror(kind), rhs, k.as_i256().to_u256()),
                 _ => return None,
             }
         }
     };
-    let bits = match func.dfg.value_ty(value) {
-        Type::I8 => 8,
-        Type::I16 => 16,
-        Type::I32 => 32,
-        Type::I64 => 64,
+    let (bits, constant) = match func.dfg.value_ty(value) {
+        Type::I8 => (8, constant_u256.low_u64()),
+        Type::I16 => (16, constant_u256.low_u64()),
+        Type::I32 => (32, constant_u256.low_u64()),
+        Type::I64 => (64, constant_u256.low_u64()),
+        Type::I256 if small_i256_keys => {
+            // For wide i256 values, restrict to unsigned comparisons with
+            // constants strictly below u64::MAX so u64::MAX acts as an exact
+            // sentinel representing [u64::MAX, 2^256 - 1].
+            if !matches!(
+                kind,
+                BinaryInstKind::Eq
+                    | BinaryInstKind::Ne
+                    | BinaryInstKind::Lt
+                    | BinaryInstKind::Le
+                    | BinaryInstKind::Gt
+                    | BinaryInstKind::Ge
+            ) || constant_u256 >= U256::from(u64::MAX)
+            {
+                return None;
+            }
+            (64, constant_u256.low_u64())
+        }
         _ => return None,
     };
     Some(Test {
@@ -122,9 +152,9 @@ fn is_bare(func: &Function, block: BlockId, test: &Test) -> bool {
                 .is_some_and(|cond| func.dfg.users_num(cond) == 1))
 }
 
-fn form_switch(editor: &mut CfgEditor<'_>, root: BlockId) -> bool {
+fn form_switch(editor: &mut CfgEditor<'_>, root: BlockId, small_i256_keys: bool) -> bool {
     let func = editor.func();
-    let Some(root_test) = test_of(func, root) else {
+    let Some(root_test) = test_of(func, root, small_i256_keys) else {
         return false;
     };
     let (value, bits) = (root_test.value, root_test.bits);
@@ -137,7 +167,7 @@ fn form_switch(editor: &mut CfgEditor<'_>, root: BlockId) -> bool {
         if block == root || region.contains_key(&block) {
             continue;
         }
-        if let Some(test) = test_of(func, block)
+        if let Some(test) = test_of(func, block, small_i256_keys)
             && test.value == value
             && is_bare(func, block, &test)
         {
@@ -266,6 +296,9 @@ fn form_switch(editor: &mut CfgEditor<'_>, root: BlockId) -> bool {
     }
 
     let ty = func.dfg.value_ty(value);
+    if ty == Type::I256 && !targets[default].2.contains(u64::MAX) {
+        return false;
+    }
     let conds: Vec<_> = region
         .values()
         .chain([&root_test])
@@ -476,6 +509,10 @@ impl Values {
         self.0.is_empty()
     }
 
+    fn contains(&self, value: u64) -> bool {
+        self.0.iter().any(|&(lo, hi)| lo <= value && value <= hi)
+    }
+
     fn len(&self) -> u128 {
         self.0.iter().map(|&(lo, hi)| u128::from(hi - lo) + 1).sum()
     }
@@ -487,9 +524,99 @@ impl Values {
 
 #[cfg(test)]
 mod tests {
-    use sonatina_ir::inst::BinaryInstKind;
+    use sonatina_ir::inst::{BinaryInstKind, control_flow::BranchKind};
+    use sonatina_parser::parse_module;
 
-    use super::{Values, compare_set};
+    use super::{SwitchFormation, Values, compare_set};
+
+    fn has_br_table(func: &sonatina_ir::Function) -> bool {
+        func.layout.iter_block().any(|b| {
+            func.layout
+                .last_inst_of(b)
+                .and_then(|t| func.dfg.branch_info(t))
+                .is_some_and(|bi| matches!(bi.branch_kind(), BranchKind::BrTable(_)))
+        })
+    }
+
+    #[test]
+    fn small_i256_keys_are_opt_in_and_enforce_bounds_and_unsigned_order() {
+        let src = r#"
+target = "evm-ethereum-osaka"
+
+func public %small_i256(v0.i256) -> i64 {
+block0:
+    v1.i1 = eq v0 1.i256;
+    br v1 block3 block1;
+block1:
+    v2.i1 = eq v0 2.i256;
+    br v2 block3 block2;
+block2:
+    v3.i1 = eq v0 3.i256;
+    br v3 block3 block4;
+block3:
+    return 1.i64;
+block4:
+    return 0.i64;
+}
+
+func public %large_i256(v0.i256) -> i64 {
+block0:
+    v1.i1 = eq v0 18446744073709551615.i256;
+    br v1 block3 block1;
+block1:
+    v2.i1 = eq v0 2.i256;
+    br v2 block3 block2;
+block2:
+    v3.i1 = eq v0 3.i256;
+    br v3 block3 block4;
+block3:
+    return 1.i64;
+block4:
+    return 0.i64;
+}
+
+func public %signed_i256(v0.i256) -> i64 {
+block0:
+    v1.i1 = slt v0 1.i256;
+    br v1 block3 block1;
+block1:
+    v2.i1 = slt v0 2.i256;
+    br v2 block3 block2;
+block2:
+    v3.i1 = slt v0 3.i256;
+    br v3 block3 block4;
+block3:
+    return 1.i64;
+block4:
+    return 0.i64;
+}
+"#;
+        // Default SwitchFormation leaves all i256 trees untouched.
+        let default_mod = parse_module(src).unwrap().module;
+        for f in default_mod.funcs() {
+            default_mod.func_store.modify(f, |func| {
+                assert!(!SwitchFormation::new().run(func));
+                assert!(!has_br_table(func));
+            });
+        }
+
+        // Opt-in small_i256_keys folds unsigned constants < u64::MAX, and rejects
+        // constants >= u64::MAX as well as signed comparisons.
+        let opt_in_mod = parse_module(src).unwrap().module;
+        for f in opt_in_mod.funcs() {
+            let name = opt_in_mod.ctx.func_sig(f, |s| s.name().to_string());
+            opt_in_mod.func_store.modify(f, |func| {
+                let changed = SwitchFormation::new().with_small_i256_keys(true).run(func);
+                if name == "small_i256" {
+                    assert!(changed);
+                    assert!(has_br_table(func));
+                } else {
+                    assert!(!changed, "{name} must not form br_table");
+                    assert!(!has_br_table(func));
+                }
+            });
+        }
+    }
 
     #[test]
     fn compare_sets_cover_unsigned_and_signed_orders() {
