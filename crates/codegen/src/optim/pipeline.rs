@@ -58,7 +58,7 @@ use super::{
     load_store::LoadStoreSolver,
     loop_rotate::LoopRotate,
     loop_strength_reduce::LoopStrengthReduce,
-    loop_unroll::LoopUnroll,
+    loop_unroll::{LoopUnroll, run_loop_unroll_for_runs},
     merge_index_checks::MergeIndexChecks,
     multi_result_legalize::legalize_multi_result,
     narrow_object_loads::NarrowObjectLoads,
@@ -376,6 +376,11 @@ pub enum Step {
     PromoteObjectArgs,
     /// Remove unreachable function definitions rooted at object `entry`/`include` directives.
     DeadFuncElim,
+    /// Run expected-runs cost-model loop unrolling across runtime sections.
+    LoopUnrollRuns {
+        runs: u64,
+        runtime_size_budget: usize,
+    },
 }
 
 impl Step {
@@ -386,6 +391,7 @@ impl Step {
             Step::DeadArgElim => "dead_arg_elim",
             Step::PromoteObjectArgs => "promote_object_args",
             Step::DeadFuncElim => "dead_func_elim",
+            Step::LoopUnrollRuns { .. } => "loop_unroll_runs",
         }
     }
 }
@@ -486,6 +492,39 @@ const POST_INLINE_CLEANUP_PASSES: &[Pass] = &[
     Pass::Sccp,
     Pass::ScalarCanonicalize,
     Pass::CodeSink,
+    Pass::CfgCleanup,
+];
+
+const PRE_RUNS_UNROLL_PASSES: &[Pass] = &[
+    Pass::CfgCleanup,
+    Pass::AggregateCombine,
+    Pass::BranchCanonicalize,
+    Pass::ObjectLoadStore,
+    Pass::AggregateScalarize,
+    Pass::LoadStore,
+    Pass::CheckedArithElim,
+    Pass::JumpThread,
+    Pass::MergeIndexChecks,
+    Pass::RangeBranchSimplify,
+    Pass::LoopRotate,
+    Pass::LoopUnrollSmall,
+    Pass::Sccp,
+    Pass::ScalarCanonicalize,
+    Pass::Gvn,
+    Pass::Licm,
+    Pass::Gvn,
+];
+
+const POST_RUNS_UNROLL_CLEANUP_PASSES: &[Pass] = &[
+    Pass::CfgCleanup,
+    Pass::Sccp,
+    Pass::ScalarCanonicalize,
+    Pass::Gvn,
+    Pass::KnownBitsSimplify,
+    Pass::Sccp,
+    Pass::BranchCanonicalize,
+    Pass::CodeSink,
+    Pass::BitScan,
     Pass::CfgCleanup,
 ];
 
@@ -693,6 +732,64 @@ impl Pipeline {
         Self::optimized(speed_inliner_config(), Loops::RotateAndUnrollSmall, true)
     }
 
+    /// EVM optimization pipeline driven by expected runtime executions (`runs`)
+    /// and a proactive runtime byte budget (`runtime_size_budget`).
+    ///
+    /// Uses size-oriented inlining below 50 runs (or when `runtime_size_budget`
+    /// is 0 during an EIP-170 emergency retry), speed-oriented inlining from
+    /// 50 runs upward, allows constant-argument specialization of small private
+    /// looped helpers from 200 runs upward when `runtime_size_budget > 0`,
+    /// keeps loop rotation enabled so constant-entry loops drop their entry
+    /// guard and extra backedge jump, and runs section-aware cost-model loop
+    /// unrolling after inlining, scalarization, LICM, and GVN.
+    pub fn evm_for_runs(runs: u64, runtime_size_budget: usize) -> Self {
+        let mut inliner_config = if runtime_size_budget == 0 || runs < 50 {
+            size_inliner_config()
+        } else {
+            speed_inliner_config()
+        };
+        if runtime_size_budget > 0 && runs >= 200 {
+            inliner_config.specialize_const_loop_callees = true;
+        }
+        let filter_passes = |passes: &[Pass]| -> Vec<Pass> {
+            passes
+                .iter()
+                .map(|&pass| match pass {
+                    Pass::LoopUnroll => Pass::LoopUnrollSmall,
+                    _ => pass,
+                })
+                .collect()
+        };
+
+        let mut p = Self::new();
+        p.inliner_config = inliner_config;
+        p.add_step(Step::Inline);
+        p.add_step(Step::DeadFuncElim);
+        p.add_step(Step::FuncPasses(filter_passes(PRIMARY_FUNC_PASSES)));
+        p.add_step(Step::Inline);
+        p.add_step(Step::FuncPasses(filter_passes(SECONDARY_FUNC_PASSES)));
+        p.add_step(Step::DeadArgElim);
+        p.add_step(Step::FuncPasses(POST_DEAD_ARG_CLEANUP_PASSES.to_vec()));
+        p.add_step(Step::DeadFuncElim);
+        p.add_step(Step::PromoteObjectArgs);
+        p.add_step(Step::Inline);
+        p.add_step(Step::FuncPasses(filter_passes(PRE_RUNS_UNROLL_PASSES)));
+        p.add_step(Step::LoopUnrollRuns {
+            runs,
+            runtime_size_budget,
+        });
+        p.add_step(Step::FuncPasses(POST_RUNS_UNROLL_CLEANUP_PASSES.to_vec()));
+        p.add_step(Step::Inline);
+        p.add_step(Step::FuncPasses(POST_INLINE_CLEANUP_PASSES.to_vec()));
+        p.add_step(Step::LoopUnrollRuns {
+            runs,
+            runtime_size_budget,
+        });
+        p.add_step(Step::FuncPasses(POST_DEAD_ARG_CLEANUP_PASSES.to_vec()));
+        p.add_step(Step::DeadFuncElim);
+        p
+    }
+
     /// Optimization pipeline for native code, which runs on a register
     /// machine rather than the EVM.
     ///
@@ -875,6 +972,20 @@ impl Pipeline {
                     let roots = collect_object_roots(module);
                     run_dead_func_elim(module, &roots, DeadFuncElimConfig::default());
                     func_behavior_dirty = true;
+                }
+                Step::LoopUnrollRuns {
+                    runs,
+                    runtime_size_budget,
+                } => {
+                    let _span = debug_span!(
+                        "sonatina.optim.pipeline.loop_unroll_runs",
+                        runs = *runs,
+                        runtime_size_budget = *runtime_size_budget
+                    )
+                    .entered();
+                    if run_loop_unroll_for_runs(module, *runs, *runtime_size_budget) {
+                        func_behavior_dirty = true;
+                    }
                 }
             }
         }
