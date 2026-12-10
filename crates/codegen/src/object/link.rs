@@ -26,6 +26,8 @@ use super::{
         SectionArtifact, SectionObservability, SymbolDef, SymbolId, UnmappedReason,
         UnmappedReasonCoverage,
     },
+    geas,
+    resolve::SectionId,
 };
 
 #[derive(Debug)]
@@ -42,9 +44,15 @@ struct BuildSectionObservabilityInput<'a, Op> {
     funcs: &'a [FuncRef],
     symtab: &'a FxHashMap<SymbolId, SymbolDef>,
     data: &'a SectionDataPlan,
-    embeds: &'a [(EmbedSymbol, Vec<u8>)],
+    embeds: &'a [SectionEmbed<'a>],
     section: &'a SectionName,
     section_bytes: u32,
+}
+
+pub(crate) struct SectionEmbed<'a> {
+    pub id: SectionId,
+    pub symbol: &'a EmbedSymbol,
+    pub artifact: &'a SectionArtifact,
 }
 
 #[derive(Debug)]
@@ -230,7 +238,7 @@ pub(crate) fn link_section(
     prepared: &EvmPreparedSection,
     object: &ObjectName,
     data: &[(GlobalVariableRef, Vec<u8>)],
-    embeds: &[(EmbedSymbol, Vec<u8>)],
+    embeds: &[SectionEmbed<'_>],
     section: &SectionName,
     opts: &CompileOptions,
 ) -> Result<SectionArtifact, LinkSectionError> {
@@ -341,8 +349,8 @@ pub(crate) fn link_section(
                 for blob in &data_plan.blobs {
                     bytes.extend_from_slice(blob);
                 }
-                for (_, blob) in embeds {
-                    bytes.extend_from_slice(blob);
+                for embed in embeds {
+                    bytes.extend_from_slice(&embed.artifact.bytes);
                 }
                 bytes
             };
@@ -378,6 +386,9 @@ pub(crate) fn link_section(
             } else {
                 None
             };
+            let geas = opts
+                .emit_geas
+                .then(|| geas::render_section(module, &layout, &symtab, &data_plan.blobs, embeds));
             return Ok(SectionArtifact {
                 bytes,
                 symtab: if opts.emit_symtab {
@@ -387,6 +398,7 @@ pub(crate) fn link_section(
                 },
                 observability,
                 lowering,
+                geas,
             });
         }
     }
@@ -428,7 +440,7 @@ fn build_section_symtab<Op>(
     layout: &ObjectLayout<Op>,
     funcs: &[FuncRef],
     data: &SectionDataPlan,
-    embeds: &[(EmbedSymbol, Vec<u8>)],
+    embeds: &[SectionEmbed<'_>],
 ) -> Result<(FxHashMap<SymbolId, SymbolDef>, u32), String> {
     let mut symtab: FxHashMap<SymbolId, SymbolDef> = FxHashMap::default();
     for &func in funcs {
@@ -465,8 +477,10 @@ fn build_section_symtab<Op>(
         );
     }
 
-    for (symbol, bytes) in embeds {
-        let size: u32 = bytes
+    for embed in embeds {
+        let size: u32 = embed
+            .artifact
+            .bytes
             .len()
             .try_into()
             .map_err(|_| "embed size overflow".to_string())?;
@@ -474,7 +488,10 @@ fn build_section_symtab<Op>(
         cursor = cursor
             .checked_add(size)
             .ok_or_else(|| "embed offset overflow".to_string())?;
-        symtab.insert(SymbolId::Embed(symbol.clone()), SymbolDef { offset, size });
+        symtab.insert(
+            SymbolId::Embed(embed.symbol.clone()),
+            SymbolDef { offset, size },
+        );
     }
 
     let section_size = cursor;
@@ -500,7 +517,7 @@ fn fixup_value(symtab: &FxHashMap<SymbolId, SymbolDef>, fixup: &SymFixup) -> Res
     }
 }
 
-fn symbol_id(sym: &SymbolRef) -> SymbolId {
+pub(super) fn symbol_id(sym: &SymbolRef) -> SymbolId {
     match sym {
         SymbolRef::Func(func) => SymbolId::Func(*func),
         SymbolRef::Global(gv) => SymbolId::Global(*gv),
@@ -529,8 +546,10 @@ fn build_section_observability<Op>(
     let data_bytes = data.physical_size()?;
 
     let mut embed_bytes = 0_u32;
-    for (_, blob) in embeds {
-        let sz: u32 = blob
+    for embed in embeds {
+        let sz: u32 = embed
+            .artifact
+            .bytes
             .len()
             .try_into()
             .map_err(|_| "embed bytes overflow".to_string())?;

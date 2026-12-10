@@ -4507,6 +4507,7 @@ object @Contract {
             emit_symtab: false,
             emit_observability: false,
             emit_lowering: false,
+            emit_geas: false,
             verifier_cfg: VerifierConfig::for_level(VerificationLevel::Fast),
         };
         compile_all_objects(&module, &backend, &opts).expect("compile should succeed");
@@ -4534,6 +4535,7 @@ object @Contract {
             emit_symtab: false,
             emit_observability: false,
             emit_lowering: false,
+            emit_geas: false,
             verifier_cfg: VerifierConfig::for_level(VerificationLevel::Fast),
         };
         compile_all_objects(&module, &backend, &opts).expect("compile should succeed");

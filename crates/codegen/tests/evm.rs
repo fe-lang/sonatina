@@ -2637,6 +2637,7 @@ fn test_evm(fixture: Fixture<&str>) {
         emit_symtab: false,
         emit_observability,
         emit_lowering: false,
+        emit_geas: false,
         verifier_cfg: VerifierConfig::for_level(VerificationLevel::Fast),
     };
 
@@ -3928,6 +3929,7 @@ fn test_evm_fixed_region(fixture: Fixture<&str>) {
         emit_symtab: false,
         emit_observability: false,
         emit_lowering: false,
+        emit_geas: false,
         verifier_cfg: VerifierConfig::for_level(VerificationLevel::Fast),
     };
     for opt_pipeline in [
@@ -3998,6 +4000,7 @@ object @Contract {
         emit_symtab: false,
         emit_observability: false,
         emit_lowering: false,
+        emit_geas: false,
         verifier_cfg: VerifierConfig::for_level(VerificationLevel::Fast),
     };
     for opt_pipeline in [EvmOptPipeline::O0, EvmOptPipeline::O1] {
@@ -4036,6 +4039,7 @@ fn evm_frames_store_the_free_pointer_only_where_it_is_shared() {
         emit_symtab: false,
         emit_observability: false,
         emit_lowering: false,
+        emit_geas: false,
         verifier_cfg: VerifierConfig::for_level(VerificationLevel::Fast),
     };
     for (header, read, shares) in [
