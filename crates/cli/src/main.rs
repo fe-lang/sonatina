@@ -59,9 +59,16 @@ enum Command {
         #[arg(short = 'p', long = "profile")]
         profile: bool,
 
-        /// Build optimization level: 0, 1, 2, or s
-        #[arg(short = 'O', long = "opt-level", value_name = "LEVEL", default_value = "0", value_parser = parse_build_opt_level)]
-        opt_level: BuildOptLevel,
+        /// Build optimization level: 0, 1, 2, or s (defaults to 0, or 2 when
+        /// --optimize-runs is set to match optimizing EVM builds; cannot be
+        /// combined with 0 or s when --optimize-runs is set)
+        #[arg(short = 'O', long = "opt-level", value_name = "LEVEL", value_parser = parse_build_opt_level)]
+        opt_level: Option<BuildOptLevel>,
+
+        /// Expected number of executions of deployed EVM runtime code (defaults
+        /// to -O 2 when -O is omitted; incompatible with -O 0 and -O s)
+        #[arg(long = "optimize-runs", value_name = "RUNS")]
+        optimize_runs: Option<u64>,
 
         /// Input Sonatina IR file
         input: PathBuf,
@@ -96,9 +103,30 @@ fn main() {
             input,
             profile,
             opt_level,
-        } => run_build(&input, profile, opt_level),
+            optimize_runs,
+        } => run_build(&input, profile, opt_level, optimize_runs),
     };
     process::exit(exit_code);
+}
+
+fn resolve_build_opt_level(
+    opt_level: Option<BuildOptLevel>,
+    optimize_runs: Option<u64>,
+) -> Result<BuildOptLevel, String> {
+    match (opt_level, optimize_runs) {
+        (Some(BuildOptLevel::O0), Some(_)) => {
+            Err("--optimize-runs cannot be used with -O 0".to_string())
+        }
+        (Some(BuildOptLevel::Os), Some(_)) => Err(
+            "--optimize-runs cannot be used with -O s; use --optimize-runs 0 or 1 to minimize size"
+                .to_string(),
+        ),
+        (Some(level), _) => Ok(level),
+        // `sonatina build` defaults to -O 0 without --optimize-runs, so passing
+        // --optimize-runs selects -O 2 (full optimizing EVM build) by default.
+        (None, Some(_)) => Ok(BuildOptLevel::O2),
+        (None, None) => Ok(BuildOptLevel::O0),
+    }
 }
 
 fn parse_build_opt_level(level: &str) -> Result<BuildOptLevel, String> {
@@ -174,7 +202,19 @@ fn run_optimize(input: &Path, profile: bool) -> i32 {
     0
 }
 
-fn run_build(input: &Path, profile: bool, opt_level: BuildOptLevel) -> i32 {
+fn run_build(
+    input: &Path,
+    profile: bool,
+    opt_level: Option<BuildOptLevel>,
+    optimize_runs: Option<u64>,
+) -> i32 {
+    let opt_level = match resolve_build_opt_level(opt_level, optimize_runs) {
+        Ok(level) => level,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return 1;
+        }
+    };
     let profiler = Profiler::start(profile);
     let total_start = Instant::now();
     let mut stages = Vec::new();
@@ -194,6 +234,10 @@ fn run_build(input: &Path, profile: bool, opt_level: BuildOptLevel) -> i32 {
     }
 
     if parsed.module.ctx.triple.architecture != Architecture::Evm {
+        if optimize_runs.is_some() {
+            eprintln!("error: --optimize-runs requires an EVM target");
+            return 1;
+        }
         let object = match measure_stage(&mut stages, "codegen", || {
             Compile::new(parsed.module, CraneliftObjectBackend::new())
                 .with_opt_level(opt_level.codegen())
@@ -225,7 +269,7 @@ fn run_build(input: &Path, profile: bool, opt_level: BuildOptLevel) -> i32 {
     }
 
     let artifacts = match measure_stage(&mut stages, "codegen", || {
-        compile_artifacts(parsed.module, opt_level)
+        compile_artifacts(parsed.module, opt_level, optimize_runs)
     }) {
         Ok(artifacts) => artifacts,
         Err(code) => return code,
@@ -296,9 +340,14 @@ fn verify_or_report(module: &Module, level: VerificationLevel) -> Result<(), i32
     if report.has_errors() { Err(1) } else { Ok(()) }
 }
 
-fn compile_artifacts(module: Module, opt_level: BuildOptLevel) -> Result<Vec<ObjectArtifact>, i32> {
+fn compile_artifacts(
+    module: Module,
+    opt_level: BuildOptLevel,
+    optimize_runs: Option<u64>,
+) -> Result<Vec<ObjectArtifact>, i32> {
     EvmCompile::new(module)
         .with_opt_level(opt_level.codegen())
+        .with_optimize_runs(optimize_runs)
         .compile()
         .map_err(|errors| {
             eprintln!("error: object compilation failed:");
@@ -679,7 +728,7 @@ mod tests {
     use clap::Parser;
     use object::{Object, ObjectSymbol};
 
-    use super::{BuildOptLevel, Cli, Command, run_build};
+    use super::{BuildOptLevel, Cli, Command, resolve_build_opt_level, run_build};
 
     #[test]
     fn build_writes_an_object_file_for_a_native_target() {
@@ -698,7 +747,7 @@ mod tests {
             ),
         )
         .unwrap();
-        assert_eq!(run_build(&input, false, BuildOptLevel::O2), 0);
+        assert_eq!(run_build(&input, false, Some(BuildOptLevel::O2), None), 0);
         let bytes = fs::read(dir.join("add.o")).unwrap();
         let object = object::File::parse(&*bytes).unwrap();
         assert!(object.symbols().any(|symbol| {
@@ -713,10 +762,16 @@ mod tests {
         let cli = Cli::try_parse_from(["sonatina", "build", "foo.sntn"]).unwrap();
         match cli.command {
             Command::Build {
-                input, opt_level, ..
+                input,
+                opt_level,
+                optimize_runs,
+                ..
             } => {
                 assert_eq!(input, PathBuf::from("foo.sntn"));
-                assert_eq!(opt_level, BuildOptLevel::O0);
+                assert_eq!(
+                    resolve_build_opt_level(opt_level, optimize_runs),
+                    Ok(BuildOptLevel::O0)
+                );
             }
             _ => panic!("expected build command"),
         }
@@ -727,10 +782,16 @@ mod tests {
         let cli = Cli::try_parse_from(["sonatina", "build", "foo.sntn", "-O2"]).unwrap();
         match cli.command {
             Command::Build {
-                input, opt_level, ..
+                input,
+                opt_level,
+                optimize_runs,
+                ..
             } => {
                 assert_eq!(input, PathBuf::from("foo.sntn"));
-                assert_eq!(opt_level, BuildOptLevel::O2);
+                assert_eq!(
+                    resolve_build_opt_level(opt_level, optimize_runs),
+                    Ok(BuildOptLevel::O2)
+                );
             }
             _ => panic!("expected build command"),
         }
@@ -740,15 +801,102 @@ mod tests {
     fn build_accepts_o1_and_os() {
         let cli = Cli::try_parse_from(["sonatina", "build", "foo.sntn", "-O1"]).unwrap();
         match cli.command {
-            Command::Build { opt_level, .. } => assert_eq!(opt_level, BuildOptLevel::O1),
+            Command::Build {
+                opt_level,
+                optimize_runs,
+                ..
+            } => assert_eq!(
+                resolve_build_opt_level(opt_level, optimize_runs),
+                Ok(BuildOptLevel::O1)
+            ),
             _ => panic!("expected build command"),
         }
 
         let cli = Cli::try_parse_from(["sonatina", "build", "foo.sntn", "-Os"]).unwrap();
         match cli.command {
-            Command::Build { opt_level, .. } => assert_eq!(opt_level, BuildOptLevel::Os),
+            Command::Build {
+                opt_level,
+                optimize_runs,
+                ..
+            } => assert_eq!(
+                resolve_build_opt_level(opt_level, optimize_runs),
+                Ok(BuildOptLevel::Os)
+            ),
             _ => panic!("expected build command"),
         }
+    }
+
+    #[test]
+    fn build_optimize_runs_flag_and_validation() {
+        let cli = Cli::try_parse_from(["sonatina", "build", "--optimize-runs", "200", "foo.sntn"])
+            .unwrap();
+        match cli.command {
+            Command::Build {
+                opt_level,
+                optimize_runs,
+                ..
+            } => {
+                assert_eq!(optimize_runs, Some(200));
+                assert_eq!(
+                    resolve_build_opt_level(opt_level, optimize_runs),
+                    Ok(BuildOptLevel::O2)
+                );
+            }
+            _ => panic!("expected build command"),
+        }
+
+        let err = resolve_build_opt_level(Some(BuildOptLevel::O0), Some(200)).unwrap_err();
+        assert!(err.contains("--optimize-runs cannot be used with -O 0"));
+        let err_os = resolve_build_opt_level(Some(BuildOptLevel::Os), Some(200)).unwrap_err();
+        assert!(err_os.contains("--optimize-runs cannot be used with -O s"));
+
+        let dir =
+            std::env::temp_dir().join(format!("sonatina-cli-opt-runs-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let evm = dir.join("loop.sntn");
+        fs::write(
+            &evm,
+            r#"
+target = "evm-ethereum-osaka"
+func public %runtime() {
+    block0:
+        v0.i256 = evm_calldata_load 0.i256;
+        jump block1;
+    block1:
+        v1.i256 = phi (0.i256 block0) (v5 block1);
+        v2.i256 = phi (v0 block0) (v4 block1);
+        v3.i256 = mul v2 3.i256;
+        v4.i256 = add v3 v1;
+        v5.i256 = add v1 1.i256;
+        v6.i1 = lt v5 12.i256;
+        br v6 block1 block2;
+    block2:
+        mstore 0.i256 v4 i256;
+        evm_return 0.i256 32.i256;
+}
+object @Contract {
+    section runtime {
+        entry %runtime;
+    }
+}
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(run_build(&evm, false, None, Some(1)), 0);
+        let low_bytes = fs::read(dir.join("loop.evm.bin")).unwrap();
+        assert_eq!(run_build(&evm, false, None, Some(10_000)), 0);
+        let high_bytes = fs::read(dir.join("loop.evm.bin")).unwrap();
+        assert!(high_bytes.len() > low_bytes.len());
+
+        let native = dir.join("native.sntn");
+        fs::write(
+            &native,
+            "target = \"x86_64-unknown-native\"\n\nfunc public %entry() {\n    block0:\n        return;\n}\n",
+        )
+        .unwrap();
+        assert_eq!(run_build(&native, false, None, Some(200)), 1);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
