@@ -445,6 +445,7 @@ fn write_target(out: &mut impl Write, target: &impl fmt::Display, version: &str)
 // Keep this match exhaustive so new enum entries require an explicit choice.
 fn geas_mnemonic(op: OpCode, fork: Fork) -> Option<&'static str> {
     Some(match op {
+        OpCode::SETSELFDELEGATE => return None,
         OpCode::APPROVE
         | OpCode::TXPARAM
         | OpCode::FRAMEDATALOAD

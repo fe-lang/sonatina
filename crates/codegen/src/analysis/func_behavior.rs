@@ -8,7 +8,7 @@ use sonatina_ir::{
         control_flow,
         evm::{
             EvmApprove, EvmInvalid, EvmReturn, EvmReturnCode, EvmRevert, EvmRevertWord,
-            EvmSelfDestruct, EvmStop,
+            EvmSelfDestruct, EvmSetSelfDelegate, EvmStop,
         },
     },
     module::FuncRef,
@@ -535,6 +535,7 @@ pub(crate) fn is_explicit_committing_exit(func: &Function, inst: sonatina_ir::In
         || <&EvmReturnCode as InstDowncast>::downcast(is, inst_data).is_some()
         || <&EvmApprove as InstDowncast>::downcast(is, inst_data).is_some()
         || <&EvmSelfDestruct as InstDowncast>::downcast(is, inst_data).is_some()
+        || <&EvmSetSelfDelegate as InstDowncast>::downcast(is, inst_data).is_some()
         || <&EvmStop as InstDowncast>::downcast(is, inst_data).is_some()
 }
 

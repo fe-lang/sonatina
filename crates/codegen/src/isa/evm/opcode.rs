@@ -145,7 +145,9 @@ pub enum OpCode {
     LOG2 = 0xA2,
     LOG3 = 0xA3,
     LOG4 = 0xA4,
-    // A5-A9 unused
+    // A5-A6 unused
+    SETSELFDELEGATE = 0xA7,
+    // A8-A9 unused
     // Frame transaction opcodes from EIP-8141 (rev d44d2fd4, 2026-12-07).
     APPROVE = 0xAA,
     // AB-AF unused

@@ -42,6 +42,7 @@ pub(super) fn compute_terminal_chain_blocks(
                 || <&evm::EvmStop as InstDowncast>::downcast(is, inst).is_some()
                 || <&evm::EvmInvalid as InstDowncast>::downcast(is, inst).is_some()
                 || <&evm::EvmSelfDestruct as InstDowncast>::downcast(is, inst).is_some()
+                || <&evm::EvmSetSelfDelegate as InstDowncast>::downcast(is, inst).is_some()
                 || <&control_flow::Unreachable as InstDowncast>::downcast(is, inst)
                     .is_some_and(|_| unreachable_stays_terminating(ctx.func, block, term))
                 || ctx.func.dfg.branch_info(term).is_some_and(|branch| {

@@ -17,8 +17,9 @@ use crate::{
             EvmGasPrice, EvmHasClaim, EvmInvalid, EvmKeccak256, EvmLog0, EvmLog1, EvmLog2, EvmLog3,
             EvmLog4, EvmMalloc, EvmMcopy, EvmMload, EvmMloadBytes, EvmMsize, EvmMstore, EvmMstore8,
             EvmNumber, EvmOrigin, EvmPrevRandao, EvmReturn, EvmReturnCode, EvmReturnDataCopy,
-            EvmReturnDataSize, EvmRevert, EvmRevertWord, EvmSelfBalance, EvmSelfDestruct, EvmSload,
-            EvmSstore, EvmStaticCall, EvmStop, EvmTimestamp, EvmTload, EvmTstore, EvmTxParam,
+            EvmReturnDataSize, EvmRevert, EvmRevertWord, EvmSelfBalance, EvmSelfDestruct,
+            EvmSetSelfDelegate, EvmSload, EvmSstore, EvmStaticCall, EvmStop, EvmTimestamp,
+            EvmTload, EvmTstore, EvmTxParam,
         },
     },
     isa::evm::space::{CALLDATA, CODE, MEMORY, RETURNDATA, STORAGE, TRANSIENT},
@@ -741,6 +742,9 @@ record_effects! {
         sink.add_other(OtherEffects::ALLOC);
     };
     EvmSelfDestruct => |_, _, _, sink| sink.add_other(OtherEffects::MUTATE | OtherEffects::CONTROL);
+    EvmSetSelfDelegate => |_, _, _, sink| {
+        sink.add_other(OtherEffects::OBSERVE | OtherEffects::MUTATE | OtherEffects::CONTROL);
+    };
     EvmMsize => |_, _, _, sink| {
         sink.read_whole(MEMORY);
         sink.add_other(OtherEffects::OBSERVE);
@@ -1383,5 +1387,30 @@ mod tests {
         assert!(has_access(&effects, MEMORY, AccessKind::Write));
         assert!(!has_access(&effects, CALLDATA, AccessKind::Read));
         assert_eq!(effects.other, OtherEffects::OBSERVE | OtherEffects::CONTROL);
+    }
+
+    #[test]
+    fn set_self_delegate_terminates_with_observe_mutate_and_control() {
+        let func = build_i256_evm_func(|builder, is, arg| {
+            builder.insert_inst_no_result_with(|| EvmSetSelfDelegate::new(is, arg));
+        });
+        let inst = func
+            .layout
+            .iter_all_insts()
+            .find(|&inst| func.dfg.downcast::<&EvmSetSelfDelegate>(inst).is_some())
+            .unwrap();
+        let effects = effects_for_inst::<EvmSetSelfDelegate>(&func);
+        let summary = summary_for_inst::<EvmSetSelfDelegate>(&func);
+
+        assert!(func.dfg.is_terminator(inst));
+        assert!(func.dfg.is_exit(inst));
+        assert!(!func.dfg.is_return(inst));
+        assert!(effects.accesses.is_empty());
+        assert_eq!(
+            effects.other,
+            OtherEffects::OBSERVE | OtherEffects::MUTATE | OtherEffects::CONTROL
+        );
+        assert!(summary.may_mutate_state());
+        assert!(summary.may_transfer_control());
     }
 }

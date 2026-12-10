@@ -262,7 +262,7 @@ fn opcode_stack_summary(op: OpCode) -> StackSummary {
             min_before: 4,
             delta: -3,
         },
-        OpCode::SELFDESTRUCT => StackSummary {
+        OpCode::SELFDESTRUCT | OpCode::SETSELFDELEGATE => StackSummary {
             min_before: 1,
             delta: -1,
         },
@@ -377,6 +377,7 @@ pub(crate) fn is_non_fallthrough_terminal(op: OpCode) -> bool {
             | OpCode::STOP
             | OpCode::INVALID
             | OpCode::SELFDESTRUCT
+            | OpCode::SETSELFDELEGATE
             | OpCode::APPROVE
     )
 }

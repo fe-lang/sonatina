@@ -12,6 +12,7 @@ use sonatina_triple::{EvmVersion, OperatingSystem};
 
 const INSTRUCTIONS: &[(&str, &str)] = &[
     ("evm_approve", "evm_approve 0.i256 0.i256 3.i256;"),
+    ("evm_set_self_delegate", "evm_set_self_delegate 1.i256;"),
     (
         "evm_tx_param",
         "v0.i256 = evm_tx_param 0.i256;\n    evm_stop;",

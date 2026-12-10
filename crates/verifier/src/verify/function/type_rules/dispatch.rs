@@ -2423,6 +2423,7 @@ impl_evm_no_result_rule!(
     evm::EvmRevert,
     evm::EvmSelfDestruct,
     evm::EvmApprove,
+    evm::EvmSetSelfDelegate,
     evm::EvmFrameDataCopy,
 );
 

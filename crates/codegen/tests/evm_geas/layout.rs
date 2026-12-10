@@ -246,3 +246,86 @@ object @Contract {
     assert!(leaf.contains("#pragma target \"osaka\"\n\n;; function"));
     check_artifacts("nested embeds and data relocations", &artifacts);
 }
+
+fn check_extension_fixture(fixture: &str, source: &str, expected: &[(&str, &[u8], &str)]) {
+    let module = parse_module(source).expect("fixture parses").module;
+    for (name, _, _) in expected {
+        assert!(
+            module.funcs().into_iter().any(|func_ref| {
+                module.func_store.view(func_ref, |func| {
+                    func.layout.iter_all_insts().any(|inst| {
+                        func.dfg.inst(inst).as_text() == *name
+                            && func.dfg.may_transfer_control(inst)
+                    })
+                })
+            }),
+            "{fixture}: {name} must be recorded as able to halt"
+        );
+    }
+    let artifacts = EvmCompile::new(module)
+        .with_opt_level(OptLevel::O2)
+        .with_geas(true)
+        .compile()
+        .expect("fixture compiles");
+    let runtime = artifacts[0].sections.values().next().unwrap();
+    let listing = runtime.geas.as_ref().unwrap().to_string();
+    for (_, bytes, raw_line) in expected {
+        assert!(
+            runtime
+                .bytes
+                .windows(bytes.len())
+                .any(|window| window == *bytes),
+            "{fixture}: expected {bytes:02x?} in optimized output, got {:02x?}",
+            runtime.bytes
+        );
+        assert!(
+            listing.lines().any(|line| line.trim() == *raw_line),
+            "{fixture}: missing {raw_line:?}\n{listing}",
+        );
+    }
+    check_artifacts(fixture, &artifacts);
+}
+
+#[test]
+fn geas_set_self_delegate_terminates_preserving_writes_and_round_trips() {
+    let source = include_str!("set_self_delegate.sntn");
+    let module = parse_module(source).expect("fixture parses").module;
+    assert!(
+        module.funcs().into_iter().any(|func_ref| {
+            module.func_store.view(func_ref, |func| {
+                func.layout.iter_all_insts().any(|inst| {
+                    func.dfg.inst(inst).as_text() == "evm_set_self_delegate"
+                        && func.dfg.is_terminator(inst)
+                        && func.dfg.is_exit(inst)
+                        && func.dfg.inst_results(inst).is_empty()
+                })
+            })
+        }),
+        "evm_set_self_delegate must be a zero-result exit terminator"
+    );
+    check_extension_fixture(
+        "set_self_delegate.sntn",
+        source,
+        &[(
+            "evm_set_self_delegate",
+            &[0x61, 0x01, 0x00, 0xa7],
+            "#bytes 0xa7 ; SETSELFDELEGATE",
+        )],
+    );
+    let artifacts = EvmCompile::new(module)
+        .with_opt_level(OptLevel::O2)
+        .compile()
+        .expect("fixture compiles");
+    let runtime = artifacts[0].sections.values().next().unwrap();
+    assert!(
+        runtime.bytes.contains(&0x55),
+        "storage write before evm_set_self_delegate must be preserved: {:02x?}",
+        runtime.bytes
+    );
+    assert_eq!(
+        runtime.bytes.last(),
+        Some(&0xa7),
+        "nothing follows evm_set_self_delegate: {:02x?}",
+        runtime.bytes
+    );
+}

@@ -1,0 +1,11 @@
+target = "evm-ethereum-bogota"
+
+#! A storage write before evm_set_self_delegate commits with the call.
+# sameln: func public %storage_write_before_set_self_delegate_is_live() {
+# check:       evm_sstore 1.i256 5.i256;
+# nextln:      evm_set_self_delegate 256.i256;
+func public %storage_write_before_set_self_delegate_is_live() {
+    block0:
+        evm_sstore 1.i256 5.i256;
+        evm_set_self_delegate 256.i256;
+}
