@@ -431,6 +431,7 @@ fn gives_wider_word(kind: EvmInstKind<'_>, width: ScalarWidth) -> bool {
         | EvmInstKind::EvmRevertWord(_)
         | EvmInstKind::EvmSelfDestruct(_)
         | EvmInstKind::EvmApprove(_)
+        | EvmInstKind::EvmSetSelfDelegate(_)
         | EvmInstKind::EvmFrameDataCopy(_) => false,
     }
 }

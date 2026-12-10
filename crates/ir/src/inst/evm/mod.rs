@@ -648,3 +648,15 @@ pub struct EvmHasClaim {
     key: ValueId,
     msg: ValueId,
 }
+
+/// `SETSELFDELEGATE` (EIP-7851) schedules an ECDSA-disabled delegation to the
+/// low 160 bits of `delegate` for the current account and exits the current
+/// call frame cleanly with empty return data. Halts exceptionally in a static
+/// context, when `delegate` is zero, or when the current account's raw code is
+/// not an existing delegation indicator. Requires Bogota.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Inst)]
+#[inst(side_effect(crate::inst::SideEffect::Write))]
+#[inst(terminator)]
+pub struct EvmSetSelfDelegate {
+    delegate: ValueId,
+}

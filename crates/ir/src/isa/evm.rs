@@ -7,8 +7,8 @@ use crate::{
     AddressSpaceDesc, AddressSpaceId, AddressSpaceInfo, AddressSpaceKind, Inst, InstDowncast,
     InstSetBase, Type,
     inst::evm::{
-        EvmApprove, EvmFrameDataCopy, EvmFrameDataLoad, EvmFrameParam, EvmHasClaim, EvmTxParam,
-        inst_set::EvmInstSet, machine_inst_set::EvmMachineInstSet,
+        EvmApprove, EvmFrameDataCopy, EvmFrameDataLoad, EvmFrameParam, EvmHasClaim,
+        EvmSetSelfDelegate, EvmTxParam, inst_set::EvmInstSet, machine_inst_set::EvmMachineInstSet,
     },
     types::{CompoundType, TypeStore},
 };
@@ -17,8 +17,8 @@ pub mod terminal_payload;
 
 /// The earliest EVM fork whose target accepts `inst`.
 ///
-/// This is the one home of the fork requirement of an instruction. Only the
-/// instructions introduced by EIP-8141 (frame transactions) are classified, as
+/// This is the one home of the fork requirement of an instruction. Frame transaction
+/// opcodes and experimental instructions on this lineage are classified as
 /// `Bogota`. Older instructions are not retrofitted: they report `Frontier`, even
 /// those that a later fork introduced. EVM codegen enforces the requirement.
 /// The parser, printer and verifier do not depend on the fork.
@@ -28,7 +28,8 @@ pub fn min_evm_version(is: &dyn InstSetBase, inst: &dyn Inst) -> EvmVersion {
         || <&EvmFrameDataLoad as InstDowncast>::downcast(is, inst).is_some()
         || <&EvmFrameDataCopy as InstDowncast>::downcast(is, inst).is_some()
         || <&EvmFrameParam as InstDowncast>::downcast(is, inst).is_some()
-        || <&EvmHasClaim as InstDowncast>::downcast(is, inst).is_some();
+        || <&EvmHasClaim as InstDowncast>::downcast(is, inst).is_some()
+        || <&EvmSetSelfDelegate as InstDowncast>::downcast(is, inst).is_some();
     if is_bogota {
         EvmVersion::Bogota
     } else {

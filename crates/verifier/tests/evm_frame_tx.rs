@@ -58,3 +58,19 @@ fn operands_must_be_integral_or_pointer() {
         assert!(!report.is_ok(), "accepted: {body}");
     }
 }
+
+#[test]
+fn set_self_delegate_is_a_no_result_terminator() {
+    let ok = verify_full(&function("evm_set_self_delegate 1.i256;"));
+    assert!(ok.is_ok(), "rejected valid terminator:\n{ok}");
+
+    for body in [
+        "v0.i256 = evm_set_self_delegate 1.i256;",
+        "v0.i256 = evm_set_self_delegate 1.i256;\n evm_stop;",
+        "evm_set_self_delegate 1.i256;\n evm_stop;",
+        "evm_set_self_delegate zero.[i8; 2];",
+    ] {
+        let report = verify_full(&function(body));
+        assert!(!report.is_ok(), "accepted invalid form: {body}");
+    }
+}
