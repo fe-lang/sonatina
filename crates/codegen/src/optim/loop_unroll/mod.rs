@@ -49,6 +49,7 @@
 //! exits, multi-result induction variables, and nested loops up to hard caps.
 
 mod general;
+mod runs;
 #[cfg(test)]
 mod tests;
 
@@ -57,6 +58,7 @@ use sonatina_ir::{
     BlockId, ControlFlowGraph, Function, Immediate, InstId, ValueId,
     func_cursor::{CursorLocation, FuncCursor, InstInserter},
     inst::control_flow::{Br, Jump},
+    module::FuncHints,
 };
 
 use super::{
@@ -65,10 +67,12 @@ use super::{
 };
 use crate::cfg_edit::{clone_inst_before, iter_phis_in_block};
 
-pub use general::{
-    GeneralPlan, GeneralUnrollError, MAX_GENERAL_FUNC_INSTS, MAX_GENERAL_TRIPS,
-    MAX_GENERAL_UNROLLED_INSTS, plan_general, unroll_general,
-};
+#[cfg(test)]
+pub(crate) use general::{GeneralUnrollError, plan_general, unroll_general};
+pub(crate) use general::{MAX_GENERAL_FUNC_INSTS, MAX_GENERAL_TRIPS, MAX_GENERAL_UNROLLED_INSTS};
+#[cfg(test)]
+pub(crate) use runs::estimate_loop_unroll_costs;
+pub(crate) use runs::run_loop_unroll_for_runs;
 
 /// The most iterations unrolled.
 const MAX_TRIPS: usize = 16;
@@ -85,16 +89,37 @@ pub struct LoopUnroll {
     /// Whether to unroll only the loops that unrolling makes no larger, as
     /// size pipelines do.
     small: bool,
+    /// Expected-runs EVM cost-model configuration `(runs, max_func_bytes)`.
+    runs_budget: Option<(u64, usize)>,
 }
 
 impl LoopUnroll {
     /// Unrolls only the loops whose copies, once their constants fold, take
     /// no more instructions than the loop.
     pub fn small() -> Self {
-        Self { small: true }
+        Self {
+            small: true,
+            runs_budget: None,
+        }
+    }
+
+    /// Unrolls loops in a single function using the EVM expected-runs cost
+    /// model (`gas_saved * runs > 200 * bytes_added`) subject to
+    /// `budget_bytes`.
+    pub fn for_runs(runs: u64, budget_bytes: usize) -> Self {
+        Self {
+            small: false,
+            runs_budget: Some((runs, budget_bytes)),
+        }
     }
 
     pub fn run(&mut self, func: &mut Function) -> bool {
+        if let Some((runs, budget_bytes)) = self.runs_budget {
+            if func.layout.entry_block().is_none() {
+                return false;
+            }
+            return runs::run_single_func_for_runs(func, FuncHints::empty(), runs, budget_bytes);
+        }
         let mut cfg = ControlFlowGraph::new();
         cfg.compute(func);
         let blocks: Vec<_> = func.layout.iter_block().collect();

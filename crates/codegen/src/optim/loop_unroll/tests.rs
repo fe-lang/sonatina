@@ -1,12 +1,18 @@
 use sonatina_interpreter::Machine;
 use sonatina_ir::{
-    ControlFlowGraph, Function, Immediate, Module, Type, interpret::EvalValue, module::FuncRef,
+    ControlFlowGraph, Function, Immediate, Module, Type,
+    interpret::EvalValue,
+    module::{FuncHints, FuncRef},
 };
 use sonatina_parser::parse_module;
 use sonatina_verifier::{VerificationLevel, VerifierConfig, verify_module_or_panic};
 
 use super::{general::func_emitted_inst_size, *};
-use crate::{domtree::DomTree, loop_analysis::LoopTree};
+use crate::{
+    domtree::DomTree,
+    loop_analysis::LoopTree,
+    optim::evm_cost::{FREQ_SCALE, breakeven_runs},
+};
 
 fn parse(src: &str) -> Module {
     parse_module(src)
@@ -1230,4 +1236,478 @@ return v1;
         );
     });
     assert_eq!(count_loops(&module, f), 1);
+}
+
+fn eval_i64(module: Module, name: &str, args: &[i64]) -> i64 {
+    let func_ref = find_func(&module, name);
+    let mut machine = Machine::new(module);
+    let eval_args = args
+        .iter()
+        .map(|&v| EvalValue::Imm(Immediate::I64(v)))
+        .collect();
+    match machine.run(func_ref, eval_args) {
+        EvalValue::Imm(Immediate::I64(v)) => v,
+        other => panic!("expected i64 result from %{name}, got {other:?}"),
+    }
+}
+
+fn build_body_loop(trips: usize, extra_ops: usize) -> String {
+    let mut body = String::new();
+    let mut prev = "v2".to_string();
+    for idx in 0..extra_ops {
+        let next = format!("v{}", 100 + idx);
+        let k = (idx % 7) + 3;
+        body.push_str(&format!("    {next}.i256 = mul {prev} {k}.i256;\n"));
+        prev = next;
+    }
+    format!(
+        r#"
+target = "evm-ethereum-osaka"
+
+func public %loop_fn(v0.i256) -> i256 {{
+block0:
+    jump block1;
+
+block1:
+    v1.i256 = phi (0.i256 block0) (v4 block1);
+    v2.i256 = phi (v0 block0) (v3 block1);
+{body}    v3.i256 = add {prev} v1;
+    v4.i256 = add v1 1.i256;
+    v5.i1 = lt v4 {trips}.i256;
+    br v5 block1 block2;
+
+block2:
+    return v3;
+}}
+"#
+    )
+}
+
+#[test]
+fn optimize_runs_threshold_moves_as_model_predicts() {
+    let small_src = build_body_loop(8, 2);
+    let large_src = build_body_loop(8, 12);
+
+    let inspect = |src: &str| {
+        let m = parse(src);
+        let f = find_func(&m, "loop_fn");
+        let costs = m.func_store.view(f, |func| {
+            estimate_loop_unroll_costs(func, FuncHints::empty())
+        });
+        assert_eq!(costs.len(), 1);
+        costs[0].1
+    };
+
+    let small_est = inspect(&small_src);
+    let large_est = inspect(&large_src);
+    let small_be = breakeven_runs(small_est.gas_saved_total, small_est.bytes_added)
+        .expect("small loop should have a finite breakeven");
+    let large_be = breakeven_runs(large_est.gas_saved_total, large_est.bytes_added)
+        .expect("large loop should have a finite breakeven");
+
+    assert!(
+        large_est.bytes_added > small_est.bytes_added,
+        "larger body must add more bytes: small={small_est:?}, large={large_est:?}"
+    );
+    assert!(
+        large_be > small_be && small_be > 1,
+        "larger body must move breakeven threshold upward: small_be={small_be}, large_be={large_be}"
+    );
+
+    let run_at = |src: &str, runs: u64| -> usize {
+        let m = parse(src);
+        let f = find_func(&m, "loop_fn");
+        m.func_store.modify(f, |func| {
+            LoopUnroll::for_runs(runs, crate::optim::INITIAL_RUNTIME_BUDGET).run(func);
+        });
+        verify_module_or_panic(&m, &VerifierConfig::for_level(VerificationLevel::Full));
+        count_loops(&m, f)
+    };
+
+    // Just below breakeven: stays rolled; at breakeven: unrolls.
+    assert_eq!(run_at(&small_src, small_be - 1), 1);
+    assert_eq!(run_at(&small_src, small_be), 0);
+
+    assert_eq!(run_at(&large_src, large_be - 1), 1);
+    assert_eq!(run_at(&large_src, large_be), 0);
+
+    // At an intermediate runs value between the two thresholds, only the
+    // smaller-body loop unrolls.
+    assert_eq!(run_at(&small_src, small_be), 0);
+    assert_eq!(run_at(&large_src, small_be), 1);
+}
+
+#[test]
+fn optimize_runs_nested_frequency_lowers_inner_threshold() {
+    let nested_src = r#"
+target = "evm-ethereum-osaka"
+
+func public %nested(v0.i256) -> i256 {
+block0:
+    jump block1;
+
+block1:
+    v1.i256 = phi (0.i256 block0) (v9 block3);
+    v2.i256 = phi (v0 block0) (v8 block3);
+    jump block2;
+
+block2:
+    v3.i256 = phi (0.i256 block1) (v7 block2);
+    v4.i256 = phi (v2 block1) (v8 block2);
+    v5.i256 = mul v4 3.i256;
+    v6.i256 = xor v5 7.i256;
+    v8.i256 = add v6 v3;
+    v7.i256 = add v3 1.i256;
+    v10.i1 = lt v7 8.i256;
+    br v10 block2 block3;
+
+block3:
+    v9.i256 = add v1 1.i256;
+    v11.i1 = lt v9 16.i256;
+    br v11 block1 block4;
+
+block4:
+    return v8;
+}
+"#;
+    let standalone_src = r#"
+target = "evm-ethereum-osaka"
+
+func public %standalone(v0.i256) -> i256 {
+block0:
+    jump block2;
+
+block2:
+    v3.i256 = phi (0.i256 block0) (v7 block2);
+    v4.i256 = phi (v0 block0) (v8 block2);
+    v5.i256 = mul v4 3.i256;
+    v6.i256 = xor v5 7.i256;
+    v8.i256 = add v6 v3;
+    v7.i256 = add v3 1.i256;
+    v10.i1 = lt v7 8.i256;
+    br v10 block2 block4;
+
+block4:
+    return v8;
+}
+"#;
+    let nested = parse(nested_src);
+    let standalone = parse(standalone_src);
+    let f_nested = find_func(&nested, "nested");
+    let f_standalone = find_func(&standalone, "standalone");
+
+    let nested_costs = nested.func_store.view(f_nested, |func| {
+        estimate_loop_unroll_costs(func, FuncHints::empty())
+    });
+    let standalone_costs = standalone.func_store.view(f_standalone, |func| {
+        estimate_loop_unroll_costs(func, FuncHints::empty())
+    });
+
+    let inner_est = nested_costs
+        .iter()
+        .find(|(b, _)| *b == BlockId(2))
+        .expect("inner loop estimate")
+        .1;
+    let solo_est = standalone_costs[0].1;
+
+    assert_eq!(inner_est.freq_x1024, 16 * FREQ_SCALE);
+    assert_eq!(solo_est.freq_x1024, FREQ_SCALE);
+    assert_eq!(inner_est.gas_saved_total, 16 * solo_est.gas_saved_total);
+
+    let inner_be = breakeven_runs(inner_est.gas_saved_total, inner_est.bytes_added).unwrap();
+    let solo_be = breakeven_runs(solo_est.gas_saved_total, solo_est.bytes_added).unwrap();
+    assert!(
+        inner_be < solo_be,
+        "inner loop in 16-trip outer loop must unroll earlier: inner_be={inner_be}, solo_be={solo_be}"
+    );
+
+    // At inner_be (well below solo_be): inner unrolls, outer stays rolled, standalone stays rolled.
+    nested.func_store.modify(f_nested, |func| {
+        LoopUnroll::for_runs(inner_be, crate::optim::INITIAL_RUNTIME_BUDGET).run(func);
+    });
+    standalone.func_store.modify(f_standalone, |func| {
+        LoopUnroll::for_runs(inner_be, crate::optim::INITIAL_RUNTIME_BUDGET).run(func);
+    });
+    assert_eq!(
+        count_loops(&nested, f_nested),
+        1,
+        "inner unrolled, outer rolled"
+    );
+    assert_eq!(
+        count_loops(&standalone, f_standalone),
+        1,
+        "standalone stays rolled"
+    );
+}
+
+#[test]
+fn optimize_runs_respects_cold_paths_and_cold_func_hint() {
+    // 1. Revert-only loop has freq == 0 and stays rolled even at runs = 10^9,
+    //    while normal-path loop unrolls at high runs.
+    let src = r#"
+target = "evm-ethereum-osaka"
+
+func public %hot_and_revert(v0.i1, v1.i256) -> i256 {
+block0:
+    br v0 block1 block4;
+
+block1:
+    v2.i256 = phi (0.i256 block0) (v5 block1);
+    v3.i256 = phi (v1 block0) (v4 block1);
+    v10.i256 = mul v3 3.i256;
+    v11.i256 = mul v10 5.i256;
+    v12.i256 = mul v11 7.i256;
+    v4.i256 = add v12 v2;
+    v5.i256 = add v2 1.i256;
+    v6.i1 = lt v5 6.i256;
+    br v6 block1 block3;
+
+block3:
+    return v4;
+
+block4:
+    jump block5;
+
+block5:
+    v30.i256 = phi (0.i256 block4) (v32 block5);
+    v31.i256 = phi (v1 block4) (v33 block5);
+    v33.i256 = mul v31 3.i256;
+    mstore 0.i256 v33 i256;
+    v32.i256 = add v30 1.i256;
+    v34.i1 = lt v32 8.i256;
+    br v34 block5 block6;
+
+block6:
+    evm_revert 0.i256 32.i256;
+}
+"#;
+    let m = parse(src);
+    let f = find_func(&m, "hot_and_revert");
+    let costs = m.func_store.view(f, |func| {
+        estimate_loop_unroll_costs(func, FuncHints::empty())
+    });
+    let revert_est = costs
+        .iter()
+        .find(|(b, _)| *b == BlockId(5))
+        .expect("revert loop estimate")
+        .1;
+    assert_eq!(revert_est.freq_x1024, 0);
+    assert_eq!(revert_est.gas_saved_total, 0);
+
+    // At runs = 10^9: normal-path loop (block1) unrolls, revert-only loop (block5) stays rolled.
+    let high = parse(src);
+    let f_high = find_func(&high, "hot_and_revert");
+    high.func_store.modify(f_high, |func| {
+        LoopUnroll::for_runs(1_000_000_000, crate::optim::INITIAL_RUNTIME_BUDGET).run(func);
+    });
+    verify_module_or_panic(&high, &VerifierConfig::for_level(VerificationLevel::Full));
+    assert_eq!(count_loops(&high, f_high), 1);
+
+    // 2. FuncHints::COLD scales frequency down by 1/16, raising breakeven runs ~16x.
+    let cold_src = build_body_loop(8, 3);
+    let m_cold = parse(&cold_src);
+    let f_cold = find_func(&m_cold, "loop_fn");
+    let normal_est = m_cold.func_store.view(f_cold, |func| {
+        estimate_loop_unroll_costs(func, FuncHints::empty())
+    })[0]
+        .1;
+    let cold_est = m_cold.func_store.view(f_cold, |func| {
+        estimate_loop_unroll_costs(func, FuncHints::COLD)
+    })[0]
+        .1;
+    assert_eq!(cold_est.freq_x1024, normal_est.freq_x1024 / 16);
+    let normal_be = breakeven_runs(normal_est.gas_saved_total, normal_est.bytes_added).unwrap();
+    let cold_be = breakeven_runs(cold_est.gas_saved_total, cold_est.bytes_added).unwrap();
+    assert!(
+        cold_be >= normal_be * 10,
+        "cold function must require much higher runs: normal_be={normal_be}, cold_be={cold_be}"
+    );
+}
+
+#[test]
+fn exec_optimize_runs_diamond_loop_preserves_semantics() {
+    let src = r#"
+target = "evm-ethereum-osaka"
+
+func public %diamond_runs(v0.i64, v1.i64) -> i64 {
+block0:
+    jump block1;
+
+block1:
+    v2.i64 = phi (0.i64 block0) (v10 block5);
+    v3.i64 = phi (v1 block0) (v9 block5);
+    v4.i64 = and v2 1.i64;
+    v5.i1 = is_zero v4;
+    br v5 block2 block3;
+
+block2:
+    v6.i64 = add v3 v0;
+    v7.i64 = mul v6 3.i64;
+    jump block4;
+
+block3:
+    v8.i64 = xor v3 v2;
+    jump block4;
+
+block4:
+    v9.i64 = phi (v7 block2) (v8 block3);
+    jump block5;
+
+block5:
+    v10.i64 = add v2 1.i64;
+    v11.i1 = lt v10 10.i64;
+    br v11 block1 block6;
+
+block6:
+    return v9;
+}
+"#;
+    let rolled = parse(src);
+    let unrolled = parse(src);
+    let f_rolled = find_func(&rolled, "diamond_runs");
+    let f_unrolled = find_func(&unrolled, "diamond_runs");
+
+    rolled.func_store.modify(f_rolled, |func| {
+        LoopUnroll::for_runs(1, crate::optim::INITIAL_RUNTIME_BUDGET).run(func);
+    });
+    unrolled.func_store.modify(f_unrolled, |func| {
+        LoopUnroll::for_runs(10_000, crate::optim::INITIAL_RUNTIME_BUDGET).run(func);
+    });
+    verify_module_or_panic(&rolled, &VerifierConfig::for_level(VerificationLevel::Full));
+    verify_module_or_panic(
+        &unrolled,
+        &VerifierConfig::for_level(VerificationLevel::Full),
+    );
+
+    assert_eq!(
+        count_loops(&rolled, f_rolled),
+        1,
+        "runs=1 keeps loop rolled"
+    );
+    assert_eq!(
+        count_loops(&unrolled, f_unrolled),
+        0,
+        "runs=10_000 unrolls loop"
+    );
+
+    for &(a, b) in &[(0, 0), (1, 5), (7, 13), (-3, 42), (100, -17)] {
+        let expected = eval_i64(parse(src), "diamond_runs", &[a, b]);
+        let got_rolled = eval_i64(
+            rolled.clone_for_funcs(&rolled.funcs()),
+            "diamond_runs",
+            &[a, b],
+        );
+        let got_unrolled = eval_i64(
+            unrolled.clone_for_funcs(&unrolled.funcs()),
+            "diamond_runs",
+            &[a, b],
+        );
+        assert_eq!(got_rolled, expected, "rolled mismatch on ({a}, {b})");
+        assert_eq!(got_unrolled, expected, "unrolled mismatch on ({a}, {b})");
+    }
+}
+
+#[test]
+fn dynamic_counted_loop_exits_early_before_size_cap() {
+    // Standard dynamic loop `for i in 0..n` with a 20-inst body: simulating all
+    // 257 iterations would exceed MAX_GENERAL_UNROLLED_INSTS (1024) and return
+    // SizeExceedsCap; early dynamic probing must reject with NonConstantTripCount.
+    let mut body = String::new();
+    let mut prev = "v2".to_string();
+    for idx in 0..20 {
+        let next = format!("v{}", 100 + idx);
+        let k = idx + 3;
+        body.push_str(&format!("    {next}.i256 = mul {prev} {k}.i256;\n"));
+        prev = next;
+    }
+    let src = format!(
+        r#"
+target = "evm-ethereum-osaka"
+
+func public %dyn_loop(v0.i256) -> i256 {{
+block0:
+    jump block1;
+block1:
+    v1.i256 = phi (0.i256 block0) (v3 block1);
+    v2.i256 = phi (1.i256 block0) ({prev} block1);
+{body}    v3.i256 = add v1 1.i256;
+    v4.i1 = lt v3 v0;
+    br v4 block1 block2;
+block2:
+    return {prev};
+}}
+"#
+    );
+    let module = parse(&src);
+    assert_eq!(
+        plan_first_loop(
+            &module,
+            "dyn_loop",
+            MAX_GENERAL_TRIPS,
+            MAX_GENERAL_UNROLLED_INSTS,
+            MAX_GENERAL_FUNC_INSTS,
+        ),
+        Err(GeneralUnrollError::NonConstantTripCount)
+    );
+}
+
+#[test]
+fn constant_internal_branch_before_constant_exit_still_unrolls() {
+    // Runs 12 iterations where iterations 0..10 take an internal constant branch
+    // before exiting at iteration 12; must not be rejected by dynamic probing.
+    let src = r#"
+target = "evm-ethereum-osaka"
+
+func public %phased(v0.i64) -> i64 {
+block0:
+    jump block1;
+block1:
+    v1.i64 = phi (0.i64 block0) (v7 block4);
+    v2.i64 = phi (v0 block0) (v6 block4);
+    v3.i1 = lt v1 10.i64;
+    br v3 block2 block3;
+block2:
+    v4.i64 = add v2 1.i64;
+    jump block4;
+block3:
+    v5.i64 = add v2 10.i64;
+    jump block4;
+block4:
+    v6.i64 = phi (v4 block2) (v5 block3);
+    v7.i64 = add v1 1.i64;
+    v8.i1 = lt v7 12.i64;
+    br v8 block1 block5;
+block5:
+    return v6;
+}
+"#;
+    let module = parse(src);
+    let expected = eval_i64(parse(src), "phased", &[5]);
+    let f = find_func(&module, "phased");
+    let unrolled = module.func_store.modify(f, |func| {
+        let mut cfg = ControlFlowGraph::new();
+        let mut domtree = DomTree::new();
+        let mut lpt = LoopTree::new();
+        cfg.compute(func);
+        domtree.compute(&cfg);
+        lpt.compute(&cfg, &domtree);
+        let lp = lpt.loops().next().unwrap();
+        let plan = plan_general(
+            func,
+            &cfg,
+            &domtree,
+            &lpt,
+            lp,
+            MAX_GENERAL_TRIPS,
+            MAX_GENERAL_UNROLLED_INSTS,
+            MAX_GENERAL_FUNC_INSTS,
+        )
+        .expect("phased loop should plan");
+        unroll_general(func, &plan);
+        true
+    });
+    assert!(unrolled);
+    verify_module_or_panic(&module, &VerifierConfig::for_level(VerificationLevel::Full));
+    assert_eq!(count_loops(&module, f), 0);
+    assert_eq!(eval_i64(module, "phased", &[5]), expected);
 }

@@ -15,6 +15,7 @@ pub mod dead_arg;
 pub mod dead_func;
 mod dead_malloc;
 pub mod dead_ret;
+pub(crate) mod evm_cost;
 pub mod forwarded_ret;
 pub mod gvn;
 pub mod hoist_insert_chains;
@@ -42,6 +43,7 @@ pub(crate) mod steps;
 pub mod switch_formation;
 pub(crate) mod uniform_const_arg;
 
+pub(crate) use evm_cost::{EIP170_RUNTIME_LIMIT, INITIAL_RUNTIME_BUDGET};
 pub use pipeline::{Pass, Pipeline, Step};
 use sonatina_ir::{
     Function, InstId,

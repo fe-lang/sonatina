@@ -182,6 +182,10 @@ pub struct InlinerConfig {
     /// limit and the growth budgets still bound the copies.
     pub loop_calls_skip_multi_use_penalty: bool,
     pub loop_penalty: i32,
+    /// Waive `loop_penalty` for small private callees when a call site passes
+    /// known immediate arguments used by the callee, while still enforcing
+    /// size, depth, and growth budgets.
+    pub specialize_const_loop_callees: bool,
     pub scalarization_bonus_cap: i32,
     pub scalarization_helper_cluster_bonus: i32,
 }
@@ -229,6 +233,7 @@ impl Default for InlinerConfig {
             multi_use_excess_inst_penalty: 1,
             loop_calls_skip_multi_use_penalty: false,
             loop_penalty: 20,
+            specialize_const_loop_callees: false,
             scalarization_bonus_cap: 10,
             scalarization_helper_cluster_bonus: 4,
         }

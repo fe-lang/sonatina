@@ -301,7 +301,13 @@ pub(super) fn decide_inline(
                 .is_leaf(&module.ctx, request.callee_ref)
         });
 
-    let threshold = if summary.has_loop || summary.calls > 0 {
+    let known_arg_bonus = compute_callsite_known_arg_bonus(module, callee, request, config);
+    let waive_loop_penalty = config.specialize_const_loop_callees
+        && summary.has_loop
+        && module.ctx.func_linkage(request.callee_ref) == Linkage::Private
+        && known_arg_bonus > 0;
+
+    let threshold = if (summary.has_loop && !waive_loop_penalty) || summary.calls > 0 {
         config.inline_threshold_cold
     } else {
         config.inline_threshold
@@ -310,7 +316,7 @@ pub(super) fn decide_inline(
     let mut score = summary.base_cost - request.reconstruction_insts as i32;
     score += summary.phis as i32;
     score += summary.returns.saturating_sub(1) as i32;
-    if summary.has_loop {
+    if summary.has_loop && !waive_loop_penalty {
         score += config.loop_penalty;
     }
     if request.callee_call_count == 1 {
@@ -331,7 +337,7 @@ pub(super) fn decide_inline(
     }
     // Known actual arguments can expose constant branches, allocation sizes, and
     // return fields once the callee body is in the caller.
-    score -= compute_callsite_known_arg_bonus(module, callee, request, config);
+    score -= known_arg_bonus;
     if request.callee_call_count > 1 && summary.blocks > 1 {
         score += summary.blocks.saturating_sub(1) as i32 * config.duplicated_block_penalty;
     }
