@@ -2749,6 +2749,7 @@ dependencies = [
  "rpds",
  "rustc-hash",
  "smallvec",
+ "sonatina-interpreter",
  "sonatina-ir",
  "sonatina-macros",
  "sonatina-parser",

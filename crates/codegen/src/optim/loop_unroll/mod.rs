@@ -42,6 +42,15 @@
 //! A size pipeline unrolls a loop only when its copies, but the instructions
 //! and branches that fold to constants in them, take no more instructions
 //! than the loop with its phis and terminators.
+//!
+//! The `general` submodule additionally provides a generalized single-entry
+//! natural-loop simulator and SSA-preserving cloner (`plan_general` /
+//! `unroll_general`) that supports arbitrary internal control flow, early
+//! exits, multi-result induction variables, and nested loops up to hard caps.
+
+mod general;
+#[cfg(test)]
+mod tests;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use sonatina_ir::{
@@ -55,6 +64,11 @@ use super::{
     simplify_expr::{ConstantFacts, ExprFactProvider, SimplifiedResult, simplify_inst_with_facts},
 };
 use crate::cfg_edit::{clone_inst_before, iter_phis_in_block};
+
+pub use general::{
+    GeneralPlan, GeneralUnrollError, MAX_GENERAL_FUNC_INSTS, MAX_GENERAL_TRIPS,
+    MAX_GENERAL_UNROLLED_INSTS, plan_general, unroll_general,
+};
 
 /// The most iterations unrolled.
 const MAX_TRIPS: usize = 16;
