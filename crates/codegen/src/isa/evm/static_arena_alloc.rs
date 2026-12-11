@@ -1427,4 +1427,75 @@ block0:
             .collect();
         assert!(!regions[0].overlaps(regions[1]), "{regions:?}");
     }
+
+    #[test]
+    fn pointer_free_partial_mcopy_does_not_extend_earlier_code_load_allocas() {
+        let (parsed, func_ref, _, stack) = analyze_function(
+            r#"
+target = "evm-ethereum-osaka"
+
+func private %init() {
+block0:
+    v0.i256 = evm_code_size;
+    v1.*i256 = alloca i256;
+    evm_code_copy v1 0.i256 32.i256;
+    v2.i256 = mload v1 i256;
+    v3.*i256 = alloca i256;
+    evm_code_copy v3 32.i256 32.i256;
+    v4.i256 = mload v3 i256;
+    v5.*i8 = evm_malloc 64.i256;
+    v6.i256 = ptr_to_int v5 i256;
+    memzero v6 64.i256;
+    mstore v6 v2 i256;
+    v7.i256 = add v6 32.i256;
+    mstore v7 v4 i256;
+    mstore 0.i256 v6 i256;
+    v8.i256 = add v0 64.i256;
+    v9.*i8 = evm_malloc v8;
+    v10.i256 = ptr_to_int v9 i256;
+    evm_code_copy v10 0.i256 v0;
+    v11.i256 = add v10 v0;
+    evm_mcopy v11 v6 64.i256;
+    evm_return v10 v8;
+}
+"#,
+            "init",
+            16,
+        );
+        let objs: Vec<_> = ["v1", "v3"]
+            .into_iter()
+            .map(|name| {
+                let value = parsed.debug.value(func_ref, name).expect("alloca exists");
+                let inst = parsed.module.func_store.view(func_ref, |function| {
+                    function
+                        .dfg
+                        .value_inst(value)
+                        .expect("alloca has a definition")
+                });
+                stack.alloca_ids[&inst]
+            })
+            .collect();
+        assert!(
+            !stack.region(objs[0]).overlaps(stack.region(objs[1])),
+            "disjoint code-load allocas should not overlap: {:?} vs {:?}",
+            stack.region(objs[0]),
+            stack.region(objs[1])
+        );
+        for &obj in &objs {
+            assert!(
+                !stack.obj_facts[&obj].must_stable,
+                "pointer-free partial mcopy must not mark code-load alloca must_stable"
+            );
+        }
+        let placement = crate::isa::evm::placement_search::solve_func_placement(
+            &stack,
+            &stack.obj_facts,
+            false,
+            &crate::isa::evm::placement_search::ArenaCostModel::default(),
+        );
+        assert_eq!(placement.scratch_words, 1);
+        assert_eq!(placement.stable_words, 0);
+        assert_eq!(placement.scratch_offsets.get(&objs[0]), Some(&0));
+        assert_eq!(placement.scratch_offsets.get(&objs[1]), Some(&0));
+    }
 }

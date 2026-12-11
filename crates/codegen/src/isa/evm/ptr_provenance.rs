@@ -177,6 +177,12 @@ impl Provenance {
         self.bases.is_empty() && self.arg_memory.is_empty() && !self.is_unknown_ptr()
     }
 
+    /// Whether the value may carry a linear-memory pointer, including through a
+    /// symbolic `i256` formal argument whose caller may pass a pointer.
+    fn may_hold_pointer(&self) -> bool {
+        !self.is_empty() || !self.forwarded_args.is_empty()
+    }
+
     pub(crate) fn has_no_known_bases(&self) -> bool {
         self.bases.is_empty()
     }
@@ -487,18 +493,58 @@ fn untracked_pointer(untracked: UntrackedMemory) -> Option<Provenance> {
 
 /// Calldata and code are fixed before the frame allocates anything, so, like
 /// `evm_calldata_load`, a copy of either holds no pointer to the frame's memory.
-fn unmodeled_write(data: &EvmInstKind, untracked: UntrackedMemory) -> Option<UnmodeledWrite> {
+///
+/// Called after `memory_store` and `EvmMcopy` transfer in the fixpoint loop, so
+/// `load_memory` on `dst` already includes tracked pointers written by those
+/// transfers; checking `mstore8`'s value and `mcopy`'s source explicitly keeps
+/// this helper self-contained.
+fn unmodeled_write(data: &EvmInstKind, info: &ProvenanceInfo) -> Option<UnmodeledWrite> {
     let write = |addr, untracked| match untracked_pointer(untracked) {
         Some(pointer) => UnmodeledWrite::MayFormPointer(addr, pointer),
         None => UnmodeledWrite::PointerFree(addr),
     };
-    // Partial writes can assemble any pointer from fragments of stored ones.
-    let fragments = |addr| write(addr, UntrackedMemory::MayHoldPointers);
-    let external = |addr| write(addr, untracked);
+    // Partial writes can assemble any pointer from fragments of stored ones,
+    // but only when the destination or source may hold a pointer. Every
+    // condition here is monotone in the provenance lattice.
+    let fragments = |addr, may_hold_pointer| {
+        if may_hold_pointer {
+            UnmodeledWrite::MayFormPointer(
+                addr,
+                Provenance {
+                    unknown_non_arg: true,
+                    raw: true,
+                    ..Provenance::default()
+                },
+            )
+        } else {
+            UnmodeledWrite::PointerFree(addr)
+        }
+    };
+    let dest_may_hold_pointer = |dst| info.load_memory(&info.value[dst]).may_hold_pointer();
+    let external = |addr| write(addr, info.untracked_memory);
     match data {
-        EvmInstKind::EvmMstore8(mstore8) => Some(fragments(*mstore8.addr())),
-        EvmInstKind::EvmMcopy(mcopy) => Some(fragments(*mcopy.dest())),
-        EvmInstKind::Memzero(memzero) => Some(fragments(*memzero.dest())),
+        EvmInstKind::EvmMstore8(mstore8) => {
+            let dst = *mstore8.addr();
+            let may_hold_pointer =
+                dest_may_hold_pointer(dst) || info.value[*mstore8.val()].may_hold_pointer();
+            Some(fragments(dst, may_hold_pointer))
+        }
+        EvmInstKind::EvmMcopy(mcopy) => {
+            let dst = *mcopy.dest();
+            let src_prov = &info.value[*mcopy.addr()];
+            // A raw source address (e.g. a literal or merged integer address)
+            // can read from untracked memory; keep this monotone via `raw`.
+            let src_raw_untracked =
+                src_prov.may_be_raw() && info.untracked_memory != UntrackedMemory::PointerFree;
+            let may_hold_pointer = dest_may_hold_pointer(dst)
+                || info.load_memory(src_prov).may_hold_pointer()
+                || src_raw_untracked;
+            Some(fragments(dst, may_hold_pointer))
+        }
+        EvmInstKind::Memzero(memzero) => {
+            let dst = *memzero.dest();
+            Some(fragments(dst, dest_may_hold_pointer(dst)))
+        }
         EvmInstKind::EvmCalldataCopy(copy) => Some(UnmodeledWrite::PointerFree(*copy.dst_addr())),
         EvmInstKind::EvmCodeCopy(copy) => Some(UnmodeledWrite::PointerFree(*copy.dst_addr())),
         EvmInstKind::EvmExtCodeCopy(copy) => Some(external(*copy.dst_addr())),
@@ -1221,8 +1267,9 @@ pub(crate) fn compute_provenance(
                     };
                     changed |= info.store_memory(&dest, &zeros);
                 }
-                match unmodeled_write(&data, info.untracked_memory).filter(|_| !complete_write) {
-                    Some(UnmodeledWrite::MayFormPointer(dst, pointer)) => {
+                match unmodeled_write(&data, &info).filter(|_| !complete_write) {
+                    Some(UnmodeledWrite::MayFormPointer(dst, mut pointer)) => {
+                        pointer.imprecise = true;
                         let dest = info.value[dst].clone();
                         changed |= info.store_memory(&dest, &pointer);
                     }
@@ -2598,6 +2645,209 @@ block3:
         );
         assert!(provenance.may_be_raw(), "{provenance:?}");
         assert!(!provenance.names_allocation(|_| false), "{provenance:?}");
+    }
+
+    #[test]
+    fn partial_writes_on_pointer_free_memory_do_not_invent_unknowns() {
+        for write in [
+            "memzero v1 1.i256;",
+            "memzero v1 v0;",
+            "evm_mstore8 v1 1.i8;",
+            "evm_mcopy v1 v2 31.i256;",
+            "evm_mcopy v1 v2 v0;",
+            "v6.i256 = ptr_to_int v1 i256;\n    v7.i256 = add v6 v0;\n    evm_mcopy v7 v2 32.i256;",
+        ] {
+            let source = format!(
+                r#"
+target = "evm-ethereum-osaka"
+func public %f() -> i256 {{
+block0:
+    v0.i256 = evm_code_size;
+    v1.*i8 = evm_malloc v0;
+    v2.*i256 = evm_malloc 32.i256;
+    evm_code_copy v1 0.i256 v0;
+    mstore v2 7.i256 i256;
+    v3.i256 = ptr_to_int v2 i256;
+    mstore 0.i256 v3 i256;
+    {write}
+    v4.i256 = mload v1 i256;
+    return v4;
+}}
+"#
+            );
+            let provenance = ret_provenance(&source, "f");
+            assert!(
+                provenance.is_empty(),
+                "pointer-free partial write must not invent unknown provenance ({write}): {provenance:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn partial_writes_with_forwarded_i256_arg_stay_conservative() {
+        for write in [
+            "mstore v1 v0 i256;\n    memzero v1 1.i256;",
+            "mstore v1 v0 i256;\n    evm_mstore8 v1 1.i8;",
+            "mstore v2 v0 i256;\n    evm_mcopy v1 v2 16.i256;",
+            "evm_mstore8 v1 v0;",
+            "v4.i256 = ptr_to_int v1 i256;\n    v5.i256 = add v4 v0;\n    evm_mcopy v5 v2 16.i256;",
+        ] {
+            let source = format!(
+                r#"
+target = "evm-ethereum-osaka"
+func public %f(v0.i256) -> i256 {{
+block0:
+    v1.*i256 = evm_malloc 32.i256;
+    v2.*i256 = evm_malloc 32.i256;
+    {write}
+    v3.i256 = mload v1 i256;
+    return v3;
+}}
+"#
+            );
+            let provenance = ret_provenance(&source, "f");
+            assert!(
+                provenance.is_unknown_ptr(),
+                "partial write touching forwarded i256 arg must stay unknown ({write}): {provenance:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mcopy_from_raw_address_checks_untracked_memory() {
+        for (exposure, unknown) in [
+            ("", false),
+            (
+                "v0.*i256 = evm_malloc 32.i256;\n    v4.i256 = ptr_to_int v0 i256;\n    mstore 0.i256 v4 i256;",
+                true,
+            ),
+        ] {
+            let source = format!(
+                r#"
+target = "evm-ethereum-osaka"
+func public %f() -> i256 {{
+block0:
+    {exposure}
+    v1.*i256 = evm_malloc 32.i256;
+    evm_mcopy v1 0.i256 32.i256;
+    v2.i256 = mload v1 i256;
+    return v2;
+}}
+"#
+            );
+            let provenance = ret_provenance(&source, "f");
+            assert_eq!(
+                provenance.is_unknown_ptr(),
+                unknown,
+                "{exposure}: {provenance:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn partial_write_before_later_pointer_store_upgrades_in_fixpoint() {
+        for body in [
+            // Pointer stored in a later block after the partial write.
+            "memzero v1 1.i256;\n    jump block1;\nblock1:\n    mstore v1 v0 *i256;\n    v2.*i256 = mload v1 *i256;",
+            // Pointer stored across a loop back-edge.
+            "jump block1;\nblock1:\n    evm_mstore8 v1 1.i8;\n    br v3 block2 block3;\nblock2:\n    mstore v1 v0 *i256;\n    jump block1;\nblock3:\n    v2.*i256 = mload v1 *i256;",
+        ] {
+            let source = format!(
+                r#"
+target = "evm-ethereum-osaka"
+func public %f(v0.*i256, v3.i1) -> *i256 {{
+block0:
+    v1.**i256 = evm_malloc 32.i256;
+    {body}
+    return v2;
+}}
+"#
+            );
+            let provenance = ret_provenance(&source, "f");
+            assert!(
+                provenance.is_unknown_ptr(),
+                "later pointer store must upgrade partial write to unknown ({body}): {provenance:?}"
+            );
+            assert_eq!(provenance.arg_indices().collect::<Vec<_>>(), vec![0]);
+        }
+    }
+
+    #[test]
+    fn partial_write_after_callee_pointer_store_stays_conservative() {
+        for (callee_call, has_arg) in [
+            ("call %store_arg v1 v0;", true),
+            ("call %store_heap v1;", false),
+        ] {
+            let source = format!(
+                r#"
+target = "evm-ethereum-osaka"
+func private %store_arg(v0.**i256, v1.*i256) {{
+block0:
+    mstore v0 v1 *i256;
+    return;
+}}
+func private %store_heap(v0.**i256) {{
+block0:
+    v1.*i256 = evm_malloc 32.i256;
+    mstore v0 v1 *i256;
+    return;
+}}
+func public %f(v0.*i256) -> *i256 {{
+block0:
+    v1.**i256 = evm_malloc 32.i256;
+    {callee_call}
+    memzero v1 1.i256;
+    v2.*i256 = mload v1 *i256;
+    return v2;
+}}
+"#
+            );
+            let provenance = ret_provenance(&source, "f");
+            assert!(
+                provenance.may_reference_unknown_local(),
+                "{callee_call}: {provenance:?}"
+            );
+            assert_eq!(
+                provenance.arg_indices().collect::<Vec<_>>(),
+                if has_arg { vec![0] } else { vec![] }
+            );
+        }
+    }
+
+    #[test]
+    fn partial_write_with_unknown_heap_checks_untracked_memory() {
+        for (exposure, unknown) in [
+            ("", false),
+            ("v9.i256 = call %make;\n    evm_sstore 0.i256 v9;", true),
+        ] {
+            let source = format!(
+                r#"
+target = "evm-ethereum-osaka"
+func private %make() -> i256 {{
+block0:
+    v0.*i256 = evm_malloc 32.i256;
+    v1.i256 = ptr_to_int v0 i256;
+    mstore v1 7.i256 i256;
+    return v1;
+}}
+func public %f() -> i256 {{
+block0:
+    {exposure}
+    v0.i256 = call %make;
+    v1.*i256 = evm_malloc 32.i256;
+    evm_mcopy v1 v0 16.i256;
+    v2.i256 = mload v1 i256;
+    return v2;
+}}
+"#
+            );
+            let provenance = ret_provenance(&source, "f");
+            assert_eq!(
+                provenance.may_reference_unknown_local(),
+                unknown,
+                "{exposure}: {provenance:?}"
+            );
+        }
     }
 
     #[test]
