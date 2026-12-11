@@ -262,9 +262,29 @@ fn opcode_stack_summary(op: OpCode) -> StackSummary {
             min_before: 4,
             delta: -3,
         },
-        OpCode::SELFDESTRUCT => StackSummary {
+        OpCode::SELFDESTRUCT | OpCode::SETSELFDELEGATE => StackSummary {
             min_before: 1,
             delta: -1,
+        },
+        OpCode::TXPARAM => StackSummary {
+            min_before: 1,
+            delta: 0,
+        },
+        OpCode::FRAMEDATALOAD | OpCode::FRAMEPARAM | OpCode::TXTRACE => StackSummary {
+            min_before: 2,
+            delta: -1,
+        },
+        OpCode::HASCLAIM => StackSummary {
+            min_before: 3,
+            delta: -2,
+        },
+        OpCode::APPROVE => StackSummary {
+            min_before: 3,
+            delta: -3,
+        },
+        OpCode::FRAMEDATACOPY | OpCode::EVENTDATACOPY => StackSummary {
+            min_before: 4,
+            delta: -4,
         },
         OpCode::PUSH0
         | OpCode::PUSH1
@@ -349,6 +369,7 @@ pub(crate) fn sequence_summary(vcode: &VCode<OpCode>, insts: &[VCodeInst]) -> St
 }
 
 pub(crate) fn is_non_fallthrough_terminal(op: OpCode) -> bool {
+    // OpCode::SETSELFDELEGATE (0xA7) is shared with SETCODEFROM, which falls through.
     matches!(
         op,
         OpCode::JUMP
@@ -357,6 +378,7 @@ pub(crate) fn is_non_fallthrough_terminal(op: OpCode) -> bool {
             | OpCode::STOP
             | OpCode::INVALID
             | OpCode::SELFDESTRUCT
+            | OpCode::APPROVE
     )
 }
 
@@ -401,7 +423,10 @@ fn analyze_region(vcode: &VCode<OpCode>, insts: &[VCodeInst]) -> Option<RegionAn
     let mut key = Vec::with_capacity(insts.len());
     let mut estimated_size = 0usize;
     for &inst in insts {
-        if (vcode.insts[inst] as u8) == (OpCode::JUMPDEST as u8) {
+        if matches!(
+            vcode.insts[inst],
+            OpCode::JUMPDEST | OpCode::SETSELFDELEGATE
+        ) {
             return None;
         }
         key.push(inst_key(vcode, inst)?);

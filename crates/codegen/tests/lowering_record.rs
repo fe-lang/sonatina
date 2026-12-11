@@ -1,6 +1,8 @@
 //! The lowering record (`EvmCompile::with_lowering_record`): recording it
 //! changes no byte, and what it says agrees with the bytes and with itself.
 
+mod evm_geas;
+
 use dir_test::{Fixture, dir_test};
 use sonatina_codegen::{
     EvmCompile, OptLevel,
@@ -17,16 +19,22 @@ use sonatina_ir::{BlockId, isa::evm::Evm};
 use sonatina_parser::parse_module;
 use std::collections::{BTreeMap, BTreeSet};
 
-fn try_compile(source: &str, opt: OptLevel, record: bool) -> Option<Vec<ObjectArtifact>> {
+fn try_compile(
+    source: &str,
+    opt: OptLevel,
+    record: bool,
+    emit_geas: bool,
+) -> Option<Vec<ObjectArtifact>> {
     EvmCompile::new(parse_module(source).expect("fixture parses").module)
         .with_opt_level(opt)
         .with_lowering_record(record)
+        .with_geas(emit_geas)
         .compile()
         .ok()
 }
 
 fn compile(source: &str, opt: OptLevel, record: bool) -> Vec<ObjectArtifact> {
-    try_compile(source, opt, record).expect("fixture compiles")
+    try_compile(source, opt, record, false).expect("fixture compiles")
 }
 
 /// The offsets at which instructions start, decoding from the start of the
@@ -572,13 +580,17 @@ fn check_placement(lowering: &SectionLowering) -> usize {
 
 /// Compiles `source` at each of `levels` with and without the record: the
 /// bytes are the same, and the record agrees with them.
-fn check_fixture(source: &str, levels: &[OptLevel]) {
+fn check_fixture(source: &str, levels: &[OptLevel], geas_fixture: Option<&str>) {
+    let emit_geas = geas_fixture.is_some() && evm_geas::binary().is_some();
     for &opt in levels {
-        let Some(plain) = try_compile(source, opt, false) else {
-            assert!(try_compile(source, opt, true).is_none());
+        let Some(plain) = try_compile(source, opt, false, false) else {
+            assert!(try_compile(source, opt, true, emit_geas).is_none());
             continue;
         };
-        let recorded = compile(source, opt, true);
+        let recorded = try_compile(source, opt, true, emit_geas).expect("fixture compiles");
+        if let Some(path) = geas_fixture {
+            evm_geas::check_artifacts(&format!("{path} {opt:?}"), &recorded);
+        }
         assert_eq!(plain.len(), recorded.len());
         for (plain, recorded) in plain.iter().zip(&recorded) {
             for ((name, plain), (_, recorded)) in plain.sections.iter().zip(&recorded.sections) {
@@ -600,6 +612,7 @@ fn lowering_record_is_metadata_and_agrees_with_bytes(fixture: Fixture<&str>) {
         check_fixture(
             fixture.content(),
             &[OptLevel::O0, OptLevel::O1, OptLevel::Os],
+            Some(fixture.path()),
         );
     }
 }
@@ -609,7 +622,7 @@ fn lowering_record_is_metadata_and_agrees_with_bytes(fixture: Fixture<&str>) {
 #[dir_test(dir: "$CARGO_MANIFEST_DIR/test_files/evm", glob: "*.sntn")]
 fn lowering_record_of_evm_fixtures_agrees_with_bytes(fixture: Fixture<&str>) {
     if fixture.content().contains("\nobject ") {
-        check_fixture(fixture.content(), &[OptLevel::O0]);
+        check_fixture(fixture.content(), &[OptLevel::O0], None);
     }
 }
 
@@ -847,7 +860,7 @@ object @Contract {
 }
 "#;
     let levels = [OptLevel::O0, OptLevel::O1, OptLevel::Os];
-    check_fixture(source, &levels);
+    check_fixture(source, &levels, None);
     for opt in levels {
         let artifacts = compile(source, opt, true);
         let lowering = |section: &str| {
@@ -938,7 +951,7 @@ fn lowering_record_omits_stores_back_to_a_shared_word() {
 /// The lowering records of the sections of `source`, compiled at O0 and
 /// checked.
 fn o0_records(source: &str) -> Vec<SectionLowering> {
-    check_fixture(source, &[OptLevel::O0]);
+    check_fixture(source, &[OptLevel::O0], None);
     compile(source, OptLevel::O0, true)
         .iter()
         .flat_map(|artifact| artifact.sections.values())
@@ -1107,7 +1120,7 @@ fn lowering_record_gives_restores_reserves_and_fixed_slots() {
 #[test]
 fn lowering_record_of_revert_word() {
     let source = evm_fixture("revert_word.sntn");
-    check_fixture(&source, &[OptLevel::O0, OptLevel::O1, OptLevel::Os]);
+    check_fixture(&source, &[OptLevel::O0, OptLevel::O1, OptLevel::Os], None);
     let artifacts = compile(&source, OptLevel::O0, true);
     let lowering = artifacts[0]
         .sections
@@ -1145,4 +1158,213 @@ fn lowering_record_of_revert_word() {
         .parse()
         .unwrap();
     assert!(addr >= 32, "{word}");
+}
+
+// A bounded approval payload stays in the frame while a callee allocates a
+// heap object that escapes, so it needs no heap placement of its own.
+#[test]
+fn approve_payload_uses_a_frame_slot_across_an_allocating_call() {
+    let source = r#"
+target = "evm-ethereum-bogota"
+
+func private %allocate(v0.i256) -> *i8 {
+    block0:
+        v1.*i8 = evm_malloc v0;
+        return v1;
+}
+
+func public %entry() {
+    block0:
+        v0.*i8 = evm_malloc 32.i256;
+        v1.i256 = ptr_to_int v0 i256;
+        evm_mstore v1 7.i256;
+        v2.i256 = evm_calldata_load 0.i256;
+        v3.*i8 = call %allocate v2;
+        v4.i256 = ptr_to_int v3 i256;
+        evm_sstore 0.i256 v4;
+        evm_approve v1 32.i256 3.i256;
+}
+
+object @Contract {
+    section runtime {
+        entry %entry;
+    }
+}
+"#;
+    let artifacts = compile(source, OptLevel::O0, true);
+    let lowering = artifacts[0]
+        .sections
+        .values()
+        .next()
+        .unwrap()
+        .lowering
+        .as_ref()
+        .unwrap();
+    let records = std::slice::from_ref(lowering);
+    let entry = recorded_func(records, "entry");
+    let allocate = recorded_func(records, "allocate");
+    assert!(matches!(
+        allocate.mallocs.as_slice(),
+        [(_, MallocLowering::Heap { .. })]
+    ));
+    assert!(
+        entry.mallocs.is_empty() && entry.allocas.len() == 1,
+        "expected an alloca for the approval payload, got mallocs {:?}, allocas {:?}",
+        entry.mallocs,
+        entry.allocas
+    );
+}
+
+#[test]
+fn invalid_frame_operands_are_left_for_the_evm_to_check() {
+    let source = r#"
+target = "evm-ethereum-bogota"
+
+func public %entry() {
+    block0:
+        v0.i256 = evm_tx_param 255.i256;
+        evm_sstore 0.i256 v0;
+        v1.i256 = evm_frame_data_load 0.i256 -1.i256;
+        evm_sstore 1.i256 v1;
+        evm_frame_data_copy -1.i256 0.i256 0.i256 -1.i256;
+        v2.i256 = evm_frame_param -1.i256 255.i256;
+        evm_sstore 2.i256 v2;
+        evm_approve 0.i256 0.i256 255.i256;
+}
+
+object @Contract {
+    section runtime {
+        entry %entry;
+    }
+}
+"#;
+    for opt in [OptLevel::O0, OptLevel::O2] {
+        let artifacts = compile(source, opt, true);
+        let section = artifacts[0].sections.values().next().unwrap();
+        let lowering = section.lowering.as_ref().expect("a lowering record");
+        let opcodes: Vec<_> = instruction_starts(&section.bytes, lowering.code_size as usize)
+            .into_iter()
+            .map(|pc| section.bytes[pc as usize])
+            .collect();
+        for opcode in [
+            OpCode::TXPARAM,
+            OpCode::FRAMEDATALOAD,
+            OpCode::FRAMEDATACOPY,
+            OpCode::FRAMEPARAM,
+            OpCode::APPROVE,
+        ] {
+            assert!(
+                opcodes.contains(&(opcode as u8)),
+                "{opt:?}: missing {opcode:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn spilled_approve_scope_stays_outside_its_fixed_payload() {
+    // Keep the scope live across stack pressure and an adjacent fixed payload.
+    let source = r#"
+target = "evm-ethereum-bogota"
+
+func public %entry() {
+    block0:
+        v91.i256 = evm_tx_param 8.i256;
+        v0.i256 = evm_calldata_load 0.i256;
+        v90.i256 = evm_calldata_load 32.i256;
+        v1.i256 = add v0 1.i256;
+        v2.i256 = add v0 2.i256;
+        v3.i256 = add v0 3.i256;
+        v4.i256 = add v0 4.i256;
+        v5.i256 = add v0 5.i256;
+        v6.i256 = add v0 6.i256;
+        v7.i256 = add v0 7.i256;
+        v8.i256 = add v0 8.i256;
+        v9.i256 = add v0 9.i256;
+        v10.i256 = add v0 10.i256;
+        v11.i256 = add v0 11.i256;
+        v12.i256 = add v0 12.i256;
+        v13.i256 = add v0 13.i256;
+        v14.i256 = add v0 14.i256;
+        v15.i256 = add v0 15.i256;
+        v16.i256 = add v0 16.i256;
+        v17.i256 = add v0 17.i256;
+        v18.i256 = add v0 18.i256;
+        v19.i256 = add v0 19.i256;
+        v20.i256 = add v0 20.i256;
+        evm_sstore 1.i256 v91;
+        v200.i256 = add v0 v1;
+        v201.i256 = add v200 v2;
+        v202.i256 = add v201 v3;
+        v203.i256 = add v202 v4;
+        v204.i256 = add v203 v5;
+        v205.i256 = add v204 v6;
+        v206.i256 = add v205 v7;
+        v207.i256 = add v206 v8;
+        v208.i256 = add v207 v9;
+        v209.i256 = add v208 v10;
+        v210.i256 = add v209 v11;
+        v211.i256 = add v210 v12;
+        v212.i256 = add v211 v13;
+        v213.i256 = add v212 v14;
+        v214.i256 = add v213 v15;
+        v215.i256 = add v214 v16;
+        v216.i256 = add v215 v17;
+        v217.i256 = add v216 v18;
+        v218.i256 = add v217 v19;
+        v219.i256 = add v218 v20;
+        evm_sstore 0.i256 v219;
+        evm_mstore 0.i256 v0;
+        evm_mstore 32.i256 v90;
+        evm_approve 0.i256 64.i256 v91;
+}
+
+object @Contract {
+    section runtime {
+        entry %entry;
+    }
+}
+"#;
+    let module = parse_module(source).expect("fixture parses").module;
+    module.func_store.view(module.funcs()[0], |function| {
+        assert!(
+            sonatina_ir::isa::evm::terminal_payload::terminal_payload_insts(function).is_empty()
+        );
+    });
+    let backend = EvmBackend::new(Evm::new(module.ctx.triple))
+        .with_stackify_reach_depth(4)
+        .with_lowering_record(true);
+    let options = CompileOptions {
+        emit_lowering: true,
+        ..CompileOptions::default()
+    };
+    let artifacts = compile_all_objects(&module, &backend, &options).expect("fixture compiles");
+    let section = artifacts[0].sections.values().next().expect("a section");
+    let lowering = section.lowering.as_ref().expect("a lowering record");
+    let scope = lowering
+        .machine_ir
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("evm_approve 0.i256 64.i256 v")?
+                .strip_suffix(';')?
+                .parse::<u32>()
+                .ok()
+        })
+        .expect("the machine approval uses the dynamic scope");
+    let entry = recorded_func(std::slice::from_ref(lowering), "entry");
+    let spill = entry
+        .spills
+        .iter()
+        .find(|spill| spill.value.as_u32() == scope)
+        .expect("the scope spills across the fixed payload writes");
+    assert!(
+        matches!(spill.location, SpillLocation::Memory(addr) if addr >= 64),
+        "{spill:?}"
+    );
+    assert!(
+        !spill.stores.is_empty() && !spill.reloads.is_empty(),
+        "{spill:?}"
+    );
+    check_record(lowering, &section.bytes);
 }

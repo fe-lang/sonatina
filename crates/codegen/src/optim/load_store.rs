@@ -8,15 +8,17 @@ use sonatina_ir::{
         control_flow,
         data::{Alloca, Memzero, Mload, Mstore},
         evm::{
-            EvmCalldataLoad, EvmCodeLoad, EvmInvalid, EvmMalloc, EvmMloadBytes, EvmMstore8,
-            EvmReturn, EvmReturnCode, EvmRevert, EvmRevertWord, EvmSelfDestruct, EvmSload,
-            EvmSstore, EvmStop, EvmTload, EvmTstore,
+            EvmCalldataLoad, EvmCodeLoad, EvmMalloc, EvmMloadBytes, EvmMstore8, EvmSload,
+            EvmSstore, EvmTload, EvmTstore,
         },
     },
 };
 
 use super::dead_malloc::eliminate_dead_mallocs;
-use crate::transform::aggregate::{MemoryReach, ObjectEffectSummaryMap, RawObjectAccesses};
+use crate::{
+    analysis::func_behavior::is_committing_exit,
+    transform::aggregate::{MemoryReach, ObjectEffectSummaryMap, RawObjectAccesses},
+};
 
 mod absolute;
 use absolute::{AbsoluteLocations, absolute_interval};
@@ -1340,17 +1342,11 @@ fn exit_commits_visible_writes(func: &Function, block: sonatina_ir::BlockId) -> 
         return false;
     }
 
-    let inst = func.dfg.inst(term);
-    let is = func.inst_set();
-
-    if <&EvmRevert as InstDowncast>::downcast(is, inst).is_some()
-        || <&EvmRevertWord as InstDowncast>::downcast(is, inst).is_some()
-        || <&EvmInvalid as InstDowncast>::downcast(is, inst).is_some()
+    if func
+        .dfg
+        .downcast::<&control_flow::Unreachable>(term)
+        .is_some()
     {
-        return false;
-    }
-
-    if <&control_flow::Unreachable as InstDowncast>::downcast(is, inst).is_some() {
         return preceding_terminal_call(func, term).is_some_and(|call| {
             func.ctx()
                 .func_effects(call.callee())
@@ -1358,16 +1354,7 @@ fn exit_commits_visible_writes(func: &Function, block: sonatina_ir::BlockId) -> 
         });
     }
 
-    if <&control_flow::Return as InstDowncast>::downcast(is, inst).is_some()
-        || <&EvmReturn as InstDowncast>::downcast(is, inst).is_some()
-        || <&EvmReturnCode as InstDowncast>::downcast(is, inst).is_some()
-        || <&EvmSelfDestruct as InstDowncast>::downcast(is, inst).is_some()
-        || <&EvmStop as InstDowncast>::downcast(is, inst).is_some()
-    {
-        return true;
-    }
-
-    true
+    is_committing_exit(func, term)
 }
 
 fn preceding_terminal_call(func: &Function, term: InstId) -> Option<&dyn control_flow::CallInfo> {

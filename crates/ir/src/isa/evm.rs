@@ -1,15 +1,45 @@
 use std::sync::LazyLock;
 
-use sonatina_triple::{Architecture, TargetTriple};
+use sonatina_triple::{Architecture, EvmVersion, TargetTriple};
 
 use super::{Endian, Isa, TypeLayout, TypeLayoutError, enum_layout};
 use crate::{
-    AddressSpaceDesc, AddressSpaceId, AddressSpaceInfo, AddressSpaceKind, Type,
-    inst::evm::{inst_set::EvmInstSet, machine_inst_set::EvmMachineInstSet},
+    AddressSpaceDesc, AddressSpaceId, AddressSpaceInfo, AddressSpaceKind, Inst, InstDowncast,
+    InstSetBase, Type,
+    inst::evm::{
+        EvmApprove, EvmEventDataCopy, EvmFrameDataCopy, EvmFrameDataLoad, EvmFrameParam,
+        EvmHasClaim, EvmSetCodeFrom, EvmSetSelfDelegate, EvmTxParam, EvmTxTrace,
+        inst_set::EvmInstSet, machine_inst_set::EvmMachineInstSet,
+    },
     types::{CompoundType, TypeStore},
 };
 
 pub mod terminal_payload;
+
+/// The earliest EVM fork whose target accepts `inst`.
+///
+/// This is the one home of the fork requirement of an instruction. Frame transaction
+/// opcodes and experimental instructions on this lineage are classified as
+/// `Bogota`. Older instructions are not retrofitted: they report `Frontier`, even
+/// those that a later fork introduced. EVM codegen enforces the requirement.
+/// The parser, printer and verifier do not depend on the fork.
+pub fn min_evm_version(is: &dyn InstSetBase, inst: &dyn Inst) -> EvmVersion {
+    let is_bogota = <&EvmApprove as InstDowncast>::downcast(is, inst).is_some()
+        || <&EvmTxParam as InstDowncast>::downcast(is, inst).is_some()
+        || <&EvmFrameDataLoad as InstDowncast>::downcast(is, inst).is_some()
+        || <&EvmFrameDataCopy as InstDowncast>::downcast(is, inst).is_some()
+        || <&EvmFrameParam as InstDowncast>::downcast(is, inst).is_some()
+        || <&EvmHasClaim as InstDowncast>::downcast(is, inst).is_some()
+        || <&EvmSetSelfDelegate as InstDowncast>::downcast(is, inst).is_some()
+        || <&EvmSetCodeFrom as InstDowncast>::downcast(is, inst).is_some()
+        || <&EvmTxTrace as InstDowncast>::downcast(is, inst).is_some()
+        || <&EvmEventDataCopy as InstDowncast>::downcast(is, inst).is_some();
+    if is_bogota {
+        EvmVersion::Bogota
+    } else {
+        EvmVersion::Frontier
+    }
+}
 
 pub mod space {
     use crate::AddressSpaceId;

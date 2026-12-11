@@ -1,4 +1,7 @@
-use super::{test_util::osaka_backend, *};
+use super::{
+    test_util::{bogota_backend, osaka_backend, prepare_root},
+    *,
+};
 use crate::{
     analysis::func_behavior,
     critical_edge::CriticalEdgeSplitter,
@@ -117,7 +120,7 @@ fn fixtures_store_exactly_the_spills_they_reload() {
                             .func_sig(*func, |sig| sig.linkage().has_definition())
                 })
                 .collect();
-            let prepared = osaka_backend()
+            let prepared = EvmBackend::new(Evm::new(parsed.module.ctx.triple))
                 .with_stackify_reach_depth(reach)
                 .with_stackify_search_profile(profile)
                 .prepare_section(SectionWorkModule::from_roots(
@@ -689,16 +692,17 @@ fn rpo_from_src(src: &str) -> Vec<u32> {
     })
 }
 
-fn lowered_opcodes(src: &str) -> Vec<u8> {
+fn lower_single_func(src: &str, name: &str, backend: &EvmBackend) -> LoweredFunction<OpCode> {
     let parsed = parse_module(src).expect("module parses");
-    let f = find_func(&parsed.module, "main");
-    let backend = osaka_backend();
-    let prepared = backend
-        .prepare_section(work_module_with_entry(&parsed.module, &[f], f))
-        .expect("prepare should succeed");
-    let lowered = backend
-        .lower_function(&prepared, f)
-        .expect("function lowers");
+    let func = find_func(&parsed.module, name);
+    let prepared = prepare_root(&parsed.module, backend, func).expect("prepare should succeed");
+    backend
+        .lower_function(&prepared, func)
+        .expect("function lowers")
+}
+
+fn lowered_opcodes(src: &str) -> Vec<u8> {
+    let lowered = lower_single_func(src, "main", &osaka_backend());
     lowered
         .block_order
         .iter()
@@ -5480,4 +5484,136 @@ block2:
         let addr = parsed.debug.value(read, "v1").expect("v1");
         assert_eq!(addrs[&read].contains(addr), names, "{arg}");
     }
+}
+
+#[test]
+fn frame_transaction_instructions_push_operands_top_of_stack_last() {
+    const PUSH0: u8 = OpCode::PUSH0 as u8;
+    const PUSH1: u8 = OpCode::PUSH1 as u8;
+    const TXPARAM_SIG_HASH: u8 = 0x08;
+    const APPROVE_EXECUTION_AND_PAYMENT: u8 = 0x03;
+
+    let backend = bogota_backend();
+    for (name, body, expected, terminates) in [
+        (
+            "tx_param",
+            "v0.i256 = evm_tx_param 8.i256;\n evm_sstore 1.i256 v0;\n evm_stop;",
+            &[PUSH1, TXPARAM_SIG_HASH, OpCode::TXPARAM as u8][..],
+            false,
+        ),
+        (
+            "frame_data_load",
+            "v0.i256 = evm_frame_data_load 7.i256 9.i256;\n evm_sstore 1.i256 v0;\n evm_stop;",
+            &[PUSH1, 0x09, PUSH1, 0x07, OpCode::FRAMEDATALOAD as u8][..],
+            false,
+        ),
+        (
+            "frame_data_copy",
+            "evm_frame_data_copy 17.i256 34.i256 51.i256 68.i256;\n evm_stop;",
+            &[
+                PUSH1,
+                0x44,
+                PUSH1,
+                0x33,
+                PUSH1,
+                0x22,
+                PUSH1,
+                0x11,
+                OpCode::FRAMEDATACOPY as u8,
+            ][..],
+            false,
+        ),
+        (
+            "frame_param",
+            "v0.i256 = evm_frame_param 3.i256 5.i256;\n evm_sstore 1.i256 v0;\n evm_stop;",
+            &[PUSH1, 0x05, PUSH1, 0x03, OpCode::FRAMEPARAM as u8][..],
+            false,
+        ),
+        (
+            "has_claim",
+            "v0.i256 = evm_has_claim 17.i256 34.i256 51.i256;\n evm_sstore 1.i256 v0;\n evm_stop;",
+            &[
+                PUSH1,
+                0x33,
+                PUSH1,
+                0x22,
+                PUSH1,
+                0x11,
+                OpCode::HASCLAIM as u8,
+            ][..],
+            false,
+        ),
+        (
+            "approve",
+            "evm_approve 0.i256 32.i256 3.i256;",
+            &[
+                PUSH1,
+                APPROVE_EXECUTION_AND_PAYMENT,
+                PUSH1,
+                WORD_BYTES as u8,
+                PUSH0,
+                OpCode::APPROVE as u8,
+            ][..],
+            true,
+        ),
+    ] {
+        let source = format!(
+            "target = \"evm-ethereum-bogota\"\n\nfunc public %entry() {{\nblock0:\n{body}\n}}\n"
+        );
+        let bytes = lowered_bytes(&lower_single_func(&source, "entry", &backend));
+        assert!(
+            contains_subsequence(&bytes, expected),
+            "{name}: expected {expected:02x?} in {bytes:02x?}"
+        );
+        if terminates {
+            assert_eq!(
+                bytes.last(),
+                expected.last(),
+                "nothing follows {name}: {bytes:02x?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn frame_transaction_narrow_results_mask_only_the_full_word() {
+    let source = r#"
+target = "evm-ethereum-bogota"
+
+func public %entry() {
+    block0:
+        v0.i8 = evm_tx_param 8.i256;
+        v1.i256 = zext v0 i256;
+        evm_sstore 0.i256 v1;
+        v2.i8 = evm_has_claim 17.i256 34.i256 51.i256;
+        v3.i256 = zext v2 i256;
+        evm_sstore 1.i256 v3;
+        evm_stop;
+}
+"#;
+    let lowered = lower_single_func(source, "entry", &bogota_backend());
+    let opcodes: Vec<_> = lowered
+        .block_order
+        .iter()
+        .flat_map(|&block| lowered.vcode.block_insns(block))
+        .map(|inst| lowered.vcode.insts[inst])
+        .filter(|op| {
+            matches!(
+                op,
+                OpCode::TXPARAM | OpCode::HASCLAIM | OpCode::AND | OpCode::SSTORE
+            )
+        })
+        .map(|op| op as u8)
+        .collect();
+    assert_eq!(
+        opcodes,
+        [
+            OpCode::TXPARAM,
+            OpCode::AND,
+            OpCode::SSTORE,
+            OpCode::HASCLAIM,
+            OpCode::SSTORE,
+        ]
+        .map(|op| op as u8)
+    );
 }

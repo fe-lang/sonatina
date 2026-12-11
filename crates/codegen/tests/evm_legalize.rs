@@ -268,6 +268,7 @@ object @O {
         emit_symtab: false,
         emit_observability: false,
         emit_lowering: false,
+        emit_geas: false,
         verifier_cfg: VerifierConfig::for_level(VerificationLevel::Fast),
     };
 

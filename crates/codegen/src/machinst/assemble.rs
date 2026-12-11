@@ -173,6 +173,10 @@ impl<Op> ObjectLayout<Op> {
         self.functions.get(&func)
     }
 
+    pub(crate) fn functions(&self) -> &IndexMap<FuncRef, FuncLayout<Op>> {
+        &self.functions
+    }
+
     pub(crate) fn code_end(&self) -> u32 {
         self._offset + self._size
     }
@@ -356,6 +360,10 @@ impl<Op> FuncLayout<Op> {
 
     pub(crate) fn insn_offset(&self, insn: VCodeInst) -> u32 {
         self.insn_offsets[insn]
+    }
+
+    pub(crate) fn label_target(&self, label: LabelId) -> u32 {
+        self.label_targets[label]
     }
 
     pub(crate) fn vcode(&self) -> &VCode<Op> {

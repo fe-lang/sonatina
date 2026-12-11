@@ -1,0 +1,16 @@
+target = "evm-ethereum-bogota"
+
+#! State gas can change between reads with identical operands.
+# check:  v0.i256 = evm_tx_param 11.i256;
+# nextln: evm_sstore 0.i256 7.i256;
+# nextln: v1.i256 = evm_tx_param 11.i256;
+# nextln: v2.i256 = sub v0 v1;
+# nextln: return v2;
+func public %state_gas_delta() -> i256 {
+    block0:
+        v0.i256 = evm_tx_param 11.i256;
+        evm_sstore 0.i256 7.i256;
+        v1.i256 = evm_tx_param 11.i256;
+        v2.i256 = sub v0 v1;
+        return v2;
+}

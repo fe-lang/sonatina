@@ -331,6 +331,16 @@ impl EvmMachineFunctionLowering<'_> {
             EvmMachineInstKind::EvmStaticCall(_) => basic_op(ctx, &[OpCode::STATICCALL]),
             EvmMachineInstKind::EvmRevert(_) => basic_op(ctx, &[OpCode::REVERT]),
             EvmMachineInstKind::EvmSelfDestruct(_) => basic_op(ctx, &[OpCode::SELFDESTRUCT]),
+            EvmMachineInstKind::EvmApprove(_) => basic_op(ctx, &[OpCode::APPROVE]),
+            EvmMachineInstKind::EvmTxParam(_) => basic_op(ctx, &[OpCode::TXPARAM]),
+            EvmMachineInstKind::EvmFrameDataLoad(_) => basic_op(ctx, &[OpCode::FRAMEDATALOAD]),
+            EvmMachineInstKind::EvmFrameDataCopy(_) => basic_op(ctx, &[OpCode::FRAMEDATACOPY]),
+            EvmMachineInstKind::EvmFrameParam(_) => basic_op(ctx, &[OpCode::FRAMEPARAM]),
+            EvmMachineInstKind::EvmHasClaim(_) => basic_op(ctx, &[OpCode::HASCLAIM]),
+            EvmMachineInstKind::EvmSetSelfDelegate(_) => basic_op(ctx, &[OpCode::SETSELFDELEGATE]),
+            EvmMachineInstKind::EvmSetCodeFrom(_) => basic_op(ctx, &[OpCode::SETSELFDELEGATE]),
+            EvmMachineInstKind::EvmTxTrace(_) => basic_op(ctx, &[OpCode::TXTRACE]),
+            EvmMachineInstKind::EvmEventDataCopy(_) => basic_op(ctx, &[OpCode::EVENTDATACOPY]),
             EvmMachineInstKind::GetFunctionPtr(get_fn) => {
                 let func = *get_fn.func();
                 emit_pre_actions(ctx, alloc.pre_inst(insn));

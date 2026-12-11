@@ -882,10 +882,12 @@ fn analyze_terminal_occurrence(
     let semantic_start = usize::from((vcode.insts[insts[0]] as u8) == (OpCode::JUMPDEST as u8));
     let semantic_insts = insts.get(semantic_start..)?.to_vec();
     if semantic_insts.is_empty()
-        || semantic_insts
-            .iter()
-            .copied()
-            .any(|inst| (vcode.insts[inst] as u8) == (OpCode::JUMPDEST as u8))
+        || semantic_insts.iter().copied().any(|inst| {
+            matches!(
+                vcode.insts[inst],
+                OpCode::JUMPDEST | OpCode::SETSELFDELEGATE
+            )
+        })
     {
         return None;
     }

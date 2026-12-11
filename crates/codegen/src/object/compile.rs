@@ -17,11 +17,14 @@ use super::{
     CompileOptions,
     artifact::ObjectArtifact,
     error::ObjectCompileError,
-    link::{LinkSectionError, link_section},
+    link::{LinkSectionError, SectionEmbed, link_section},
     resolve::{ObjectId, ResolvedProgram, SectionId},
 };
 use crate::{
-    isa::evm::{EvmBackend, collect_unsupported_evm_calls},
+    isa::evm::{
+        EvmBackend, PrepareSectionError, check_delegation_opcode_conflict,
+        collect_unsupported_evm_calls,
+    },
     machinst::{
         assemble::CodeUnitOwner,
         lower::{
@@ -83,6 +86,12 @@ fn verify_module_for_codegen(
     if report.has_errors() {
         return Err(vec![ObjectCompileError::VerifierFailed { report }]);
     }
+    check_delegation_opcode_conflict(module).map_err(|message| {
+        vec![ObjectCompileError::UnsupportedTarget {
+            target: module.ctx.triple,
+            message,
+        }]
+    })?;
 
     // A level that skips type rules still gets the ones codegen relies on:
     // multi-result shapes, the fixed memory region a module declares, which
@@ -157,6 +166,7 @@ fn reject_unsupported_evm_calls(
         .collect()
 }
 
+/// Compile all objects in a module whose target matches the backend's target.
 pub fn compile_all_objects(
     module: &Module,
     backend: &EvmBackend,
@@ -212,6 +222,7 @@ pub fn compile_all_objects(
     Ok(artifacts)
 }
 
+/// Compile an object in a module whose target matches the backend's target.
 pub fn compile_object(
     module: &Module,
     backend: &EvmBackend,
@@ -342,15 +353,6 @@ fn compile_section(
         return Err(backend_errors);
     }
 
-    let prepare_error = |message: String, func: FuncRef| {
-        vec![ObjectCompileError::BackendError {
-            object: object_name.clone(),
-            section: section_name.clone(),
-            func,
-            message,
-        }]
-    };
-
     let prepared = {
         let _span = trace_span!("sonatina.codegen.object.prepare_section_work_module").entered();
         let fallback_func = funcs.first().copied().unwrap_or(section.entry);
@@ -362,8 +364,19 @@ fn compile_section(
             &section_data,
         );
         backend
-            .prepare_section(work)
-            .map_err(|message| prepare_error(message, fallback_func))?
+            .prepare_section_for_codegen(work)
+            .map_err(|error| match error {
+                PrepareSectionError::UnsupportedTarget { target, messages } => messages
+                    .into_iter()
+                    .map(|message| ObjectCompileError::UnsupportedTarget { target, message })
+                    .collect(),
+                PrepareSectionError::Lowering(message) => vec![ObjectCompileError::BackendError {
+                    object: object_name.clone(),
+                    section: section_name.clone(),
+                    func: fallback_func,
+                    message,
+                }],
+            })?
     };
 
     for used in prepared.used_embed_symbols() {
@@ -396,7 +409,7 @@ fn compile_section(
         }
     }
 
-    let mut embeds: Vec<(EmbedSymbol, Vec<u8>)> = Vec::new();
+    let mut embeds = Vec::new();
     {
         let _span = trace_span!(
             "sonatina.codegen.object.collect_embeds",
@@ -411,7 +424,11 @@ fn compile_section(
                     message: "missing embedded section artifact".to_string(),
                 }]
             })?;
-            embeds.push((embed.as_symbol.clone(), source.bytes.clone()));
+            embeds.push(SectionEmbed {
+                id: embed.source,
+                symbol: &embed.as_symbol,
+                artifact: source,
+            });
         }
     }
 
@@ -532,6 +549,7 @@ mod tests {
             emit_symtab,
             emit_observability,
             emit_lowering: false,
+            emit_geas: false,
             verifier_cfg,
         }
     }

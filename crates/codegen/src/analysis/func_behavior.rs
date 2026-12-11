@@ -3,12 +3,12 @@ use std::collections::BTreeSet;
 use cranelift_entity::SecondaryMap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sonatina_ir::{
-    BlockId, ControlFlowGraph, FuncEffectSummary, Function, InstDowncast, Module,
+    BlockId, ControlFlowGraph, FuncEffectSummary, Function, InstDowncast, Module, OtherEffects,
     inst::{
         control_flow,
         evm::{
-            EvmInvalid, EvmReturn, EvmReturnCode, EvmRevert, EvmRevertWord, EvmSelfDestruct,
-            EvmStop,
+            EvmApprove, EvmInvalid, EvmReturn, EvmReturnCode, EvmRevert, EvmRevertWord,
+            EvmSelfDestruct, EvmSetSelfDelegate, EvmStop,
         },
     },
     module::FuncRef,
@@ -458,6 +458,7 @@ fn compute_local_facts(func: &Function) -> LocalFacts {
 
     let mut local_effects = FuncEffectSummary::default();
     let mut callees = FxHashSet::default();
+    let mut exits_all_return_like = true;
 
     for block in func.layout.iter_block() {
         if !reachable[block] {
@@ -470,7 +471,12 @@ fn compute_local_facts(func: &Function) -> LocalFacts {
                 continue;
             }
 
-            local_effects.summarize_inst_effects(&func.dfg.effects(inst));
+            let effects = func.dfg.effects(inst);
+            // Non-call control effects can halt before a return is reached.
+            if effects.other.contains(OtherEffects::CONTROL) && !func.dfg.is_terminator(inst) {
+                exits_all_return_like = false;
+            }
+            local_effects.summarize_inst_effects(&effects);
         }
     }
 
@@ -478,7 +484,6 @@ fn compute_local_facts(func: &Function) -> LocalFacts {
     callees.sort_unstable_by_key(|f| f.as_u32());
 
     let mut reachable_exit_count = 0;
-    let mut exits_all_return_like = true;
     let mut exits_all_terminate_like = true;
     let mut has_any_return_like_exit = false;
 
@@ -521,19 +526,26 @@ fn is_return_like_exit(func: &Function, inst: sonatina_ir::InstId) -> bool {
     <&control_flow::Return as InstDowncast>::downcast(is, inst_data).is_some()
 }
 
-pub(crate) fn is_committing_exit(func: &Function, inst: sonatina_ir::InstId) -> bool {
+pub(crate) fn is_explicit_committing_exit(func: &Function, inst: sonatina_ir::InstId) -> bool {
     let inst_data = func.dfg.inst(inst);
     let is = func.inst_set();
 
-    if <&control_flow::Return as InstDowncast>::downcast(is, inst_data).is_some()
+    func.dfg.is_return(inst)
         || <&EvmReturn as InstDowncast>::downcast(is, inst_data).is_some()
         || <&EvmReturnCode as InstDowncast>::downcast(is, inst_data).is_some()
+        || <&EvmApprove as InstDowncast>::downcast(is, inst_data).is_some()
         || <&EvmSelfDestruct as InstDowncast>::downcast(is, inst_data).is_some()
+        || <&EvmSetSelfDelegate as InstDowncast>::downcast(is, inst_data).is_some()
         || <&EvmStop as InstDowncast>::downcast(is, inst_data).is_some()
-    {
+}
+
+pub(crate) fn is_committing_exit(func: &Function, inst: sonatina_ir::InstId) -> bool {
+    if is_explicit_committing_exit(func, inst) {
         return true;
     }
 
+    let inst_data = func.dfg.inst(inst);
+    let is = func.inst_set();
     <&EvmRevert as InstDowncast>::downcast(is, inst_data).is_none()
         && <&EvmRevertWord as InstDowncast>::downcast(is, inst_data).is_none()
         && <&EvmInvalid as InstDowncast>::downcast(is, inst_data).is_none()
@@ -594,6 +606,35 @@ mod tests {
             .into_iter()
             .find(|func_ref| module.ctx.func_sig(*func_ref, |sig| sig.name() == name))
             .expect("function should exist")
+    }
+
+    #[test]
+    fn halting_instruction_can_terminate_without_returning_through_a_call() {
+        let module = parse(
+            r#"
+target = "evm-ethereum-bogota"
+
+func private %check_frame() {
+    block0:
+        evm_frame_data_copy 0.i256 0.i256 0.i256 0.i256;
+        return;
+}
+
+func private %caller() {
+    block0:
+        call %check_frame;
+        return;
+}
+"#,
+        );
+        analyze_module(&module);
+
+        for name in ["check_frame", "caller"] {
+            let effects = module.ctx.func_effects(find_func(&module, name));
+            assert!(effects.may_return_to_caller(), "{name}");
+            assert!(!effects.always_returns(), "{name}");
+            assert!(effects.always_terminates(), "{name}");
+        }
     }
 
     #[test]

@@ -150,6 +150,8 @@ impl OperatingSystem {
                     "shanghai" => EvmVersion::Shanghai,
                     "cancun" => EvmVersion::Cancun,
                     "osaka" => EvmVersion::Osaka,
+                    "amsterdam" => EvmVersion::Amsterdam,
+                    "bogota" => EvmVersion::Bogota,
                     _ => return Err(InvalidTriple::OsNotSupported),
                 };
                 Ok(Self::Evm(evm_version))
@@ -180,7 +182,13 @@ impl Display for OperatingSystem {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// An Ethereum execution-layer fork.
+///
+/// Variants are declared in chronological order, and the derived ordering
+/// relies on it: `a < b` means fork `a` activated before fork `b`. Code that
+/// asks whether a target supports a feature compares against the fork that
+/// introduced it, so a new fork must be added after the last one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EvmVersion {
     Frontier,
     Homestead,
@@ -193,6 +201,8 @@ pub enum EvmVersion {
     Shanghai,
     Cancun,
     Osaka,
+    Amsterdam,
+    Bogota,
 }
 
 #[derive(Debug, Clone, Error)]
@@ -227,6 +237,8 @@ impl Display for EvmVersion {
             Self::Shanghai => write!(f, "shanghai"),
             Self::Cancun => write!(f, "cancun"),
             Self::Osaka => write!(f, "osaka"),
+            Self::Amsterdam => write!(f, "amsterdam"),
+            Self::Bogota => write!(f, "bogota"),
         }
     }
 }
@@ -242,12 +254,36 @@ mod tests {
             ("evm-ethereum-shanghai", EvmVersion::Shanghai),
             ("evm-ethereum-cancun", EvmVersion::Cancun),
             ("evm-ethereum-osaka", EvmVersion::Osaka),
+            ("evm-ethereum-amsterdam", EvmVersion::Amsterdam),
+            ("evm-ethereum-bogota", EvmVersion::Bogota),
         ] {
             let triple = TargetTriple::parse(target).unwrap();
             assert_eq!(triple.architecture, Architecture::Evm);
             assert_eq!(triple.vendor, Vendor::Ethereum);
             assert_eq!(triple.operating_system, OperatingSystem::Evm(want));
             assert_eq!(target, triple.to_string());
+        }
+    }
+
+    #[test]
+    fn evm_versions_are_ordered_chronologically() {
+        let versions = [
+            EvmVersion::Frontier,
+            EvmVersion::Homestead,
+            EvmVersion::Byzantium,
+            EvmVersion::Constantinople,
+            EvmVersion::Istanbul,
+            EvmVersion::Berlin,
+            EvmVersion::London,
+            EvmVersion::Paris,
+            EvmVersion::Shanghai,
+            EvmVersion::Cancun,
+            EvmVersion::Osaka,
+            EvmVersion::Amsterdam,
+            EvmVersion::Bogota,
+        ];
+        for pair in versions.windows(2) {
+            assert!(pair[0] < pair[1], "forks out of order: {pair:?}");
         }
     }
 

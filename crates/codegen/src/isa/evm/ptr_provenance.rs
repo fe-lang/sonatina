@@ -546,6 +546,8 @@ fn unmodeled_write(data: &EvmInstKind, info: &ProvenanceInfo) -> Option<Unmodele
             Some(fragments(dst, dest_may_hold_pointer(dst)))
         }
         EvmInstKind::EvmCalldataCopy(copy) => Some(UnmodeledWrite::PointerFree(*copy.dst_addr())),
+        EvmInstKind::EvmFrameDataCopy(copy) => Some(UnmodeledWrite::PointerFree(*copy.dst_addr())),
+        EvmInstKind::EvmEventDataCopy(copy) => Some(UnmodeledWrite::PointerFree(*copy.dst_addr())),
         EvmInstKind::EvmCodeCopy(copy) => Some(UnmodeledWrite::PointerFree(*copy.dst_addr())),
         EvmInstKind::EvmExtCodeCopy(copy) => Some(external(*copy.dst_addr())),
         EvmInstKind::EvmReturnDataCopy(copy) => Some(external(*copy.dst_addr())),

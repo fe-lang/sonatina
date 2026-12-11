@@ -123,7 +123,7 @@ pub enum Pass {
     CodeSink,
     /// Complete Global Value Numbering (legacy sparse predicated solver).
     Gvn,
-    /// Replace a binary MSB search with a bit count on Osaka.
+    /// Replace a binary MSB search with a bit count on Osaka and later forks.
     BitScan,
     /// Turn a phi of 1 and 0 at the join of a branch into a `zext` of its
     /// condition (native pipelines only).

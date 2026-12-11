@@ -2,6 +2,7 @@ pub mod artifact;
 pub mod compile;
 pub mod data;
 pub mod error;
+mod geas;
 pub mod link;
 pub mod lowering;
 pub mod resolve;
@@ -15,6 +16,7 @@ pub use artifact::{
 pub use compile::{compile_all_objects, compile_object};
 pub use data::encode_gv_initializer_to_bytes;
 pub use error::ObjectCompileError;
+pub use geas::GeasSource;
 pub use resolve::{
     ObjectId, ResolvedEmbed, ResolvedObject, ResolvedProgram, ResolvedSection, SectionId,
 };
@@ -28,6 +30,8 @@ pub struct CompileOptions {
     /// Keep each section's `SectionLowering`. The backend must record what it
     /// is built from (`EvmBackend::with_lowering_record`).
     pub emit_lowering: bool,
+    /// Keep a reassemblable geas listing of each linked EVM section.
+    pub emit_geas: bool,
     pub verifier_cfg: VerifierConfig,
 }
 
@@ -38,6 +42,7 @@ impl Default for CompileOptions {
             emit_symtab: false,
             emit_observability: false,
             emit_lowering: false,
+            emit_geas: false,
             verifier_cfg: VerifierConfig::for_level(VerificationLevel::Fast),
         }
     }

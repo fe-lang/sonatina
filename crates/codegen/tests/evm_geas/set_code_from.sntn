@@ -1,0 +1,13 @@
+target = "evm-ethereum-bogota"
+
+func public %runtime() {
+    block0:
+        v0.i256 = evm_set_code_from 512.i256;
+        evm_stop;
+}
+
+object @Contract {
+    section runtime {
+        entry %runtime;
+    }
+}

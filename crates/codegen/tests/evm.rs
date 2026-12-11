@@ -1,5 +1,9 @@
 mod alias_execution;
 mod evm_directives;
+mod evm_geas;
+// The lowering-record integration target also uses the assembler helper.
+#[path = "evm_geas/layout.rs"]
+mod evm_geas_layout;
 mod evm_switch;
 mod zero_values;
 
@@ -43,7 +47,7 @@ use sonatina_ir::{
     module::{InlineHint, Module},
 };
 use sonatina_parser::{ParsedModule, parse_module};
-use sonatina_triple::{Architecture, OperatingSystem, Vendor};
+use sonatina_triple::TargetTriple;
 use sonatina_verifier::{VerificationLevel, VerifierConfig, verify_module, verify_module_or_panic};
 use std::{
     collections::HashMap,
@@ -2450,29 +2454,29 @@ fn prune_unreachable_funcs_for_optimized_evm_snapshots(
     }
 }
 
-/// The Osaka backend with the profiles of `opt_pipeline`.
-fn evm_test_backend(opt_pipeline: EvmOptPipeline, stackify_reach_depth: u8) -> EvmBackend {
-    EvmBackend::new(Evm::new(sonatina_triple::TargetTriple {
-        architecture: Architecture::Evm,
-        vendor: Vendor::Ethereum,
-        operating_system: OperatingSystem::Evm(sonatina_triple::EvmVersion::Osaka),
-    }))
-    .with_stackify_reach_depth(stackify_reach_depth)
-    .with_late_cleanup_profile(match opt_pipeline {
-        EvmOptPipeline::O0 => LateCleanupProfile::Off,
-        EvmOptPipeline::O1 | EvmOptPipeline::O2 => LateCleanupProfile::Speed,
-        EvmOptPipeline::Os => LateCleanupProfile::Size,
-    })
-    .with_stackify_search_profile(match opt_pipeline {
-        EvmOptPipeline::O0 => StackifySearchProfile::Fast,
-        EvmOptPipeline::O1 => StackifySearchProfile::GreedyWide,
-        EvmOptPipeline::Os | EvmOptPipeline::O2 => StackifySearchProfile::Exact,
-    })
-    .with_immediate_materialization_mode(match opt_pipeline {
-        EvmOptPipeline::Os => ImmediateMaterializationMode::Size,
-        EvmOptPipeline::O2 => ImmediateMaterializationMode::Balanced,
-        EvmOptPipeline::O0 | EvmOptPipeline::O1 => ImmediateMaterializationMode::Gas,
-    })
+/// The backend for the fork of `triple`, with the profiles of `opt_pipeline`.
+fn evm_test_backend(
+    triple: TargetTriple,
+    opt_pipeline: EvmOptPipeline,
+    stackify_reach_depth: u8,
+) -> EvmBackend {
+    EvmBackend::new(Evm::new(triple))
+        .with_stackify_reach_depth(stackify_reach_depth)
+        .with_late_cleanup_profile(match opt_pipeline {
+            EvmOptPipeline::O0 => LateCleanupProfile::Off,
+            EvmOptPipeline::O1 | EvmOptPipeline::O2 => LateCleanupProfile::Speed,
+            EvmOptPipeline::Os => LateCleanupProfile::Size,
+        })
+        .with_stackify_search_profile(match opt_pipeline {
+            EvmOptPipeline::O0 => StackifySearchProfile::Fast,
+            EvmOptPipeline::O1 => StackifySearchProfile::GreedyWide,
+            EvmOptPipeline::Os | EvmOptPipeline::O2 => StackifySearchProfile::Exact,
+        })
+        .with_immediate_materialization_mode(match opt_pipeline {
+            EvmOptPipeline::Os => ImmediateMaterializationMode::Size,
+            EvmOptPipeline::O2 => ImmediateMaterializationMode::Balanced,
+            EvmOptPipeline::O0 | EvmOptPipeline::O1 => ImmediateMaterializationMode::Gas,
+        })
 }
 
 #[dir_test(
@@ -2526,7 +2530,7 @@ fn test_evm(fixture: Fixture<&str>) {
         })
         .collect();
 
-    let backend = evm_test_backend(opt_pipeline, stackify_reach_depth)
+    let backend = evm_test_backend(parsed.module.ctx.triple, opt_pipeline, stackify_reach_depth)
         .with_stackify_trace_capture(emit_stackify_trace);
 
     let prepared = backend.prepare_section(SectionWorkModule::from_roots(
@@ -2637,11 +2641,13 @@ fn test_evm(fixture: Fixture<&str>) {
         emit_symtab: false,
         emit_observability,
         emit_lowering: false,
+        emit_geas: evm_geas::binary().is_some(),
         verifier_cfg: VerifierConfig::for_level(VerificationLevel::Fast),
     };
 
     let artifacts = compile_all_objects(&parsed.module, &backend, &opts)
         .unwrap_or_else(|errs| panic!("{}: object compile failed: {errs:?}", fixture.path()));
+    evm_geas::check_artifacts(fixture.path(), &artifacts);
 
     let mut out = Vec::new();
     let opt_pipeline_suffix = if opt_pipeline == EvmOptPipeline::O0 {
@@ -3928,6 +3934,7 @@ fn test_evm_fixed_region(fixture: Fixture<&str>) {
         emit_symtab: false,
         emit_observability: false,
         emit_lowering: false,
+        emit_geas: evm_geas::binary().is_some(),
         verifier_cfg: VerifierConfig::for_level(VerificationLevel::Fast),
     };
     for opt_pipeline in [
@@ -3948,9 +3955,10 @@ fn test_evm_fixed_region(fixture: Fixture<&str>) {
         assert!(!cases.is_empty(), "{name}: missing evm.case directives");
         run_opt_pipeline(&mut parsed.module, opt_pipeline);
         prune_unreachable_funcs_for_optimized_evm_snapshots(&mut parsed.module, opt_pipeline);
-        let backend = evm_test_backend(opt_pipeline, stack_reach);
+        let backend = evm_test_backend(parsed.module.ctx.triple, opt_pipeline, stack_reach);
         let artifacts = compile_all_objects(&parsed.module, &backend, &opts)
             .unwrap_or_else(|errs| panic!("{name}: {errs:?}"));
+        evm_geas::check_artifacts(&name, &artifacts);
         let runtime = artifacts[0]
             .sections
             .iter()
@@ -3998,13 +4006,17 @@ object @Contract {
         emit_symtab: false,
         emit_observability: false,
         emit_lowering: false,
+        emit_geas: false,
         verifier_cfg: VerifierConfig::for_level(VerificationLevel::Fast),
     };
     for opt_pipeline in [EvmOptPipeline::O0, EvmOptPipeline::O1] {
         let parsed = parse_sona(source);
-        let artifacts =
-            compile_all_objects(&parsed.module, &evm_test_backend(opt_pipeline, 16), &opts)
-                .unwrap_or_else(|errs| panic!("{errs:?}"));
+        let artifacts = compile_all_objects(
+            &parsed.module,
+            &evm_test_backend(parsed.module.ctx.triple, opt_pipeline, 16),
+            &opts,
+        )
+        .unwrap_or_else(|errs| panic!("{errs:?}"));
         for (name, section) in &artifacts[0].sections {
             let ExecutionResult::Success {
                 output: Output::Call(output),
@@ -4036,6 +4048,7 @@ fn evm_frames_store_the_free_pointer_only_where_it_is_shared() {
         emit_symtab: false,
         emit_observability: false,
         emit_lowering: false,
+        emit_geas: false,
         verifier_cfg: VerifierConfig::for_level(VerificationLevel::Fast),
     };
     for (header, read, shares) in [
@@ -4089,9 +4102,12 @@ object @Contract {{
         for opt_pipeline in [EvmOptPipeline::O0, EvmOptPipeline::O1] {
             let mut parsed = parse_sona(&source);
             run_opt_pipeline(&mut parsed.module, opt_pipeline);
-            let artifacts =
-                compile_all_objects(&parsed.module, &evm_test_backend(opt_pipeline, 16), &opts)
-                    .unwrap_or_else(|errs| panic!("{errs:?}"));
+            let artifacts = compile_all_objects(
+                &parsed.module,
+                &evm_test_backend(parsed.module.ctx.triple, opt_pipeline, 16),
+                &opts,
+            )
+            .unwrap_or_else(|errs| panic!("{errs:?}"));
             let code = &artifacts[0].sections[0].bytes;
             // `DUP1 PUSH1 0x40 MSTORE` at frame entry, `SUB PUSH1 0x40 MSTORE`
             // at its exit.
@@ -4112,10 +4128,12 @@ fn assert_evm_cases_at_all_optimization_levels(name: &str, source: &str) {
         let parsed = parse_sona(source);
         let cases = evm_directives::parse_evm_cases(&parsed.debug.module_comments).unwrap();
         assert!(!cases.is_empty(), "{name}: missing evm.case directives");
-        let compiler = Compile::new(parsed.module, EvmCompiler::default()).with_opt_level(level);
+        let backend = EvmCompiler::default().with_geas(evm_geas::binary().is_some());
+        let compiler = Compile::new(parsed.module, backend).with_opt_level(level);
         let artifacts = compiler
             .compile()
             .unwrap_or_else(|errors| panic!("{name} {level:?}: {errors:?}"));
+        evm_geas::check_artifacts(&format!("{name} {level:?}"), &artifacts);
         let runtime = artifacts[0]
             .sections
             .iter()

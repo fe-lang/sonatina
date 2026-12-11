@@ -1,0 +1,54 @@
+target = "evm-ethereum-bogota"
+
+#! A frame data copy writes memory like a calldata copy: it overwrites the earlier store, which is
+#! then dead, and a later load reads the copied bytes instead of folding to the stored 7.
+# sameln: func public %frame_data_copy_hides_the_earlier_store(v0.i256) -> i256 {
+# not:         mstore
+# check:       evm_frame_data_copy v2 v0 32.i256 1.i256;
+# nextln:      v3.i256 = mload v1 i256;
+# nextln:      return v3;
+func public %frame_data_copy_hides_the_earlier_store(v0.i256) -> i256 {
+    block0:
+        v1.*i256 = alloca i256;
+        v2.i256 = ptr_to_int v1 i256;
+        mstore v1 7.i256 i256;
+        evm_frame_data_copy v2 v0 32.i256 1.i256;
+        v3.i256 = mload v1 i256;
+        return v3;
+}
+
+#! A store into the memory that evm_approve returns is not dead.
+# sameln: func public %store_before_approve_is_live() {
+# check:       mstore 0.i256 7.i256 i256;
+# nextln:      evm_approve 0.i256 32.i256 3.i256;
+func public %store_before_approve_is_live() {
+    block0:
+        mstore 0.i256 7.i256 i256;
+        # APPROVE_EXECUTION_AND_PAYMENT (3) approves both scopes.
+        evm_approve 0.i256 32.i256 3.i256;
+}
+
+#! A storage write before evm_approve commits with the call.
+# sameln: func public %storage_write_before_approve_is_live() {
+# check:       evm_sstore 1.i256 5.i256;
+# nextln:      evm_approve 0.i256 0.i256 3.i256;
+func public %storage_write_before_approve_is_live() {
+    block0:
+        evm_sstore 1.i256 5.i256;
+        # APPROVE_EXECUTION_AND_PAYMENT (3) approves both scopes.
+        evm_approve 0.i256 0.i256 3.i256;
+}
+
+#! Zero bytes do not clobber the stored word, but the frame lookup still runs.
+# sameln: func public %zero_length_copy_preserves_memory(v0.i256) -> i256 {
+# check:       evm_frame_data_copy v2 0.i256 0.i256 v0;
+# nextln:      return 7.i256;
+func public %zero_length_copy_preserves_memory(v0.i256) -> i256 {
+    block0:
+        v1.*i256 = alloca i256;
+        v2.i256 = ptr_to_int v1 i256;
+        mstore v1 7.i256 i256;
+        evm_frame_data_copy v2 0.i256 0.i256 v0;
+        v3.i256 = mload v1 i256;
+        return v3;
+}
