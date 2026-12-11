@@ -1481,11 +1481,21 @@ block0:
             stack.region(objs[0]),
             stack.region(objs[1])
         );
-        for obj in objs {
+        for &obj in &objs {
             assert!(
                 !stack.obj_facts[&obj].must_stable,
                 "pointer-free partial mcopy must not mark code-load alloca must_stable"
             );
         }
+        let placement = crate::isa::evm::placement_search::solve_func_placement(
+            &stack,
+            &stack.obj_facts,
+            false,
+            &crate::isa::evm::placement_search::ArenaCostModel::default(),
+        );
+        assert_eq!(placement.scratch_words, 1);
+        assert_eq!(placement.stable_words, 0);
+        assert_eq!(placement.scratch_offsets.get(&objs[0]), Some(&0));
+        assert_eq!(placement.scratch_offsets.get(&objs[1]), Some(&0));
     }
 }
