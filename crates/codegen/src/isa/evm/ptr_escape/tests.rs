@@ -1328,9 +1328,8 @@ fn private_hash_buffers_do_not_publish_unknown_heap_contents() {
 target = "evm-ethereum-osaka"
 func private %hash() -> i256 {
 block0:
-    v0.*i256 = evm_malloc 32.i256;
-    evm_mstore8 v0 1.i8;
-    v1.i256 = mload v0 i256;
+    v0.*i256 = int_to_ptr 4096.i256 *i256;
+    v1.i256 = ptr_to_int v0 i256;
     v2.*i256 = evm_malloc 32.i256;
     mstore v2 v1 i256;
     v3.i256 = evm_keccak256 v2 32.i256;
@@ -1357,9 +1356,8 @@ func public %box(v0.i256) -> i256 {
 block0:
     v1.*i256 = evm_malloc 32.i256;
     mstore v1 v0 i256;
-    v2.*i256 = evm_malloc 32.i256;
-    evm_mstore8 v2 1.i8;
-    v3.i256 = mload v2 i256;
+    v2.*i256 = int_to_ptr 4096.i256 *i256;
+    v3.i256 = ptr_to_int v2 i256;
     return v3;
 }
 "#,
