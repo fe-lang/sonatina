@@ -5181,16 +5181,16 @@ block3:
     evm_return 0.i256 64.i256;
 }
 
-func public %main(v0.i1) {
+func public %main(v0.i1, v1.i1) {
 block0:
     br v0 block1 block2;
 
 block1:
-    call %a 1.i1;
+    call %a v1;
     return;
 
 block2:
-    call %b 1.i1;
+    call %b v1;
     return;
 }
 "#,
@@ -5480,4 +5480,137 @@ block2:
         let addr = parsed.debug.value(read, "v1").expect("v1");
         assert_eq!(addrs[&read].contains(addr), names, "{arg}");
     }
+}
+
+#[test]
+fn uniform_const_call_arg_propagates_alloca_and_respects_boundaries() {
+    let parsed = parse_module(
+        r#"
+target = "evm-ethereum-osaka"
+
+func private %fold_buf(v0.*i256, v1.i256) -> i256 {
+block0:
+    v2.i256 = ptr_to_int v0 i256;
+    v3.i256 = add v2 32.i256;
+    mstore v3 v1 i256;
+    v4.i256 = evm_keccak256 v2 64.i256;
+    return v4;
+}
+
+func private %varying_buf(v0.*i256, v1.i256) -> i256 {
+block0:
+    v2.i256 = ptr_to_int v0 i256;
+    v3.i256 = add v2 32.i256;
+    mstore v3 v1 i256;
+    v4.i256 = evm_keccak256 v2 64.i256;
+    return v4;
+}
+
+func private %direct_load(v0.*i256) -> i256 {
+block0:
+    v1.i256 = mload v0 i256;
+    return v1;
+}
+
+func private %addr_taken(v0.*i256) -> i256 {
+block0:
+    v1.i256 = ptr_to_int v0 i256;
+    v2.i256 = add v1 16.i256;
+    v3.i256 = evm_mload v2;
+    return v3;
+}
+
+func private %self_rec(v0.*i256, v1.i256) -> i256 {
+block0:
+    v2.i1 = is_zero v1;
+    br v2 block1 block2;
+
+block1:
+    v3.i256 = ptr_to_int v0 i256;
+    v4.i256 = add v3 40.i256;
+    v7.i256 = evm_mload v4;
+    return v7;
+
+block2:
+    v5.i256 = sub v1 1.i256;
+    v6.i256 = call %self_rec v0 v5;
+    return v6;
+}
+
+func public %entry(v0.i256) -> i256 {
+block0:
+    v1.*[i256; 2] = alloca [i256; 2];
+    v2.*[i256; 2] = alloca [i256; 2];
+    v3.*i256 = bitcast v1 *i256;
+    v4.*i256 = bitcast v2 *i256;
+    v5.i256 = call %fold_buf v3 v0;
+    v6.i256 = call %fold_buf v3 v5;
+    v7.i256 = call %varying_buf v3 v6;
+    v8.i256 = call %varying_buf v4 v7;
+    v9.i256 = call %direct_load v3;
+    v10.i256 = call %addr_taken v3;
+    v11.i256 = sym_addr %addr_taken;
+    v12.i256 = call %self_rec v3 v0;
+    v13.i256 = add v8 v9;
+    v14.i256 = add v13 v10;
+    v15.i256 = add v14 v11;
+    v16.i256 = add v15 v12;
+    return v16;
+}
+"#,
+    )
+    .expect("module parses");
+
+    let backend = osaka_backend().with_late_cleanup_profile(LateCleanupProfile::Speed);
+    let entry = find_func(&parsed.module, "entry");
+    let fold_buf = find_func(&parsed.module, "fold_buf");
+    let varying_buf = find_func(&parsed.module, "varying_buf");
+    let direct_load = find_func(&parsed.module, "direct_load");
+    let addr_taken = find_func(&parsed.module, "addr_taken");
+    let self_rec = find_func(&parsed.module, "self_rec");
+
+    let prepared = backend
+        .prepare_section(work_module_with_entry(&parsed.module, &[entry], entry))
+        .expect("prepare should succeed");
+
+    let dump = |func| {
+        prepared
+            .module()
+            .func_store
+            .view(func, |f| FuncWriter::new(func, f).dump_string())
+    };
+
+    let fold_ir = dump(fold_buf);
+    assert!(
+        !fold_ir.contains("add v0") && !fold_ir.contains("evm_keccak256 v0"),
+        "uniform static alloca arg in %fold_buf should fold `add base 32` and `keccak256` base:\n{fold_ir}"
+    );
+    assert!(
+        fold_ir.contains(".i256 64.i256"),
+        "expected constant base in %fold_buf keccak:\n{fold_ir}"
+    );
+
+    let varying_ir = dump(varying_buf);
+    assert!(
+        varying_ir.contains("add v0 32.i256"),
+        "varying call-site args in %varying_buf must not be specialized:\n{varying_ir}"
+    );
+
+    let direct_ir = dump(direct_load);
+    assert!(
+        direct_ir.contains("evm_mload v0"),
+        "single-use non-folding %direct_load must keep stack arg instead of POP+PUSH:\n{direct_ir}"
+    );
+
+    let addr_taken_ir = dump(addr_taken);
+    assert!(
+        addr_taken_ir.contains("add v0 16.i256"),
+        "address-taken %addr_taken must not be specialized:\n{addr_taken_ir}"
+    );
+
+    let self_rec_ir = dump(self_rec);
+    assert!(
+        !self_rec_ir.contains("add v0"),
+        "self-recursive %self_rec passing its own param through should fold `add base 40`:\n{self_rec_ir}"
+    );
 }

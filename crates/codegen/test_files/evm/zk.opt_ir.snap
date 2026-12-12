@@ -1,6 +1,5 @@
 ---
 source: crates/codegen/tests/evm.rs
-assertion_line: 2516
 expression: opt_ir_snapshot
 input_file: test_files/evm/zk.sntn
 ---
@@ -121,10 +120,10 @@ func private %smt_root_from_calldata(v0.i256, v1.i256, v2.i256, v3.i256) -> i256
 
     block7:
         v80.i256 = phi (v125 block6) (v127 block8);
-        v34.i256 = add 1.i256 v52;
-        v57.i1 = lt v34 32.i256;
         v26.i256 = shr 1.i256 v54;
         v20.i256 = add 32.i256 v53;
+        v34.i256 = add 1.i256 v52;
+        v57.i1 = lt v34 32.i256;
         br v57 block4 block5;
 
     block8:
@@ -168,11 +167,11 @@ func private %smt_root_from_calldata(v0.i256, v1.i256, v2.i256, v3.i256) -> i256
 
     block16:
         v91.i256 = phi (v129 block15) (v131 block17);
-        v70.i256 = add 1.i256 v59;
-        v66.i1 = lt v70 32.i256;
         v63.i256 = shr 1.i256 v64;
         v50.i256 = add 32.i256 v74;
         v47.i256 = shr 1.i256 v60;
+        v70.i256 = add 1.i256 v59;
+        v66.i1 = lt v70 32.i256;
         br v66 block10 block11;
 
     block17:
@@ -230,10 +229,10 @@ func private %runtime__StorPtr_Evm___207f35a85ac4062e() {
         evm_revert 0.i256 0.i256;
 
     block55:
-        v186.i1 = is_zero v24;
         v21.i256 = evm_calldata_load 36.i256;
         v22.i256 = evm_calldata_load 68.i256;
         v23.i256 = evm_calldata_load 100.i256;
+        v186.i1 = is_zero v24;
         br v186 block23 block22;
 
     block22:
@@ -313,11 +312,11 @@ func private %runtime__StorPtr_Evm___207f35a85ac4062e() {
 
     block6:
         v42.i256 = evm_calldata_load 132.i256;
-        v90.i1 = eq 4294967295.i256 v42;
         v38.i256 = evm_calldata_load 4.i256;
         v39.i256 = evm_calldata_load 36.i256;
         v40.i256 = evm_calldata_load 68.i256;
         v41.i256 = evm_calldata_load 100.i256;
+        v90.i1 = eq 4294967295.i256 v42;
         br v90 block37 block35;
 
     block35:
@@ -350,10 +349,10 @@ func private %runtime__StorPtr_Evm___207f35a85ac4062e() {
     block40:
         v136.i256 = phi (v133 block39) (v135 block41);
         v137.i256 = phi (v132 block39) (v134 block41);
-        v138.i256 = add 1.i256 v147;
-        v153.i1 = lt v138 32.i256;
         v131.i256 = shr 1.i256 v149;
         v128.i256 = add 32.i256 v148;
+        v138.i256 = add 1.i256 v147;
+        v153.i1 = lt v138 32.i256;
         br v153 block37 block38;
 
     block41:
@@ -407,11 +406,11 @@ func private %runtime__StorPtr_Evm___207f35a85ac4062e() {
     block50:
         v116.i256 = phi (v113 block49) (v115 block51);
         v117.i256 = phi (v112 block49) (v114 block51);
-        v118.i256 = add 1.i256 v156;
-        v164.i1 = lt v118 32.i256;
         v111.i256 = shr 1.i256 v161;
         v104.i256 = add 32.i256 v158;
         v102.i256 = shr 1.i256 v157;
+        v118.i256 = add 1.i256 v156;
+        v164.i1 = lt v118 32.i256;
         br v164 block45 block46;
 
     block51:

@@ -114,8 +114,8 @@ func private %main_root() {
 
     block61:
         enum.assert_variant v241 #Ok;
-        v247.@layout_1 = enum.extract v241 #Ok 0.i256;
-        v261.i8 = extract_value v247 5.i256;
+        v250.@layout_1 = enum.extract v241 #Ok 0.i256;
+        v261.i8 = extract_value v250 5.i256;
         v262.i1 = is_zero v261;
         br v262 block67 block66;
 
@@ -131,13 +131,13 @@ func private %main_root() {
         v272.i8 = and v267 -3.i8;
         v273.i256 = bitcast v272 i256;
         v274.i8 = trunc v273 i8;
-        v291.i256 = extract_value v247 1.i256;
+        v291.i256 = extract_value v250 1.i256;
         v292.i256 = and v291 -31.i256;
         v293.i256 = zext v274 i256;
         v294.i256 = and v293 15.i256;
         v295.i256 = shl 1.i256 v294;
         v296.i256 = or v292 v295;
-        v297.i1 = extract_value v247 4.i256;
+        v297.i1 = extract_value v250 4.i256;
         br v297 block79 block80;
 
     block79:
@@ -151,7 +151,7 @@ func private %main_root() {
 
     block81:
         v307.i256 = phi (v299 block79) (v306 block80);
-        v308.i1 = extract_value v247 3.i256;
+        v308.i1 = extract_value v250 3.i256;
         br v308 block83 block84;
 
     block82:
@@ -165,13 +165,13 @@ func private %main_root() {
         v336.i256 = or v333 262144.i256;
         v338.i256 = and v336 -2.i256;
         v339.i256 = or v338 1.i256;
-        v340.i256 = extract_value v247 0.i256;
+        v340.i256 = extract_value v250 0.i256;
         v341.@layout_4 = agg.make @layout_4 v340 v339;
         v342.@layout_5 = enum.make @layout_5 #Ok v341;
         jump block2;
 
     block84:
-        v309.i1 = extract_value v247 2.i256;
+        v309.i1 = extract_value v250 2.i256;
         br v309 block83 block82;
 
     block89:

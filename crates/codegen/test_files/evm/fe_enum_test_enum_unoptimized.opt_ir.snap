@@ -35,15 +35,15 @@ func private %__EnumContract_runtime() {
         evm_revert 0.i256 0.i256;
 
     block13:
-        v18.i256 = evm_calldata_load 0.i256;
-        v20.i256 = shr 224.i256 v18;
-        v21.i32 = trunc v20 i32;
         v31.objref<@__fe_obj_SolDecoder_1> = obj.alloc @__fe_obj_SolDecoder_1;
         v34.objref<@__fe_obj_Cursor_0> = obj.proj v31 0.i256;
         v35.objref<i256> = obj.proj v34 0.i256;
         obj.store v35 0.i256;
         v39.objref<i256> = obj.proj v34 1.i256;
         obj.store v39 4.i256;
+        v18.i256 = evm_calldata_load 0.i256;
+        v20.i256 = shr 224.i256 v18;
+        v21.i32 = trunc v20 i32;
         br_table v21 block1 (1817627404.i32 block2) (1163776883.i32 block25) (-722541534.i32 block4);
 
     block1:

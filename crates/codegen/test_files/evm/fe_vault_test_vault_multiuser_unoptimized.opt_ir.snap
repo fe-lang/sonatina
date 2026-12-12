@@ -35,15 +35,15 @@ func private %__Vault_runtime() {
         evm_revert 0.i256 0.i256;
 
     block72:
-        v135.i256 = evm_calldata_load 0.i256;
-        v137.i256 = shr 224.i256 v135;
-        v138.i32 = trunc v137 i32;
         v139.objref<@__fe_obj_SolDecoder_3> = obj.alloc @__fe_obj_SolDecoder_3;
         v140.objref<@__fe_obj_Cursor_2> = obj.proj v139 0.i256;
         v141.objref<i256> = obj.proj v140 0.i256;
         obj.store v141 0.i256;
         v142.objref<i256> = obj.proj v140 1.i256;
         obj.store v142 4.i256;
+        v135.i256 = evm_calldata_load 0.i256;
+        v137.i256 = shr 224.i256 v135;
+        v138.i32 = trunc v137 i32;
         br_table v138 block1 (1.i32 block2) (2.i32 block3) (3.i32 block4) (4.i32 block5) (5.i32 block6) (6.i32 block7);
 
     block1:
@@ -251,15 +251,15 @@ func private %__VaultUser_runtime() {
         evm_revert 0.i256 0.i256;
 
     block11:
-        v37.i256 = evm_calldata_load 0.i256;
-        v39.i256 = shr 224.i256 v37;
-        v40.i32 = trunc v39 i32;
         v41.objref<@__fe_obj_SolDecoder_3> = obj.alloc @__fe_obj_SolDecoder_3;
         v42.objref<@__fe_obj_Cursor_2> = obj.proj v41 0.i256;
         v43.objref<i256> = obj.proj v42 0.i256;
         obj.store v43 0.i256;
         v44.objref<i256> = obj.proj v42 1.i256;
         obj.store v44 4.i256;
+        v37.i256 = evm_calldata_load 0.i256;
+        v39.i256 = shr 224.i256 v37;
+        v40.i32 = trunc v39 i32;
         br_table v40 block1 (16.i32 block2) (17.i32 block3) (18.i32 block4);
 
     block1:

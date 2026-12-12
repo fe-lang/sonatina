@@ -56,7 +56,7 @@ use super::{
         },
         lazy_frame::{FrameSummary, compute_frame_summary, compute_machine_frame_roots},
         lower::lower_section_to_machine,
-        pipeline::run_machine_opt_pipeline,
+        pipeline::run_machine_opt_pipeline_with_const_arg_excluded,
         placement::{
             EvmMemoryPlacementPlan, MallocPlacement, MemoryPlacementSection,
             compute_semantic_memory_placement,
@@ -952,6 +952,20 @@ fn prepare_machine_section_after_pipeline(
     )?;
     let allocation_addrs =
         fixed_slots::allocation_addresses(source_module, &funcs, work.entry(), &pre_analyses);
+    let mut const_arg_excluded: FxHashSet<FuncRef> = FxHashSet::default();
+    const_arg_excluded.insert(work.entry());
+    const_arg_excluded.extend(work.includes().iter().copied());
+    for &func in &funcs {
+        source_module.func_store.view(func, |function| {
+            for block in function.layout.iter_block() {
+                for inst in function.layout.iter_inst(block) {
+                    if let Some(target) = fixed_slots::func_address_taken(function, inst) {
+                        const_arg_excluded.insert(target);
+                    }
+                }
+            }
+        });
+    }
     let mut fixed_slot_effects = FxHashSet::default();
     let mut backend_spills = BackendSpillPlan::default();
     let mut last_convergence_error = None;
@@ -999,12 +1013,13 @@ fn prepare_machine_section_after_pipeline(
                 })
                 .collect()
         });
-        run_machine_opt_pipeline(
+        run_machine_opt_pipeline_with_const_arg_excluded(
             machine.work.module(),
             &funcs,
             backend.late_cleanup_profile,
             backend.switch_lowering_strategy,
             backend.stackify_reach_depth,
+            Some(&const_arg_excluded),
             recorder.as_mut(),
         )?;
         machine.source_to_machine.retain_live(machine.work.module());
