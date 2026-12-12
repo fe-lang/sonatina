@@ -11,9 +11,10 @@ use std::{
 
 use clap::{Parser, Subcommand};
 use sonatina_codegen::{
-    Compile, EvmCompile, OptLevel as CodegenOptLevel,
+    Compile, EvmCompile, OptLevel as CodegenOptLevel, RunsTarget,
     object::{ObjectArtifact, SectionArtifact},
     optim::pipeline::Pipeline,
+    runtime_section_overflows,
 };
 use sonatina_cranelift::CraneliftObjectBackend;
 use sonatina_ir::{ir_writer::ModuleWriter, module::Module};
@@ -60,9 +61,23 @@ enum Command {
         #[arg(short = 'p', long = "profile")]
         profile: bool,
 
-        /// Build optimization level: 0, 1, 2, or s
-        #[arg(short = 'O', long = "opt-level", value_name = "LEVEL", default_value = "0", value_parser = parse_build_opt_level)]
-        opt_level: BuildOptLevel,
+        /// Build optimization level: 0, 1, 2, or s (defaults to 0, or 2 when
+        /// --optimize-runs is set; cannot be combined with 0 or s when
+        /// --optimize-runs is set)
+        #[arg(short = 'O', long = "opt-level", value_name = "LEVEL", value_parser = parse_build_opt_level)]
+        opt_level: Option<BuildOptLevel>,
+
+        /// Expected number of executions of deployed EVM runtime code, or `max`
+        /// to maximize runtime gas savings within the runtime byte cap (defaults
+        /// to -O 2 when -O is omitted; incompatible with -O 0 and -O s)
+        #[arg(long = "optimize-runs", value_name = "RUNS|max", value_parser = parse_optimize_runs)]
+        optimize_runs: Option<RunsTarget>,
+
+        /// Maximum deployed EVM runtime section size in bytes, or `none` to
+        /// disable EIP-170 budget recovery (defaults to 24576 on -O 2 and
+        /// --optimize-runs builds)
+        #[arg(long = "max-runtime-bytes", value_name = "BYTES|none", value_parser = parse_max_runtime_bytes)]
+        max_runtime_bytes: Option<MaxRuntimeBytesArg>,
 
         /// Also write the selected EVM section as <input>.evm.geas
         #[arg(long)]
@@ -71,6 +86,21 @@ enum Command {
         /// Input Sonatina IR file
         input: PathBuf,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MaxRuntimeBytesArg {
+    Limit(usize),
+    Unlimited,
+}
+
+impl MaxRuntimeBytesArg {
+    fn into_option(self) -> Option<usize> {
+        match self {
+            Self::Limit(n) => Some(n),
+            Self::Unlimited => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,9 +132,60 @@ fn main() {
             profile,
             opt_level,
             emit_geas,
-        } => run_build(&input, profile, opt_level, emit_geas),
+            optimize_runs,
+            max_runtime_bytes,
+        } => run_build(
+            &input,
+            profile,
+            opt_level,
+            emit_geas,
+            optimize_runs,
+            max_runtime_bytes,
+        ),
     };
     process::exit(exit_code);
+}
+
+fn resolve_build_opt_level(
+    opt_level: Option<BuildOptLevel>,
+    optimize_runs: Option<RunsTarget>,
+    max_runtime_bytes: Option<MaxRuntimeBytesArg>,
+) -> Result<BuildOptLevel, String> {
+    let resolved = match (opt_level, optimize_runs) {
+        (Some(BuildOptLevel::O0), Some(_)) => {
+            return Err("--optimize-runs cannot be used with -O 0".to_string());
+        }
+        (Some(BuildOptLevel::Os), Some(_)) => {
+            return Err(
+                "--optimize-runs cannot be used with -O s; use --optimize-runs 0 to minimize deploy size"
+                    .to_string(),
+            );
+        }
+        (Some(level), _) => level,
+        (None, Some(_)) => BuildOptLevel::O2,
+        (None, None) => BuildOptLevel::O0,
+    };
+    if resolved == BuildOptLevel::O0 && max_runtime_bytes.is_some() {
+        return Err(
+            "--max-runtime-bytes cannot be used with -O 0 (specify -O 1, -O 2, -O s, or --optimize-runs)"
+                .to_string(),
+        );
+    }
+    Ok(resolved)
+}
+
+fn parse_optimize_runs(value: &str) -> Result<RunsTarget, String> {
+    value.parse()
+}
+
+fn parse_max_runtime_bytes(value: &str) -> Result<MaxRuntimeBytesArg, String> {
+    if value.eq_ignore_ascii_case("none") {
+        return Ok(MaxRuntimeBytesArg::Unlimited);
+    }
+    value
+        .parse::<usize>()
+        .map(MaxRuntimeBytesArg::Limit)
+        .map_err(|_| format!("expected a non-negative byte count or `none`, got `{value}`"))
 }
 
 fn parse_build_opt_level(level: &str) -> Result<BuildOptLevel, String> {
@@ -180,7 +261,21 @@ fn run_optimize(input: &Path, profile: bool) -> i32 {
     0
 }
 
-fn run_build(input: &Path, profile: bool, opt_level: BuildOptLevel, emit_geas: bool) -> i32 {
+fn run_build(
+    input: &Path,
+    profile: bool,
+    opt_level: Option<BuildOptLevel>,
+    emit_geas: bool,
+    optimize_runs: Option<RunsTarget>,
+    max_runtime_bytes: Option<MaxRuntimeBytesArg>,
+) -> i32 {
+    let opt_level = match resolve_build_opt_level(opt_level, optimize_runs, max_runtime_bytes) {
+        Ok(level) => level,
+        Err(err) => {
+            eprintln!("error: {err}");
+            return 1;
+        }
+    };
     let profiler = Profiler::start(profile);
     let total_start = Instant::now();
     let mut stages = Vec::new();
@@ -202,6 +297,14 @@ fn run_build(input: &Path, profile: bool, opt_level: BuildOptLevel, emit_geas: b
     if parsed.module.ctx.triple.architecture != Architecture::Evm {
         if emit_geas {
             eprintln!("error: --emit-geas requires an EVM target");
+            return 1;
+        }
+        if optimize_runs.is_some() {
+            eprintln!("error: --optimize-runs requires an EVM target");
+            return 1;
+        }
+        if max_runtime_bytes.is_some() {
+            eprintln!("error: --max-runtime-bytes requires an EVM target");
             return 1;
         }
         let object = match measure_stage(&mut stages, "codegen", || {
@@ -235,7 +338,13 @@ fn run_build(input: &Path, profile: bool, opt_level: BuildOptLevel, emit_geas: b
     }
 
     let artifacts = match measure_stage(&mut stages, "codegen", || {
-        compile_artifacts(parsed.module, opt_level, emit_geas)
+        compile_artifacts(
+            parsed.module,
+            opt_level,
+            emit_geas,
+            optimize_runs,
+            max_runtime_bytes,
+        )
     }) {
         Ok(artifacts) => artifacts,
         Err(code) => return code,
@@ -340,18 +449,33 @@ fn compile_artifacts(
     module: Module,
     opt_level: BuildOptLevel,
     emit_geas: bool,
+    optimize_runs: Option<RunsTarget>,
+    max_runtime_bytes: Option<MaxRuntimeBytesArg>,
 ) -> Result<Vec<ObjectArtifact>, i32> {
-    EvmCompile::new(module)
+    let mut compile = EvmCompile::new(module)
         .with_opt_level(opt_level.codegen())
         .with_geas(emit_geas)
-        .compile()
-        .map_err(|errors| {
-            eprintln!("error: object compilation failed:");
-            for error in errors {
-                eprintln!("  {error:?}");
-            }
-            1
-        })
+        .with_optimize_runs(optimize_runs);
+    if let Some(limit) = max_runtime_bytes {
+        compile = compile.with_max_runtime_bytes(limit.into_option());
+    }
+    let effective_limit = compile.effective_max_runtime_bytes();
+    let artifacts = compile.compile_with_post_opt(|_| {}).map_err(|errors| {
+        eprintln!("error: object compilation failed:");
+        for error in errors {
+            eprintln!("  {error:?}");
+        }
+        1
+    })?;
+    if let Some(limit) = effective_limit {
+        for overflow in runtime_section_overflows(compile.module(), &artifacts, limit) {
+            eprintln!(
+                "warning: object `{}` section `{}` is {} bytes, exceeding max runtime limit of {} bytes",
+                overflow.object, overflow.section, overflow.bytes, overflow.limit
+            );
+        }
+    }
+    Ok(artifacts)
 }
 
 fn select_artifact(artifacts: &[ObjectArtifact]) -> Result<&ObjectArtifact, String> {
@@ -724,7 +848,10 @@ mod tests {
     use clap::Parser;
     use object::{Object, ObjectSymbol};
 
-    use super::{BuildOptLevel, Cli, Command, geas_generator, run_build};
+    use super::{
+        BuildOptLevel, Cli, Command, MaxRuntimeBytesArg, RunsTarget, geas_generator,
+        resolve_build_opt_level, run_build,
+    };
 
     #[test]
     fn geas_cli_header_with_revision_and_without_it() {
@@ -771,13 +898,22 @@ object @Contract {
                         profile,
                         opt_level,
                         emit_geas,
+                        optimize_runs,
+                        max_runtime_bytes,
                     },
             } = Cli::try_parse_from(args).unwrap()
             else {
                 panic!("expected build command")
             };
             assert_eq!(emit_geas, emit);
-            run_build(&input, profile, opt_level, emit_geas)
+            run_build(
+                &input,
+                profile,
+                opt_level,
+                emit_geas,
+                optimize_runs,
+                max_runtime_bytes,
+            )
         };
         let listing = dir.join("stop.evm.geas");
         assert_eq!(build(&evm, false), 0);
@@ -818,7 +954,10 @@ object @Contract {
             ),
         )
         .unwrap();
-        assert_eq!(run_build(&input, false, BuildOptLevel::O2, false), 0);
+        assert_eq!(
+            run_build(&input, false, Some(BuildOptLevel::O2), false, None, None),
+            0
+        );
         let bytes = fs::read(dir.join("add.o")).unwrap();
         let object = object::File::parse(&*bytes).unwrap();
         assert!(object.symbols().any(|symbol| {
@@ -833,10 +972,17 @@ object @Contract {
         let cli = Cli::try_parse_from(["sonatina", "build", "foo.sntn"]).unwrap();
         match cli.command {
             Command::Build {
-                input, opt_level, ..
+                input,
+                opt_level,
+                optimize_runs,
+                max_runtime_bytes,
+                ..
             } => {
                 assert_eq!(input, PathBuf::from("foo.sntn"));
-                assert_eq!(opt_level, BuildOptLevel::O0);
+                assert_eq!(
+                    resolve_build_opt_level(opt_level, optimize_runs, max_runtime_bytes),
+                    Ok(BuildOptLevel::O0)
+                );
             }
             _ => panic!("expected build command"),
         }
@@ -847,10 +993,17 @@ object @Contract {
         let cli = Cli::try_parse_from(["sonatina", "build", "foo.sntn", "-O2"]).unwrap();
         match cli.command {
             Command::Build {
-                input, opt_level, ..
+                input,
+                opt_level,
+                optimize_runs,
+                max_runtime_bytes,
+                ..
             } => {
                 assert_eq!(input, PathBuf::from("foo.sntn"));
-                assert_eq!(opt_level, BuildOptLevel::O2);
+                assert_eq!(
+                    resolve_build_opt_level(opt_level, optimize_runs, max_runtime_bytes),
+                    Ok(BuildOptLevel::O2)
+                );
             }
             _ => panic!("expected build command"),
         }
@@ -860,15 +1013,110 @@ object @Contract {
     fn build_accepts_o1_and_os() {
         let cli = Cli::try_parse_from(["sonatina", "build", "foo.sntn", "-O1"]).unwrap();
         match cli.command {
-            Command::Build { opt_level, .. } => assert_eq!(opt_level, BuildOptLevel::O1),
+            Command::Build {
+                opt_level,
+                optimize_runs,
+                max_runtime_bytes,
+                ..
+            } => assert_eq!(
+                resolve_build_opt_level(opt_level, optimize_runs, max_runtime_bytes),
+                Ok(BuildOptLevel::O1)
+            ),
             _ => panic!("expected build command"),
         }
 
         let cli = Cli::try_parse_from(["sonatina", "build", "foo.sntn", "-Os"]).unwrap();
         match cli.command {
-            Command::Build { opt_level, .. } => assert_eq!(opt_level, BuildOptLevel::Os),
+            Command::Build {
+                opt_level,
+                optimize_runs,
+                max_runtime_bytes,
+                ..
+            } => assert_eq!(
+                resolve_build_opt_level(opt_level, optimize_runs, max_runtime_bytes),
+                Ok(BuildOptLevel::Os)
+            ),
             _ => panic!("expected build command"),
         }
+    }
+
+    #[test]
+    fn build_accepts_optimize_runs_finite_and_max_and_max_runtime_bytes() {
+        let cli = Cli::try_parse_from([
+            "sonatina",
+            "build",
+            "foo.sntn",
+            "--optimize-runs",
+            "max",
+            "--max-runtime-bytes",
+            "20000",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Build {
+                opt_level,
+                optimize_runs,
+                max_runtime_bytes,
+                ..
+            } => {
+                assert_eq!(optimize_runs, Some(RunsTarget::MaxRuntime));
+                assert_eq!(max_runtime_bytes, Some(MaxRuntimeBytesArg::Limit(20_000)));
+                assert_eq!(
+                    resolve_build_opt_level(opt_level, optimize_runs, max_runtime_bytes),
+                    Ok(BuildOptLevel::O2)
+                );
+            }
+            _ => panic!("expected build command"),
+        }
+
+        let cli = Cli::try_parse_from([
+            "sonatina",
+            "build",
+            "foo.sntn",
+            "-O2",
+            "--optimize-runs",
+            "200",
+            "--max-runtime-bytes",
+            "none",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Build {
+                opt_level,
+                optimize_runs,
+                max_runtime_bytes,
+                ..
+            } => {
+                assert_eq!(optimize_runs, Some(RunsTarget::Finite(200)));
+                assert_eq!(max_runtime_bytes, Some(MaxRuntimeBytesArg::Unlimited));
+                assert_eq!(
+                    resolve_build_opt_level(opt_level, optimize_runs, max_runtime_bytes),
+                    Ok(BuildOptLevel::O2)
+                );
+            }
+            _ => panic!("expected build command"),
+        }
+
+        assert!(
+            resolve_build_opt_level(Some(BuildOptLevel::O0), Some(RunsTarget::Finite(200)), None)
+                .is_err()
+        );
+        assert!(
+            resolve_build_opt_level(Some(BuildOptLevel::Os), Some(RunsTarget::Finite(0)), None)
+                .is_err()
+        );
+        assert!(
+            resolve_build_opt_level(
+                Some(BuildOptLevel::O0),
+                None,
+                Some(MaxRuntimeBytesArg::Limit(100))
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_build_opt_level(None, None, Some(MaxRuntimeBytesArg::Limit(100))).is_err(),
+            "implicit -O 0 with --max-runtime-bytes must be rejected"
+        );
     }
 
     #[test]

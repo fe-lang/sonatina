@@ -16,7 +16,8 @@ use crate::{
 
 use super::{
     super::{
-        EvmBackend, ImmediateMaterializationMode, LateCleanupProfile, SwitchLoweringStrategy,
+        EvmBackend, ImmediateMaterializationMode, LateCleanupProfile, RunsTarget,
+        SwitchLoweringStrategy,
         fixed_slots::{FixedSlotConflicts, FixedSlotSummaries, SlotBytes},
         memory_plan::MachineStackifyAnalysis,
     },
@@ -171,8 +172,12 @@ fn prepare_machine_stackify_analysis(
     let mut cfg = ControlFlowGraph::new();
     cfg.compute(function);
 
+    let runs_target = backend.effective_runs_for_func(function.ctx(), func);
     let use_jump_tables = backend.switch_lowering_strategy == SwitchLoweringStrategy::Auto
-        && backend.late_cleanup_profile == LateCleanupProfile::Speed;
+        && match runs_target {
+            Some(target) => !target.is_min_size(),
+            None => backend.late_cleanup_profile == LateCleanupProfile::Speed,
+        };
 
     // `StackifyEdgeSplitter` subsumes critical-edge splitting and additionally splits in-cycle
     // multiway edges, establishing stackify's edge preconditions (see `stackalloc::stackify`).
@@ -216,6 +221,7 @@ fn prepare_machine_stackify_analysis(
     )
     .with_search_profile(backend.stackify_search_profile)
     .with_hot_immediate_caching()
+    .with_runs_target(runs_target)
     .with_entry_stack_record(backend.record_lowering)
     .with_immediate_materialization_mode(backend.immediate_materialization_mode)
     .with_jump_tables(use_jump_tables);
@@ -223,7 +229,12 @@ fn prepare_machine_stackify_analysis(
         builder = builder.with_scratch_slots(barred);
     }
 
-    if backend.immediate_materialization_mode == ImmediateMaterializationMode::Size {
+    let use_size_hot_imm = match runs_target {
+        Some(RunsTarget::Finite(runs)) => runs <= 50,
+        Some(RunsTarget::MaxRuntime) => false,
+        None => backend.immediate_materialization_mode == ImmediateMaterializationMode::Size,
+    };
+    if use_size_hot_imm {
         builder = builder
             .with_hot_immediate_min_block_uses(HOT_IMMEDIATE_SIZE_MIN_BLOCK_USES)
             .with_hot_immediate_min_materialization_bytes(

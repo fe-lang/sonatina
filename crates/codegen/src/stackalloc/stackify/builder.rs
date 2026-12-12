@@ -4,8 +4,9 @@ use crate::{
     cfg_scc::CfgSccAnalysis,
     domtree::DomTree,
     isa::evm::{
-        ImmediateMaterializationMode, immediate_materialization_code_len_for_mode,
-        immediate_materialization_plan_for_mode, static_arena_alloc::StackObjId,
+        ImmediateMaterializationMode, RunsTarget, immediate_materialization_code_len_for_mode,
+        immediate_materialization_code_len_for_runs, immediate_materialization_plan_for_mode,
+        static_arena_alloc::StackObjId,
     },
     liveness::Liveness,
     stackalloc::{Action, normalize_value_alias_map},
@@ -170,6 +171,7 @@ pub struct StackifyBuilder<'a> {
     cache_hot_immediates: bool,
     hot_immediate_min_block_uses: u32,
     hot_immediate_min_materialization_bytes: usize,
+    runs_target: Option<RunsTarget>,
     record_entry_stacks: bool,
     use_jump_tables: bool,
     imm_mode: ImmediateMaterializationMode,
@@ -198,6 +200,7 @@ pub(super) struct StackifyContext<'a> {
     pub(super) value_aliases: SecondaryMap<ValueId, Option<ValueId>>,
     pub(super) remat_actions: SecondaryMap<ValueId, Option<Action>>,
     pub(super) stack_cached_immediates: FxHashSet<I256>,
+    pub(super) runs_target: Option<RunsTarget>,
     pub(super) record_entry_stacks: bool,
     pub(super) use_jump_tables: bool,
     pub(super) imm_mode: ImmediateMaterializationMode,
@@ -252,6 +255,7 @@ impl<'a> StackifyBuilder<'a> {
             hot_immediate_min_block_uses: HOT_IMMEDIATE_DEFAULT_MIN_BLOCK_USES,
             hot_immediate_min_materialization_bytes:
                 HOT_IMMEDIATE_DEFAULT_MIN_MATERIALIZATION_BYTES,
+            runs_target: None,
             record_entry_stacks: false,
             use_jump_tables: false,
             imm_mode: ImmediateMaterializationMode::Balanced,
@@ -304,6 +308,11 @@ impl<'a> StackifyBuilder<'a> {
 
     pub(crate) fn with_hot_immediate_min_materialization_bytes(mut self, bytes: usize) -> Self {
         self.hot_immediate_min_materialization_bytes = bytes;
+        self
+    }
+
+    pub(crate) fn with_runs_target(mut self, runs_target: Option<RunsTarget>) -> Self {
+        self.runs_target = runs_target;
         self
     }
 
@@ -390,6 +399,7 @@ impl<'a> StackifyBuilder<'a> {
                 self.hot_immediate_min_block_uses,
                 self.hot_immediate_min_materialization_bytes,
                 self.imm_mode,
+                self.runs_target,
             ));
         }
 
@@ -434,6 +444,7 @@ impl<'a> StackifyBuilder<'a> {
             value_aliases,
             remat_actions,
             stack_cached_immediates,
+            runs_target: self.runs_target,
             record_entry_stacks: self.record_entry_stacks,
             use_jump_tables: self.use_jump_tables,
             imm_mode: self.imm_mode,
@@ -630,6 +641,7 @@ fn compute_hot_stack_cached_immediates(
     min_block_uses: u32,
     min_materialization_bytes: usize,
     imm_mode: ImmediateMaterializationMode,
+    runs_target: Option<RunsTarget>,
 ) -> FxHashSet<I256> {
     let mut hot = FxHashSet::default();
 
@@ -647,9 +659,11 @@ fn compute_hot_stack_cached_immediates(
 
                 let entry = counts.entry(imm.as_i256()).or_insert((0, 0));
                 entry.0 += 1;
-                entry.1 = entry
-                    .1
-                    .max(immediate_materialization_code_len_for_mode(imm, imm_mode));
+                let code_len = match runs_target {
+                    Some(runs) => immediate_materialization_code_len_for_runs(imm, runs),
+                    None => immediate_materialization_code_len_for_mode(imm, imm_mode),
+                };
+                entry.1 = entry.1.max(code_len);
             }
         }
 

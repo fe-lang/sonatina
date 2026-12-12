@@ -1,6 +1,9 @@
 use crate::{
     bitset::BitSet,
-    isa::evm::{ImmediateMaterializationMode, immediate_materialization_cost_i256_for_mode},
+    isa::evm::{
+        ImmediateMaterializationMode, RunsTarget, immediate_materialization_cost_i256_for_mode,
+        immediate_materialization_cost_i256_for_runs,
+    },
 };
 use rustc_hash::{FxHashMap, FxHasher};
 use smallvec::{SmallVec, smallvec};
@@ -74,6 +77,7 @@ pub(super) trait CostModel {
 pub(super) struct EstimatedCostModel {
     pub(super) load_cost: Cost,
     pub(super) imm_mode: ImmediateMaterializationMode,
+    pub(super) runs_target: Option<RunsTarget>,
 }
 
 impl Default for EstimatedCostModel {
@@ -81,42 +85,79 @@ impl Default for EstimatedCostModel {
         Self {
             load_cost: Cost { gas: 15, bytes: 7 },
             imm_mode: ImmediateMaterializationMode::Balanced,
+            runs_target: None,
         }
     }
 }
 
 impl EstimatedCostModel {
-    pub(super) fn with_imm_mode(imm_mode: ImmediateMaterializationMode) -> Self {
+    pub(super) fn with_imm_mode_and_runs_target(
+        imm_mode: ImmediateMaterializationMode,
+        runs_target: Option<RunsTarget>,
+    ) -> Self {
         Self {
             imm_mode,
+            runs_target,
             ..Self::default()
+        }
+    }
+
+    pub(super) fn weighted(self, raw_gas: u32, raw_bytes: u32) -> Cost {
+        match self.runs_target {
+            None | Some(RunsTarget::MaxRuntime) => Cost {
+                gas: raw_gas,
+                bytes: raw_bytes,
+            },
+            Some(RunsTarget::Finite(0)) => Cost {
+                gas: raw_bytes,
+                bytes: raw_gas,
+            },
+            Some(RunsTarget::Finite(runs)) => {
+                // Combine `runs * gas + 200 * bytes` into a bounded `u32`
+                // primary objective so A* heuristics remain admissible and
+                // overflow-free across stack normalization sequences.
+                let score = if runs <= 200 {
+                    raw_gas
+                        .saturating_mul(runs as u32)
+                        .saturating_add(raw_bytes.saturating_mul(200))
+                } else {
+                    let byte_weight = (40_000u64 / runs) as u32;
+                    raw_gas
+                        .saturating_mul(200)
+                        .saturating_add(raw_bytes.saturating_mul(byte_weight))
+                };
+                Cost {
+                    gas: score,
+                    bytes: raw_bytes,
+                }
+            }
         }
     }
 }
 
 impl CostModel for EstimatedCostModel {
     fn cost_pop(&self) -> Cost {
-        Cost { gas: 2, bytes: 1 }
+        self.weighted(2, 1)
     }
 
     fn cost_dup(&self, _pos: u8) -> Cost {
-        Cost { gas: 3, bytes: 1 }
+        self.weighted(3, 1)
     }
 
     fn cost_swap(&self, _depth: u8) -> Cost {
-        Cost { gas: 3, bytes: 1 }
+        self.weighted(3, 1)
     }
 
     fn cost_push_imm(&self, imm: I256) -> Cost {
-        let cost = immediate_materialization_cost_i256_for_mode(imm, self.imm_mode);
-        Cost {
-            gas: cost.gas,
-            bytes: cost.bytes,
-        }
+        let cost = match self.runs_target {
+            Some(runs) => immediate_materialization_cost_i256_for_runs(imm, runs),
+            None => immediate_materialization_cost_i256_for_mode(imm, self.imm_mode),
+        };
+        self.weighted(cost.gas, cost.bytes)
     }
 
     fn cost_load(&self, _v: ValueId) -> Cost {
-        self.load_cost
+        self.weighted(self.load_cost.gas, self.load_cost.bytes)
     }
 }
 

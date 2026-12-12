@@ -11,7 +11,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use sonatina_ir::{
     ControlFlowGraph, Function,
     module::{FuncRef, Module},
@@ -25,6 +25,7 @@ use crate::{
     },
     compile::OptLevel,
     domtree::DomTree,
+    isa::evm::{EvmCostPolicy, RunsTarget},
     loop_analysis::LoopTree,
     object::lowering::StepKind,
     transform::aggregate::{
@@ -58,7 +59,7 @@ use super::{
     load_store::LoadStoreSolver,
     loop_rotate::LoopRotate,
     loop_strength_reduce::LoopStrengthReduce,
-    loop_unroll::LoopUnroll,
+    loop_unroll::{LoopUnroll, RuntimeSizeBudget, SectionUnrollStats, run_loop_unroll_for_policy},
     merge_index_checks::MergeIndexChecks,
     multi_result_legalize::legalize_multi_result,
     narrow_object_loads::NarrowObjectLoads,
@@ -129,8 +130,12 @@ pub enum Pass {
     /// condition (native pipelines only).
     BoolPhiFold,
     /// Turn trees of branches on comparisons of one integer with constants into
-    /// a `br_table` (native pipelines only).
+    /// a `br_table` (native pipelines only, up to 64-bit integer keys).
     SwitchFormation,
+    /// EVM-safe switch formation: small unsigned `i256` keys (`< u64::MAX`)
+    /// with at most 1 key per replaced comparison so range checks are not
+    /// expanded into equality chains.
+    SwitchFormationEvm,
     /// Fuse an unsigned comparison with the subtractions of its operands it
     /// dominates into `usubo` (native pipelines only).
     CompareSubFusion,
@@ -291,6 +296,11 @@ impl Pass {
                 needs_func_behavior: false,
                 invalidates_func_behavior: true,
             },
+            Pass::SwitchFormationEvm => PassInfo {
+                name: "switch_formation_evm",
+                needs_func_behavior: false,
+                invalidates_func_behavior: true,
+            },
             Pass::CompareSubFusion => PassInfo {
                 name: "compare_sub_fusion",
                 needs_func_behavior: false,
@@ -376,6 +386,11 @@ pub enum Step {
     PromoteObjectArgs,
     /// Remove unreachable function definitions rooted at object `entry`/`include` directives.
     DeadFuncElim,
+    /// Run `EvmCostPolicy`-driven loop unrolling across runtime sections.
+    LoopUnrollPolicy {
+        policy: EvmCostPolicy,
+        runtime_size_budget: RuntimeSizeBudget,
+    },
 }
 
 impl Step {
@@ -386,8 +401,20 @@ impl Step {
             Step::DeadArgElim => "dead_arg_elim",
             Step::PromoteObjectArgs => "promote_object_args",
             Step::DeadFuncElim => "dead_func_elim",
+            Step::LoopUnrollPolicy { .. } => "loop_unroll_policy",
         }
     }
+}
+
+/// Summary reported by [`Pipeline::run_with_report`] for EIP-170 recovery
+/// calibration.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PipelineRunReport {
+    pub unrolled_loops: usize,
+    pub max_section_est_bytes: usize,
+    /// Per-runtime-section (`"{object}.{section}"`) latest IR byte estimate
+    /// and cumulative unrolled loop count.
+    pub section_stats: FxHashMap<String, SectionUnrollStats>,
 }
 
 /// An ordered sequence of optimization steps.
@@ -485,6 +512,54 @@ const POST_INLINE_CLEANUP_PASSES: &[Pass] = &[
     Pass::BranchCanonicalize,
     Pass::Sccp,
     Pass::ScalarCanonicalize,
+    Pass::CodeSink,
+    Pass::CfgCleanup,
+];
+
+const PRE_POLICY_UNROLL_PASSES: &[Pass] = &[
+    Pass::CfgCleanup,
+    Pass::AggregateCombine,
+    Pass::BranchCanonicalize,
+    Pass::ObjectLoadStore,
+    Pass::AggregateScalarize,
+    Pass::LoadStore,
+    Pass::CheckedArithElim,
+    Pass::JumpThread,
+    Pass::MergeIndexChecks,
+    Pass::RangeBranchSimplify,
+    Pass::LoopRotate,
+    Pass::LoopUnrollSmall,
+    Pass::Sccp,
+    Pass::ScalarCanonicalize,
+    Pass::Gvn,
+    Pass::Licm,
+    Pass::Gvn,
+    // Form EVM-safe equality switches before FuncFreqMap & LoopUnrollPolicy
+    // so dispatcher arm splits are visible to interprocedural frequency analysis.
+    Pass::SwitchFormationEvm,
+];
+
+const POST_POLICY_UNROLL_CLEANUP_PASSES: &[Pass] = &[
+    Pass::CfgCleanup,
+    Pass::Sccp,
+    Pass::JumpThread,
+    Pass::SwitchFormationEvm,
+    Pass::ScalarCanonicalize,
+    Pass::Gvn,
+    Pass::KnownBitsSimplify,
+    Pass::Sccp,
+    Pass::BranchCanonicalize,
+    Pass::CodeSink,
+    Pass::BitScan,
+    Pass::CfgCleanup,
+];
+
+const POST_FINAL_POLICY_UNROLL_PASSES: &[Pass] = &[
+    Pass::CfgCleanup,
+    Pass::Sccp,
+    Pass::JumpThread,
+    Pass::SwitchFormationEvm,
+    Pass::BranchCanonicalize,
     Pass::CodeSink,
     Pass::CfgCleanup,
 ];
@@ -693,6 +768,121 @@ impl Pipeline {
         Self::optimized(speed_inliner_config(), Loops::RotateAndUnrollSmall, true)
     }
 
+    /// Smoothly derives an [`InlinerConfig`] from `policy`.
+    fn inliner_config_for_policy(policy: EvmCostPolicy) -> InlinerConfig {
+        if policy.is_min_size() {
+            return size_inliner_config();
+        }
+        match policy.target_runs {
+            RunsTarget::Finite(0) => size_inliner_config(),
+            RunsTarget::Finite(runs) if runs < 50 => {
+                let mut cfg = size_inliner_config();
+                if runs >= 10 {
+                    cfg.loop_call_overhead_scale = 1;
+                }
+                cfg
+            }
+            RunsTarget::Finite(runs) if runs < 200 => speed_inliner_config(),
+            RunsTarget::Finite(runs) if runs < 2_000 => InlinerConfig {
+                specialize_const_loop_callees: true,
+                ..speed_inliner_config()
+            },
+            RunsTarget::Finite(_) | RunsTarget::MaxRuntime => InlinerConfig {
+                specialize_const_loop_callees: true,
+                loop_call_overhead_scale: 2,
+                duplicated_block_penalty: 0,
+                inline_threshold: 12,
+                ..speed_inliner_config()
+            },
+        }
+    }
+
+    fn filter_policy_passes(passes: &[Pass], allow_rotate: bool) -> Vec<Pass> {
+        passes
+            .iter()
+            .filter_map(|&pass| match pass {
+                Pass::LoopRotate => allow_rotate.then_some(pass),
+                Pass::LoopUnroll => Some(Pass::LoopUnrollSmall),
+                _ => Some(pass),
+            })
+            .collect()
+    }
+
+    /// Pre-growth portion of [`Self::evm_for_policy`] (rounds 1–3, scalarization,
+    /// LICM, GVN, and initial EVM switch formation) up to the snapshot boundary
+    /// right before cost-policy loop unrolling.
+    pub fn evm_pre_growth_for_policy(policy: EvmCostPolicy) -> Self {
+        let allow_rotate = !policy.is_min_size();
+        let mut p = Self::new();
+        p.inliner_config = Self::inliner_config_for_policy(policy);
+        p.add_step(Step::Inline);
+        p.add_step(Step::DeadFuncElim);
+        p.add_step(Step::FuncPasses(Self::filter_policy_passes(
+            PRIMARY_FUNC_PASSES,
+            allow_rotate,
+        )));
+        p.add_step(Step::Inline);
+        p.add_step(Step::FuncPasses(Self::filter_policy_passes(
+            SECONDARY_FUNC_PASSES,
+            allow_rotate,
+        )));
+        p.add_step(Step::DeadArgElim);
+        p.add_step(Step::FuncPasses(POST_DEAD_ARG_CLEANUP_PASSES.to_vec()));
+        p.add_step(Step::DeadFuncElim);
+        p.add_step(Step::PromoteObjectArgs);
+        p.add_step(Step::Inline);
+        p.add_step(Step::FuncPasses(Self::filter_policy_passes(
+            PRE_POLICY_UNROLL_PASSES,
+            allow_rotate,
+        )));
+        p
+    }
+
+    /// Growth and finalization portion of [`Self::evm_for_policy`] with a
+    /// per-section [`RuntimeSizeBudget`] (used by Tier 2 recovery).
+    pub(crate) fn evm_growth_for_policy_budget(
+        policy: EvmCostPolicy,
+        runtime_size_budget: RuntimeSizeBudget,
+    ) -> Self {
+        let mut p = Self::new();
+        p.inliner_config = Self::inliner_config_for_policy(policy);
+        if !policy.is_min_size() {
+            p.add_step(Step::LoopUnrollPolicy {
+                policy,
+                runtime_size_budget: runtime_size_budget.clone(),
+            });
+            p.add_step(Step::FuncPasses(POST_POLICY_UNROLL_CLEANUP_PASSES.to_vec()));
+        }
+        p.add_step(Step::Inline);
+        p.add_step(Step::FuncPasses(POST_INLINE_CLEANUP_PASSES.to_vec()));
+        if !policy.is_min_size() {
+            p.add_step(Step::LoopUnrollPolicy {
+                policy,
+                runtime_size_budget,
+            });
+            p.add_step(Step::FuncPasses(POST_FINAL_POLICY_UNROLL_PASSES.to_vec()));
+        }
+        p.add_step(Step::DeadFuncElim);
+        p
+    }
+
+    /// Growth and finalization portion of [`Self::evm_for_policy`] (budgeted
+    /// cost-policy loop unrolling, late cleanup/inlining, and dead-function
+    /// elimination). Can be re-run cheaply from a pre-growth snapshot during
+    /// Tier 2 EIP-170 budget recovery.
+    pub fn evm_growth_for_policy(policy: EvmCostPolicy, runtime_size_budget: usize) -> Self {
+        Self::evm_growth_for_policy_budget(policy, RuntimeSizeBudget::uniform(runtime_size_budget))
+    }
+
+    /// Full EVM optimization pipeline driven by [`EvmCostPolicy`] and a
+    /// proactive runtime byte budget (`runtime_size_budget`).
+    pub fn evm_for_policy(policy: EvmCostPolicy, runtime_size_budget: usize) -> Self {
+        let mut p = Self::evm_pre_growth_for_policy(policy);
+        let growth = Self::evm_growth_for_policy(policy, runtime_size_budget);
+        p.steps.extend(growth.steps);
+        p
+    }
+
     /// Optimization pipeline for native code, which runs on a register
     /// machine rather than the EVM.
     ///
@@ -815,12 +1005,18 @@ impl Pipeline {
     /// rounds mark summaries dirty again, while no-op inline rounds keep the
     /// already-analyzed summaries live for later passes.
     pub fn run(&self, module: &mut Module) {
+        self.run_with_report(module);
+    }
+
+    /// Run the full pipeline on `module` and return a [`PipelineRunReport`].
+    pub fn run_with_report(&self, module: &mut Module) -> PipelineRunReport {
         let _run_span = info_span!(
             "sonatina.optim.pipeline.run",
             steps_len = self.steps.len(),
             func_count = module.funcs().len()
         )
         .entered();
+        let mut report = PipelineRunReport::default();
         let mut func_behavior_dirty = true;
         // One inliner for every inline step, so its history spans them.
         let mut inliner = Inliner::new(self.inliner_config);
@@ -876,8 +1072,35 @@ impl Pipeline {
                     run_dead_func_elim(module, &roots, DeadFuncElimConfig::default());
                     func_behavior_dirty = true;
                 }
+                Step::LoopUnrollPolicy {
+                    policy,
+                    runtime_size_budget,
+                } => {
+                    let _span = debug_span!(
+                        "sonatina.optim.pipeline.loop_unroll_policy",
+                        target_runs = %policy.target_runs,
+                        default_budget = runtime_size_budget.default_bytes
+                    )
+                    .entered();
+                    let stats = run_loop_unroll_for_policy(module, *policy, runtime_size_budget);
+                    if stats.changed {
+                        func_behavior_dirty = true;
+                    }
+                    report.unrolled_loops =
+                        report.unrolled_loops.saturating_add(stats.unrolled_loops);
+                    report.max_section_est_bytes = report
+                        .max_section_est_bytes
+                        .max(stats.max_section_est_bytes);
+                    for (sec_name, sec_stat) in stats.sections {
+                        let entry = report.section_stats.entry(sec_name).or_default();
+                        entry.est_bytes = sec_stat.est_bytes;
+                        entry.unrolled_loops =
+                            entry.unrolled_loops.saturating_add(sec_stat.unrolled_loops);
+                    }
+                }
             }
         }
+        report
     }
 }
 
@@ -1202,6 +1425,10 @@ fn run_pass(
         Pass::SwitchFormation => {
             let _span = trace_span!("sonatina.optim.pipeline.pass.switch_formation").entered();
             SwitchFormation::new().run(func)
+        }
+        Pass::SwitchFormationEvm => {
+            let _span = trace_span!("sonatina.optim.pipeline.pass.switch_formation_evm").entered();
+            SwitchFormation::for_evm().run(func)
         }
         Pass::CompareSubFusion => {
             let _span = trace_span!("sonatina.optim.pipeline.pass.compare_sub_fusion").entered();
