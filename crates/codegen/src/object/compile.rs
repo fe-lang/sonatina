@@ -21,7 +21,7 @@ use super::{
     resolve::{ObjectId, ResolvedProgram, SectionId},
 };
 use crate::{
-    isa::evm::{EvmBackend, collect_unsupported_evm_calls},
+    isa::evm::{EvmBackend, collect_unsupported_evm_calls, is_runtime_section_name},
     machinst::{
         assemble::CodeUnitOwner,
         lower::{
@@ -351,71 +351,75 @@ fn compile_section(
         }]
     };
 
-    let prepared = {
-        let _span = trace_span!("sonatina.codegen.object.prepare_section_work_module").entered();
-        let fallback_func = funcs.first().copied().unwrap_or(section.entry);
-        let work = SectionWorkModule::from_module_subset(
-            program.module,
-            &funcs,
-            section.entry,
-            &section.includes,
-            &section_data,
-        );
-        backend
-            .prepare_section(work)
-            .map_err(|message| prepare_error(message, fallback_func))?
-    };
+    let compile_with_backend = |active_backend: &EvmBackend| -> Result<
+        super::artifact::SectionArtifact,
+        Vec<ObjectCompileError>,
+    > {
+        let prepared = {
+            let _span =
+                trace_span!("sonatina.codegen.object.prepare_section_work_module").entered();
+            let fallback_func = funcs.first().copied().unwrap_or(section.entry);
+            let work = SectionWorkModule::from_module_subset(
+                program.module,
+                &funcs,
+                section.entry,
+                &section.includes,
+                &section_data,
+            );
+            active_backend
+                .prepare_section(work)
+                .map_err(|message| prepare_error(message, fallback_func))?
+        };
 
-    for used in prepared.used_embed_symbols() {
-        if !defined_embed_symbol_set.contains(used) {
-            return Err(vec![ObjectCompileError::UndefinedEmbedSymbol {
-                object: object_name.clone(),
-                section: section_name.clone(),
-                symbol: used.clone(),
-            }]);
-        }
-    }
-    let mut data: Vec<(GlobalVariableRef, Vec<u8>)> = Vec::new();
-    {
-        let _span = trace_span!(
-            "sonatina.codegen.object.encode_global_initializers",
-            global_count = prepared.globals().len()
-        )
-        .entered();
-        for &gv in prepared.globals() {
-            let bytes = super::data::encode_gv_initializer_to_bytes(&prepared.module().ctx, gv)
-                .map_err(|e| {
-                    vec![ObjectCompileError::InvalidGlobalForData {
-                        object: object_name.clone(),
-                        section: section_name.clone(),
-                        gv,
-                        reason: format!("{e:?}"),
-                    }]
-                })?;
-            data.push((gv, bytes));
-        }
-    }
-
-    let mut embeds: Vec<(EmbedSymbol, Vec<u8>)> = Vec::new();
-    {
-        let _span = trace_span!(
-            "sonatina.codegen.object.collect_embeds",
-            embed_count = section.embeds.len()
-        )
-        .entered();
-        for embed in &section.embeds {
-            let source = cache.get(&embed.source).ok_or_else(|| {
-                vec![ObjectCompileError::LinkError {
+        for used in prepared.used_embed_symbols() {
+            if !defined_embed_symbol_set.contains(used) {
+                return Err(vec![ObjectCompileError::UndefinedEmbedSymbol {
                     object: object_name.clone(),
                     section: section_name.clone(),
-                    message: "missing embedded section artifact".to_string(),
-                }]
-            })?;
-            embeds.push((embed.as_symbol.clone(), source.bytes.clone()));
+                    symbol: used.clone(),
+                }]);
+            }
         }
-    }
+        let mut data: Vec<(GlobalVariableRef, Vec<u8>)> = Vec::new();
+        {
+            let _span = trace_span!(
+                "sonatina.codegen.object.encode_global_initializers",
+                global_count = prepared.globals().len()
+            )
+            .entered();
+            for &gv in prepared.globals() {
+                let bytes = super::data::encode_gv_initializer_to_bytes(&prepared.module().ctx, gv)
+                    .map_err(|e| {
+                        vec![ObjectCompileError::InvalidGlobalForData {
+                            object: object_name.clone(),
+                            section: section_name.clone(),
+                            gv,
+                            reason: format!("{e:?}"),
+                        }]
+                    })?;
+                data.push((gv, bytes));
+            }
+        }
 
-    let artifact = {
+        let mut embeds: Vec<(EmbedSymbol, Vec<u8>)> = Vec::new();
+        {
+            let _span = trace_span!(
+                "sonatina.codegen.object.collect_embeds",
+                embed_count = section.embeds.len()
+            )
+            .entered();
+            for embed in &section.embeds {
+                let source = cache.get(&embed.source).ok_or_else(|| {
+                    vec![ObjectCompileError::LinkError {
+                        object: object_name.clone(),
+                        section: section_name.clone(),
+                        message: "missing embedded section artifact".to_string(),
+                    }]
+                })?;
+                embeds.push((embed.as_symbol.clone(), source.bytes.clone()));
+            }
+        }
+
         let _span = trace_span!(
             "sonatina.codegen.object.link_section",
             object = %object_name.0,
@@ -423,7 +427,7 @@ fn compile_section(
         )
         .entered();
         link_section(
-            backend,
+            active_backend,
             &prepared,
             object_name,
             &data,
@@ -460,11 +464,61 @@ fn compile_section(
                 section: section_name.clone(),
                 message,
             }],
-        })?
+        })
     };
+
+    let mut artifact = compile_with_backend(backend)?;
+    if let Some(limit) = backend.max_runtime_bytes()
+        && !backend.is_size_recovery()
+        && artifact.bytes.len() > limit
+        && is_resolved_runtime_section(program, section_id)
+    {
+        let recovery_backend = backend.for_size_recovery();
+        match compile_with_backend(&recovery_backend) {
+            Ok(recovered) => {
+                tracing::debug!(
+                    target: "sonatina.optim.cost_policy",
+                    object = %object_name.0,
+                    section = %section_name.0,
+                    initial_bytes = artifact.bytes.len(),
+                    recovered_bytes = recovered.bytes.len(),
+                    limit,
+                    "Tier 1 backend size recovery ran for overflowing runtime section"
+                );
+                if recovered.bytes.len() < artifact.bytes.len() {
+                    artifact = recovered;
+                }
+            }
+            Err(errors) => {
+                tracing::warn!(
+                    target: "sonatina.optim.cost_policy",
+                    object = %object_name.0,
+                    section = %section_name.0,
+                    initial_bytes = artifact.bytes.len(),
+                    limit,
+                    error_count = errors.len(),
+                    "Tier 1 backend size recovery failed; keeping initial oversized artifact"
+                );
+            }
+        }
+    }
 
     cache.insert(section_id, artifact);
     Ok(())
+}
+
+fn is_resolved_runtime_section(program: &ResolvedProgram<'_>, section_id: SectionId) -> bool {
+    let (_, section_name) = program.section_name(section_id);
+    let has_init = program.objects[section_id.object.0 as usize]
+        .sections
+        .iter()
+        .any(|s| s.name.0.as_str() == "init");
+    let is_embedded = program.objects.iter().any(|obj| {
+        obj.sections
+            .iter()
+            .any(|sec| sec.embeds.iter().any(|e| e.source == section_id))
+    });
+    is_runtime_section_name(section_name.0.as_str(), has_init, is_embedded)
 }
 
 fn collect_embed_deps(

@@ -15,7 +15,10 @@ use crate::{
     liveness::{Liveness, phi_args_for_edge},
 };
 
-use super::super::immediate_materialization_cost_i256;
+use super::super::{
+    EVM_CODE_DEPOSIT_GAS_PER_BYTE, RunsTarget, immediate_materialization_cost_i256,
+    immediate_materialization_cost_i256_for_runs,
+};
 
 // An extra pivot comparison only reduces the average number of comparisons above four
 // uniformly likely cases. Small leaves also avoid paying for extra branch destinations.
@@ -27,6 +30,17 @@ const PRESSURED_LINEAR_LEAF_SIZE: usize = 8;
 /// Expand switches before stack allocation: BrTable's allocator and emitter jointly
 /// implement a linear chain, so a tree must have explicit CFG edges at this boundary.
 pub(crate) fn lower_switches(func: &mut Function, reach_depth: u8) {
+    lower_switches_for_runs(func, reach_depth, None);
+}
+
+pub(crate) fn lower_switches_for_runs(
+    func: &mut Function,
+    reach_depth: u8,
+    runs_target: Option<RunsTarget>,
+) {
+    if runs_target.is_some_and(RunsTarget::is_min_size) {
+        return;
+    }
     let switches: Vec<_> = func
         .layout
         .iter_block()
@@ -54,7 +68,7 @@ pub(crate) fn lower_switches(func: &mut Function, reach_depth: u8) {
                 .into_iter()
                 .map(|(_, value, dest)| (value, dest))
                 .collect();
-            split_index(func, &cases, LINEAR_LEAF_SIZE)?;
+            split_index(func, &cases, LINEAR_LEAF_SIZE, runs_target)?;
             Some((term, *table.scrutinee(), default, cases))
         })
         .collect();
@@ -109,6 +123,7 @@ pub(crate) fn lower_switches(func: &mut Function, reach_depth: u8) {
             scrutinee,
             default,
             leaf_size,
+            runs_target,
         }
         .emit(root, &cases);
         // Every old edge is now owned by a leaf. Copy its phi input once per leaf
@@ -120,17 +135,26 @@ pub(crate) fn lower_switches(func: &mut Function, reach_depth: u8) {
     }
 }
 
-fn split_index(func: &Function, cases: &[(ValueId, BlockId)], leaf_size: usize) -> Option<usize> {
+fn split_index(
+    func: &Function,
+    cases: &[(ValueId, BlockId)],
+    leaf_size: usize,
+    runs_target: Option<RunsTarget>,
+) -> Option<usize> {
     if cases.len() <= leaf_size {
         return None;
     }
     // DUP, EQ/LT, destination PUSH, and JUMPI cost 19 gas, in addition to
     // materializing the key. A split also adds a JUMPDEST on the selected path.
     // With equally likely keys, upper-half hits save all lower-half comparisons.
-    let comparison_cost = |value| {
+    let imm_cost = |value| {
         let imm = func.dfg.value_imm(value).expect("constant switch key");
-        u128::from(immediate_materialization_cost_i256(imm.as_i256()).gas) + 19
+        match runs_target {
+            Some(runs) => immediate_materialization_cost_i256_for_runs(imm.as_i256(), runs),
+            None => immediate_materialization_cost_i256(imm.as_i256()),
+        }
     };
+    let comparison_cost = |value| u128::from(imm_cost(value).gas) + 19;
     let mid = cases.len() / 2;
     let saved = cases[..mid]
         .iter()
@@ -138,7 +162,23 @@ fn split_index(func: &Function, cases: &[(ValueId, BlockId)], leaf_size: usize) 
         .sum::<u128>()
         * (cases.len() - mid) as u128;
     let added = (comparison_cost(cases[mid].0) + 1) * cases.len() as u128;
-    (saved > added).then_some(mid)
+    if saved <= added {
+        return None;
+    }
+    match runs_target {
+        None | Some(RunsTarget::MaxRuntime) => Some(mid),
+        Some(RunsTarget::Finite(0)) => None,
+        Some(RunsTarget::Finite(runs)) => {
+            // Pivot test adds DUP (1 B) + pivot imm + LT (1 B) + PUSH2+JUMPI (4 B)
+            // + JUMPDEST (1 B) + extra leaf default jump (4 B) = pivot_bytes + 11 B.
+            let split_bytes = u128::from(imm_cost(cases[mid].0).bytes) + 11;
+            let net_gas_x_cases = saved - added;
+            let deploy_cost_x_cases = (EVM_CODE_DEPOSIT_GAS_PER_BYTE as u128)
+                .saturating_mul(split_bytes)
+                .saturating_mul(cases.len() as u128);
+            (net_gas_x_cases.saturating_mul(u128::from(runs)) > deploy_cost_x_cases).then_some(mid)
+        }
+    }
 }
 
 struct SwitchTree<'a> {
@@ -150,6 +190,7 @@ struct SwitchTree<'a> {
     // Keep the original pressure classification throughout the tree; estimating
     // each subtree's allocation would make this inexpensive heuristic much heavier.
     leaf_size: usize,
+    runs_target: Option<RunsTarget>,
 }
 
 impl SwitchTree<'_> {
@@ -157,7 +198,7 @@ impl SwitchTree<'_> {
         let machine = EvmMachine::new(self.func.ctx().triple);
         let is = machine.inst_set();
         let mut cursor = InstInserter::at_location(CursorLocation::BlockBottom(block));
-        let Some(mid) = split_index(self.func, cases, self.leaf_size) else {
+        let Some(mid) = split_index(self.func, cases, self.leaf_size, self.runs_target) else {
             cursor.insert_inst_data_from(
                 self.func,
                 self.term,

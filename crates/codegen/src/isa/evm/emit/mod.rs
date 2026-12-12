@@ -28,8 +28,8 @@ use sonatina_ir::{BlockId, Function, Module, module::FuncRef};
 use self::stack::{enter_frame_initialized, leave_frame};
 use super::{
     DYN_SP_SLOT, DynSpInitKind, DynamicFrameLayout, EvmBackend, EvmFunctionPlan, EvmSectionPlan,
-    FREE_PTR_SLOT, LateCleanupProfile,
-    late_block_merge::run_late_block_merge,
+    FREE_PTR_SLOT, LateCleanupProfile, RunsTarget,
+    late_block_merge::run_late_block_merge_for_runs,
     machine::{
         lazy_frame::{FrameSite, LazyFramePlan},
         verify::verify_machine_function,
@@ -41,6 +41,7 @@ pub(crate) struct EvmMachineFunctionLowering<'a> {
     backend: &'a EvmBackend,
     section_plan: &'a EvmSectionPlan,
     function_plan: &'a EvmFunctionPlan,
+    runs_target: Option<RunsTarget>,
 }
 
 impl<'a> EvmMachineFunctionLowering<'a> {
@@ -48,11 +49,13 @@ impl<'a> EvmMachineFunctionLowering<'a> {
         backend: &'a EvmBackend,
         section_plan: &'a EvmSectionPlan,
         function_plan: &'a EvmFunctionPlan,
+        runs_target: Option<RunsTarget>,
     ) -> Self {
         Self {
             backend,
             section_plan,
             function_plan,
+            runs_target,
         }
     }
 
@@ -91,7 +94,7 @@ impl<'a> EvmMachineFunctionLowering<'a> {
         frame_layout: Option<DynamicFrameLayout>,
         site: ActionSite,
     ) {
-        perform_actions(ctx, actions, frame_layout, site);
+        perform_actions(ctx, actions, frame_layout, site, self.runs_target);
     }
 
     fn lazy_frame_plan_matches(&self, pred: impl FnOnce(&LazyFramePlan) -> bool) -> bool {
@@ -166,7 +169,13 @@ impl<'a> EvmMachineFunctionLowering<'a> {
             {
                 self.emit_frame_enter(ctx, frame_layout);
             }
-            perform_action(ctx, action, frame_layout, site.action_site());
+            perform_action(
+                ctx,
+                action,
+                frame_layout,
+                site.action_site(),
+                self.runs_target,
+            );
             if self.lazy_frame_plan_matches(|plan| plan.exit_after_action(site, index))
                 && let Some(frame_layout) = frame_layout
             {
@@ -235,7 +244,7 @@ impl<'a> EvmMachineFunctionLowering<'a> {
             )
             .entered();
             module.func_store.view(func, |function| {
-                run_late_block_merge(
+                run_late_block_merge_for_runs(
                     &mut vcode,
                     &mut emitted_block_order,
                     function
@@ -243,6 +252,7 @@ impl<'a> EvmMachineFunctionLowering<'a> {
                         .entry_block()
                         .expect("prepared lowering requires an entry block"),
                     self.backend.late_cleanup_profile,
+                    self.runs_target,
                 );
             });
             prune_redundant_opcode_sequences(&mut vcode, &emitted_block_order);

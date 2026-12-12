@@ -56,7 +56,7 @@ use super::{
         },
         lazy_frame::{FrameSummary, compute_frame_summary, compute_machine_frame_roots},
         lower::lower_section_to_machine,
-        pipeline::run_machine_opt_pipeline,
+        pipeline::run_machine_opt_pipeline_with_policy,
         placement::{
             EvmMemoryPlacementPlan, MallocPlacement, MemoryPlacementSection,
             compute_semantic_memory_placement,
@@ -999,11 +999,12 @@ fn prepare_machine_section_after_pipeline(
                 })
                 .collect()
         });
-        run_machine_opt_pipeline(
+        run_machine_opt_pipeline_with_policy(
             machine.work.module(),
             &funcs,
             backend.late_cleanup_profile,
             backend.switch_lowering_strategy,
+            backend.cost_policy,
             backend.stackify_reach_depth,
             recorder.as_mut(),
         )?;
@@ -1211,12 +1212,17 @@ fn prepare_machine_section_after_pipeline(
                 } = alias_plan;
                 let emitted_block_order = if backend.late_cleanup_profile != LateCleanupProfile::Off
                 {
+                    let prefer_speed_layout =
+                        match backend.effective_runs_for_func(&machine.work.module().ctx, func) {
+                            Some(runs) => !runs.is_min_size(),
+                            None => backend.late_cleanup_profile == LateCleanupProfile::Speed,
+                        };
                     machine.work.module().func_store.view(func, |function| {
                         rewrite_evm_local_fallthrough_layout(
                             function,
                             &block_aliases,
                             emitted_block_order,
-                            backend.late_cleanup_profile == LateCleanupProfile::Speed,
+                            prefer_speed_layout,
                         )
                     })
                 } else {

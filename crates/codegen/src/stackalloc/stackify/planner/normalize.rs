@@ -1,3 +1,4 @@
+use crate::isa::evm::RunsTarget;
 use sonatina_ir::ValueId;
 
 use super::{
@@ -69,7 +70,7 @@ impl<'a, 'ctx: 'a> Planner<'a, 'ctx> {
             );
         }
 
-        let cost = SpillAwareCostModel::new(self.mem.spill_set());
+        let cost = SpillAwareCostModel::for_runs(self.mem.spill_set(), self.ctx.runs_target);
         let search_cfg = SearchCfg {
             dup_max: self.ctx.reach.dup_max,
             swap_max: self.ctx.reach.swap_max,
@@ -202,12 +203,16 @@ pub(super) struct SpillAwareCostModel<'a> {
 }
 
 impl<'a> SpillAwareCostModel<'a> {
-    pub(super) fn new(spilled: super::super::spill::SpillSet<'a>) -> Self {
+    pub(super) fn for_runs(
+        spilled: super::super::spill::SpillSet<'a>,
+        runs_target: Option<RunsTarget>,
+    ) -> Self {
+        let base = EstimatedCostModel::with_runs_target(runs_target);
         Self {
-            base: EstimatedCostModel::default(),
+            base,
             spilled,
             // Approximate "new spill" overhead (store at def + reloads elsewhere).
-            new_spill_penalty: Cost { gas: 15, bytes: 7 },
+            new_spill_penalty: base.weighted(15, 7),
         }
     }
 }

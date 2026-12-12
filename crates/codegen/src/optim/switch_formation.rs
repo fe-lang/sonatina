@@ -37,14 +37,33 @@ const MAX_KEYS_PER_TEST: u128 = 8;
 /// The most keys in one table.
 const MAX_KEYS: u128 = 1024;
 
-#[derive(Default)]
 pub struct SwitchFormation {
     small_i256_keys: bool,
+    max_keys_per_test: u128,
+}
+
+impl Default for SwitchFormation {
+    fn default() -> Self {
+        Self {
+            small_i256_keys: false,
+            max_keys_per_test: MAX_KEYS_PER_TEST,
+        }
+    }
 }
 
 impl SwitchFormation {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// EVM-safe switch formation: enables small unsigned `i256` keys (`< u64::MAX`)
+    /// and caps keys per test at 1 so range tests (`v < 8`) are not expanded into
+    /// multiple equality checks on a target without O(1) jump tables.
+    pub fn for_evm() -> Self {
+        Self {
+            small_i256_keys: true,
+            max_keys_per_test: 1,
+        }
     }
 
     /// Allow unsigned `i256` comparisons against constants strictly below
@@ -56,6 +75,12 @@ impl SwitchFormation {
         self
     }
 
+    /// Cap the ratio of emitted switch keys to replaced comparison tests.
+    pub fn with_max_keys_per_test(mut self, max_keys_per_test: u128) -> Self {
+        self.max_keys_per_test = max_keys_per_test;
+        self
+    }
+
     pub fn run(&mut self, func: &mut Function) -> bool {
         let mut editor = CfgEditor::new(func);
         let mut blocks: Vec<_> = editor.cfg().post_order().collect();
@@ -63,7 +88,12 @@ impl SwitchFormation {
         let mut changed = false;
         for block in blocks {
             changed |= editor.func().layout.is_block_inserted(block)
-                && form_switch(&mut editor, block, self.small_i256_keys);
+                && form_switch(
+                    &mut editor,
+                    block,
+                    self.small_i256_keys,
+                    self.max_keys_per_test,
+                );
         }
         changed
     }
@@ -152,7 +182,12 @@ fn is_bare(func: &Function, block: BlockId, test: &Test) -> bool {
                 .is_some_and(|cond| func.dfg.users_num(cond) == 1))
 }
 
-fn form_switch(editor: &mut CfgEditor<'_>, root: BlockId, small_i256_keys: bool) -> bool {
+fn form_switch(
+    editor: &mut CfgEditor<'_>,
+    root: BlockId,
+    small_i256_keys: bool,
+    max_keys_per_test: u128,
+) -> bool {
     let func = editor.func();
     let Some(root_test) = test_of(func, root, small_i256_keys) else {
         return false;
@@ -291,7 +326,7 @@ fn form_switch(editor: &mut CfgEditor<'_>, root: BlockId, small_i256_keys: bool)
         .filter(|(idx, _)| *idx != default)
         .map(|(_, (_, _, values))| values.len())
         .sum();
-    if keys > MAX_KEYS || keys > MAX_KEYS_PER_TEST * tests as u128 {
+    if keys > MAX_KEYS || keys > max_keys_per_test * tests as u128 {
         return false;
     }
 
@@ -606,7 +641,7 @@ block4:
         for f in opt_in_mod.funcs() {
             let name = opt_in_mod.ctx.func_sig(f, |s| s.name().to_string());
             opt_in_mod.func_store.modify(f, |func| {
-                let changed = SwitchFormation::new().with_small_i256_keys(true).run(func);
+                let changed = SwitchFormation::for_evm().run(func);
                 if name == "small_i256" {
                     assert!(changed);
                     assert!(has_br_table(func));
@@ -616,6 +651,44 @@ block4:
                 }
             });
         }
+    }
+
+    #[test]
+    fn evm_switch_formation_does_not_expand_range_tests_into_equality_keys() {
+        let src = r#"
+target = "evm-ethereum-osaka"
+
+func public %range_tree(v0.i256) -> i64 {
+block0:
+    v1.i1 = lt v0 8.i256;
+    br v1 block3 block1;
+block1:
+    v2.i1 = eq v0 10.i256;
+    br v2 block3 block2;
+block2:
+    v3.i1 = eq v0 11.i256;
+    br v3 block3 block4;
+block3:
+    return 1.i64;
+block4:
+    return 0.i64;
+}
+"#;
+        // Native-style max_keys_per_test=8 expands v0 < 8 into 8 keys + 2 eq keys = 10 <= 24.
+        let native_like = parse_module(src).unwrap().module;
+        let f = native_like.funcs()[0];
+        native_like.func_store.modify(f, |func| {
+            assert!(SwitchFormation::new().with_small_i256_keys(true).run(func));
+            assert!(has_br_table(func));
+        });
+
+        // EVM mode caps keys per test at 1, rejecting the range expansion (10 keys > 3 tests).
+        let evm_mode = parse_module(src).unwrap().module;
+        let f = evm_mode.funcs()[0];
+        evm_mode.func_store.modify(f, |func| {
+            assert!(!SwitchFormation::for_evm().run(func));
+            assert!(!has_br_table(func));
+        });
     }
 
     #[test]

@@ -17,10 +17,11 @@ use crate::{
 };
 
 use super::{
+    EvmCostPolicy, RunsTarget,
     emit::{EvmMachineFunctionLowering, push_op},
     exact_func_merge::run_exact_private_func_merge,
     high_alias::compute_high_evm_aliases,
-    late_section_merge::run_late_section_terminal_outline,
+    late_section_merge::run_late_section_terminal_outline_for_policy,
     memory_plan::{ArenaCostModel, ObjLoc, StableMode, WORD_BYTES},
     opcode::OpCode,
     prepare::{self, EvmPreparedSection},
@@ -71,6 +72,8 @@ pub struct EvmBackend {
     pub(crate) late_cleanup_profile: LateCleanupProfile,
     pub(crate) switch_lowering_strategy: SwitchLoweringStrategy,
     pub(crate) immediate_materialization_mode: ImmediateMaterializationMode,
+    pub(crate) cost_policy: Option<EvmCostPolicy>,
+    pub(crate) max_runtime_bytes: Option<usize>,
     pub(crate) capture_stackify_trace: bool,
     pub(crate) record_lowering: bool,
 }
@@ -93,6 +96,8 @@ impl EvmBackend {
             late_cleanup_profile: LateCleanupProfile::Off,
             switch_lowering_strategy: SwitchLoweringStrategy::Auto,
             immediate_materialization_mode: ImmediateMaterializationMode::Gas,
+            cost_policy: None,
+            max_runtime_bytes: None,
             capture_stackify_trace: false,
             record_lowering: false,
         }
@@ -141,6 +146,66 @@ impl EvmBackend {
     ) -> Self {
         self.immediate_materialization_mode = mode;
         self
+    }
+
+    /// Drive backend size-vs-gas decisions (immediate materialization, switch
+    /// lowering, late block/section merging, and stackify cost weighting) from
+    /// a unified [`EvmCostPolicy`].
+    pub fn with_cost_policy(mut self, policy: EvmCostPolicy) -> Self {
+        self.cost_policy = Some(policy);
+        self.max_runtime_bytes = policy.max_runtime_bytes;
+        self
+    }
+
+    /// Set a runtime-section byte limit (e.g. `Some(24_576)` for EIP-170) that
+    /// engages Tier 1 backend-only size recovery when exceeded.
+    pub fn with_max_runtime_bytes(mut self, limit: Option<usize>) -> Self {
+        self.max_runtime_bytes = limit;
+        if let Some(policy) = &mut self.cost_policy {
+            policy.max_runtime_bytes = limit;
+        }
+        self
+    }
+
+    pub fn cost_policy(&self) -> Option<EvmCostPolicy> {
+        self.cost_policy
+    }
+
+    pub fn max_runtime_bytes(&self) -> Option<usize> {
+        self.max_runtime_bytes
+    }
+
+    pub(crate) fn effective_runs_for_func(
+        &self,
+        module: &ModuleCtx,
+        func: super::FuncRef,
+    ) -> Option<RunsTarget> {
+        self.cost_policy
+            .map(|policy| policy.effective_runs_for_hints(module.func_hints(func)))
+    }
+
+    pub(crate) fn is_size_recovery(&self) -> bool {
+        self.late_cleanup_profile == LateCleanupProfile::Size
+            && self.immediate_materialization_mode == ImmediateMaterializationMode::Size
+            && self.cost_policy.is_some_and(|p| p.is_min_size())
+    }
+
+    /// Clone this backend configured for Tier 1 backend-only size recovery
+    /// (`runs = 0`, full size cleanup, linear switches, size immediates).
+    pub(crate) fn for_size_recovery(&self) -> Self {
+        Self {
+            isa: Evm::new(self.isa.triple()),
+            stackify_reach_depth: self.stackify_reach_depth,
+            stackify_search_profile: self.stackify_search_profile,
+            arena_cost_model: self.arena_cost_model,
+            late_cleanup_profile: LateCleanupProfile::Size,
+            switch_lowering_strategy: SwitchLoweringStrategy::Linear,
+            immediate_materialization_mode: ImmediateMaterializationMode::Size,
+            cost_policy: Some(EvmCostPolicy::min_size().with_max_runtime_bytes(None)),
+            max_runtime_bytes: None,
+            capture_stackify_trace: self.capture_stackify_trace,
+            record_lowering: self.record_lowering,
+        }
     }
 
     pub fn with_late_cleanup_optimizations(mut self, enable: bool) -> Self {
@@ -366,8 +431,13 @@ impl EvmBackend {
         let function_plan = prepared
             .function_plan(func)
             .ok_or_else(|| format!("missing prepared lowering for func {}", func.as_u32()))?;
-        EvmMachineFunctionLowering::new(self, prepared.section_plan(), function_plan)
-            .lower_prepared_machine_function(prepared.module(), func)
+        EvmMachineFunctionLowering::new(
+            self,
+            prepared.section_plan(),
+            function_plan,
+            self.effective_runs_for_func(&prepared.module().ctx, func),
+        )
+        .lower_prepared_machine_function(prepared.module(), func)
     }
 
     pub fn post_lower_section(
@@ -378,10 +448,11 @@ impl EvmBackend {
         if self.late_cleanup_profile == LateCleanupProfile::Off {
             return Ok(Vec::new());
         }
-        let mut section_units = run_late_section_terminal_outline(
+        let mut section_units = run_late_section_terminal_outline_for_policy(
             prepared.module(),
             lowered.as_mut_slice(),
             self.late_cleanup_profile,
+            self.cost_policy,
         );
         run_exact_private_func_merge(prepared.module(), lowered, &mut section_units);
         Ok(section_units)

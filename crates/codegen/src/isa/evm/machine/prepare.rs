@@ -16,7 +16,7 @@ use crate::{
 
 use super::{
     super::{
-        EvmBackend, ImmediateMaterializationMode,
+        EvmBackend, ImmediateMaterializationMode, RunsTarget,
         fixed_slots::{FixedSlotConflicts, FixedSlotSummaries, SlotBytes},
         memory_plan::MachineStackifyAnalysis,
     },
@@ -201,6 +201,7 @@ fn prepare_machine_stackify_analysis(
             &inst_liveness,
         )
     };
+    let runs_target = backend.effective_runs_for_func(function.ctx(), func);
     let mut builder = StackifyBuilder::new(
         function,
         &cfg,
@@ -211,9 +212,15 @@ fn prepare_machine_stackify_analysis(
     .with_search_profile(backend.stackify_search_profile)
     .with_scratch_slots(barred)
     .with_hot_immediate_caching()
+    .with_runs_target(runs_target)
     .with_entry_stack_record(backend.record_lowering);
 
-    if backend.immediate_materialization_mode == ImmediateMaterializationMode::Size {
+    let use_size_hot_imm = match runs_target {
+        Some(RunsTarget::Finite(runs)) => runs <= 50,
+        Some(RunsTarget::MaxRuntime) => false,
+        None => backend.immediate_materialization_mode == ImmediateMaterializationMode::Size,
+    };
+    if use_size_hot_imm {
         builder = builder
             .with_hot_immediate_min_block_uses(HOT_IMMEDIATE_SIZE_MIN_BLOCK_USES)
             .with_hot_immediate_min_materialization_bytes(

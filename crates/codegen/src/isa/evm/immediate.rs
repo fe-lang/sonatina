@@ -1,5 +1,9 @@
+use std::cmp::Ordering;
+
 use smallvec::{SmallVec, smallvec};
 use sonatina_ir::{I256, Immediate, U256};
+
+use super::RunsTarget;
 
 // Shifted materialization saves deploy bytes but pays an extra runtime SHL.
 // Require a clear win so this only fires for large left-aligned constants.
@@ -72,6 +76,105 @@ pub(crate) fn immediate_materialization_cost_i256(value: I256) -> ImmediateMater
 
 pub(crate) fn immediate_materialization_code_len(imm: Immediate) -> usize {
     immediate_materialization_plan(imm).byte_len()
+}
+
+fn zero_extend_immediate_to_i256(imm: Immediate) -> I256 {
+    let bits: usize = match imm {
+        Immediate::I1(_) => 1,
+        Immediate::I8(_) => 8,
+        Immediate::I16(_) => 16,
+        Immediate::I32(_) => 32,
+        Immediate::I64(_) => 64,
+        Immediate::I128(_) => 128,
+        Immediate::I256(_) | Immediate::EnumTag { .. } => 256,
+    };
+    if bits < 256 {
+        I256::from_u256(imm.as_i256().to_u256() & ((U256::one() << bits) - U256::one()))
+    } else {
+        imm.as_i256()
+    }
+}
+
+/// Selects the lowest lifecycle-cost EVM immediate materialization plan for
+/// `imm` under `runs`, evaluating `Plain`, `Not`, `SignExtend`, `LowMask`, and
+/// `Shl` candidates directly via [`RunsTarget::compare_cost`].
+///
+/// Narrow immediates (`i1`..`i128`) are zero-extended to 256 bits to match
+/// EVM machine lowering (`lower_immediate`).
+pub(crate) fn immediate_materialization_plan_for_runs(
+    imm: Immediate,
+    runs: RunsTarget,
+) -> ImmediateMaterializationPlan {
+    immediate_materialization_plan_i256_for_runs(zero_extend_immediate_to_i256(imm), runs)
+}
+
+pub(crate) fn immediate_materialization_cost_i256_for_runs(
+    value: I256,
+    runs: RunsTarget,
+) -> ImmediateMaterializationCost {
+    immediate_materialization_plan_i256_for_runs(value, runs).cost()
+}
+
+pub(crate) fn immediate_materialization_code_len_for_runs(
+    imm: Immediate,
+    runs: RunsTarget,
+) -> usize {
+    immediate_materialization_plan_for_runs(imm, runs).byte_len()
+}
+
+fn immediate_materialization_plan_i256_for_runs(
+    value: I256,
+    runs: RunsTarget,
+) -> ImmediateMaterializationPlan {
+    let word = value.to_u256();
+    if word.is_zero() {
+        return ImmediateMaterializationPlan::Plain(smallvec![0]);
+    }
+
+    let mut best = ImmediateMaterializationPlan::Plain(u256_to_be(&word));
+    let mut best_cost = best.cost();
+    let mut consider = |candidate: ImmediateMaterializationPlan| {
+        let cand_cost = candidate.cost();
+        if runs.compare_cost(
+            (cand_cost.gas, cand_cost.bytes),
+            (best_cost.gas, best_cost.bytes),
+        ) == Ordering::Less
+        {
+            best = candidate;
+            best_cost = cand_cost;
+        }
+    };
+
+    if value.is_negative() {
+        let not_bytes = u256_to_be(&!word);
+        consider(ImmediateMaterializationPlan::Not(not_bytes));
+
+        let signed_bytes = shrink_bytes(&word.to_big_endian());
+        if signed_bytes.len() < 32 {
+            consider(ImmediateMaterializationPlan::SignExtend(signed_bytes));
+        }
+    }
+
+    if let Some(width) = low_mask_bit_width(word)
+        && width > 0
+        && width < 256
+    {
+        consider(ImmediateMaterializationPlan::LowMask {
+            shift: u32_to_be(256 - width),
+        });
+    }
+
+    let shift_bits = trailing_zero_bits(word);
+    if shift_bits > 0 {
+        let base = word >> shift_bits as usize;
+        debug_assert!(!base.is_zero());
+        consider(ImmediateMaterializationPlan::Shl {
+            value: u256_to_be(&base),
+            shift: u32_to_be(shift_bits),
+        });
+    }
+
+    best
 }
 
 fn immediate_materialization_plan_i256(value: I256) -> ImmediateMaterializationPlan {
@@ -419,5 +522,21 @@ mod tests {
             immediate_materialization_plan(Immediate::I256(value)),
             ImmediateMaterializationPlan::Plain(_)
         ));
+    }
+
+    #[test]
+    fn narrow_immediates_for_runs_are_zero_extended_matching_machine_lowering() {
+        assert_eq!(
+            immediate_materialization_plan_for_runs(Immediate::I1(true), RunsTarget::Finite(0)),
+            ImmediateMaterializationPlan::Plain(smallvec![1])
+        );
+        assert_eq!(
+            immediate_materialization_plan_for_runs(Immediate::I32(-1), RunsTarget::Finite(0)),
+            ImmediateMaterializationPlan::Plain(smallvec![0xff, 0xff, 0xff, 0xff])
+        );
+        assert_eq!(
+            immediate_materialization_plan_for_runs(Immediate::I32(-1), RunsTarget::MaxRuntime),
+            ImmediateMaterializationPlan::Plain(smallvec![0xff, 0xff, 0xff, 0xff])
+        );
     }
 }

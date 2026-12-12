@@ -49,6 +49,7 @@
 //! exits, multi-result induction variables, and nested loops up to hard caps.
 
 mod general;
+mod runs;
 #[cfg(test)]
 mod tests;
 
@@ -69,6 +70,9 @@ pub use general::{
     GeneralPlan, GeneralUnrollError, MAX_GENERAL_FUNC_INSTS, MAX_GENERAL_TRIPS,
     MAX_GENERAL_UNROLLED_INSTS, plan_general, unroll_general,
 };
+#[cfg(test)]
+pub(crate) use runs::estimate_loop_unroll_costs;
+pub(crate) use runs::{RuntimeSizeBudget, SectionUnrollStats, run_loop_unroll_for_policy};
 
 /// The most iterations unrolled.
 const MAX_TRIPS: usize = 16;
