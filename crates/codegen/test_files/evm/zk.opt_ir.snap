@@ -311,11 +311,11 @@ func private %runtime__StorPtr_Evm___207f35a85ac4062e() {
         jump block31;
 
     block6:
-        v42.i256 = evm_calldata_load 132.i256;
         v38.i256 = evm_calldata_load 4.i256;
         v39.i256 = evm_calldata_load 36.i256;
         v40.i256 = evm_calldata_load 68.i256;
         v41.i256 = evm_calldata_load 100.i256;
+        v42.i256 = evm_calldata_load 132.i256;
         v90.i1 = eq 4294967295.i256 v42;
         br v90 block37 block35;
 
