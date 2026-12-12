@@ -40,6 +40,7 @@ const MAX_KEYS: u128 = 1024;
 pub struct SwitchFormation {
     small_i256_keys: bool,
     max_keys_per_test: u128,
+    preserve_small_trees: bool,
 }
 
 impl Default for SwitchFormation {
@@ -47,6 +48,7 @@ impl Default for SwitchFormation {
         Self {
             small_i256_keys: false,
             max_keys_per_test: MAX_KEYS_PER_TEST,
+            preserve_small_trees: false,
         }
     }
 }
@@ -56,13 +58,16 @@ impl SwitchFormation {
         Self::default()
     }
 
-    /// EVM-safe switch formation: enables small unsigned `i256` keys (`< u64::MAX`)
-    /// and caps keys per test at 1 so range tests (`v < 8`) are not expanded into
-    /// multiple equality checks on a target without O(1) jump tables.
+    /// EVM-safe switch formation: enables small unsigned `i256` keys (`< u64::MAX`),
+    /// caps keys per test at 1 so range tests (`v < 8`) are not expanded into
+    /// multiple equality checks on a target without O(1) jump tables, and preserves
+    /// small branching decision trees (`<= 4` keys) that EVM switch lowering would
+    /// otherwise emit as linear equality chains.
     pub fn for_evm() -> Self {
         Self {
             small_i256_keys: true,
             max_keys_per_test: 1,
+            preserve_small_trees: true,
         }
     }
 
@@ -93,6 +98,7 @@ impl SwitchFormation {
                     block,
                     self.small_i256_keys,
                     self.max_keys_per_test,
+                    self.preserve_small_trees,
                 );
         }
         changed
@@ -187,6 +193,7 @@ fn form_switch(
     root: BlockId,
     small_i256_keys: bool,
     max_keys_per_test: u128,
+    preserve_small_trees: bool,
 ) -> bool {
     let func = editor.func();
     let Some(root_test) = test_of(func, root, small_i256_keys) else {
@@ -327,6 +334,21 @@ fn form_switch(
         .map(|(_, (_, _, values))| values.len())
         .sum();
     if keys > MAX_KEYS || keys > max_keys_per_test * tests as u128 {
+        return false;
+    }
+    // On EVM without O(1) jump tables, `machine/switch.rs` lowers switches with
+    // `<= 4` cases (`LINEAR_LEAF_SIZE`) as a linear equality chain. Turning a
+    // small (`<= 4` keys) region that uses range tests (`lt`/`le`/`gt`/`ge`)
+    // into a linear `br_table` replaces range splits / `is_zero` branches with
+    // extra `EQ` checks, `POP`s, and a default `JUMP`, regressing both gas and
+    // bytecode size.
+    if preserve_small_trees
+        && keys <= 4
+        && region
+            .values()
+            .chain([&root_test])
+            .any(|t| t.taken.len() > 1 && t.taken.complement(max).len() > 1)
+    {
         return false;
     }
 
@@ -683,6 +705,49 @@ block4:
         });
 
         // EVM mode caps keys per test at 1, rejecting the range expansion (10 keys > 3 tests).
+        let evm_mode = parse_module(src).unwrap().module;
+        let f = evm_mode.funcs()[0];
+        evm_mode.func_store.modify(f, |func| {
+            assert!(!SwitchFormation::for_evm().run(func));
+            assert!(!has_br_table(func));
+        });
+    }
+
+    #[test]
+    fn evm_switch_formation_preserves_small_range_decision_trees() {
+        let src = r#"
+target = "evm-ethereum-osaka"
+
+func public %small_range_cascade(v0.i256) -> i64 {
+block0:
+    v1.i1 = lt v0 3.i256;
+    br v1 block1 block6;
+block1:
+    v2.i1 = lt v0 2.i256;
+    br v2 block2 block5;
+block2:
+    v3.i1 = eq v0 0.i256;
+    br v3 block3 block4;
+block3:
+    return 10.i64;
+block4:
+    return 20.i64;
+block5:
+    return 30.i64;
+block6:
+    return 40.i64;
+}
+"#;
+        // Native mode forms a 3-key table (0, 1, 2 -> default).
+        let native_like = parse_module(src).unwrap().module;
+        let f = native_like.funcs()[0];
+        native_like.func_store.modify(f, |func| {
+            assert!(SwitchFormation::new().with_small_i256_keys(true).run(func));
+            assert!(has_br_table(func));
+        });
+
+        // EVM mode preserves the small range cascade rather than flattening it
+        // into a <= 4-key linear equality br_table.
         let evm_mode = parse_module(src).unwrap().module;
         let f = evm_mode.funcs()[0];
         evm_mode.func_store.modify(f, |func| {
