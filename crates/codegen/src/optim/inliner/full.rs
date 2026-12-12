@@ -136,6 +136,9 @@ pub(super) fn try_inline_callsite_full(
             .func_mut()
             .layout
             .insert_block_after(new_block, insert_after);
+        editor
+            .func_mut()
+            .import_loop_unroll_hint_from(callee, block, new_block);
         insert_after = new_block;
         block_map.insert(block, new_block);
     }
