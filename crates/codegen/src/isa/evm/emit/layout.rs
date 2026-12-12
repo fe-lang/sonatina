@@ -67,11 +67,20 @@ pub(crate) fn compute_function_entry_jump_targets(
 pub(crate) fn referenced_insn_label_targets(vcode: &VCode<OpCode>) -> FxHashSet<VCodeInst> {
     let mut targets = FxHashSet::default();
     for (_, fixup) in vcode.fixups.values() {
-        let VCodeFixup::Label(label) = fixup else {
-            continue;
-        };
-        if let Label::Insn(inst) = vcode.labels[*label] {
-            targets.insert(inst);
+        match fixup {
+            VCodeFixup::Label(label) => {
+                if let Label::Insn(inst) = vcode.labels[*label] {
+                    targets.insert(inst);
+                }
+            }
+            VCodeFixup::JumpTable(jt) => {
+                for &label in jt.labels() {
+                    if let Label::Insn(inst) = vcode.labels[label] {
+                        targets.insert(inst);
+                    }
+                }
+            }
+            VCodeFixup::Sym(_) => {}
         }
     }
     targets
@@ -80,11 +89,20 @@ pub(crate) fn referenced_insn_label_targets(vcode: &VCode<OpCode>) -> FxHashSet<
 fn referenced_block_label_targets(vcode: &VCode<OpCode>) -> FxHashSet<BlockId> {
     let mut targets = FxHashSet::default();
     for (_, fixup) in vcode.fixups.values() {
-        let VCodeFixup::Label(label) = fixup else {
-            continue;
-        };
-        if let Label::Block(block) = vcode.labels[*label] {
-            targets.insert(block);
+        match fixup {
+            VCodeFixup::Label(label) => {
+                if let Label::Block(block) = vcode.labels[*label] {
+                    targets.insert(block);
+                }
+            }
+            VCodeFixup::JumpTable(jt) => {
+                for &label in jt.labels() {
+                    if let Label::Block(block) = vcode.labels[label] {
+                        targets.insert(block);
+                    }
+                }
+            }
+            VCodeFixup::Sym(_) => {}
         }
     }
     targets

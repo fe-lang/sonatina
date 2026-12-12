@@ -1,4 +1,5 @@
 use rustc_hash::FxHashSet;
+use smallvec::SmallVec;
 use sonatina_ir::{
     InstId, InstSetExt, U256,
     inst::evm::machine_inst_set::EvmMachineInstKind,
@@ -14,12 +15,14 @@ use crate::{
 };
 
 use super::{
-    super::{DYN_SP_SLOT, machine::lazy_frame::FrameSite, opcode::OpCode},
+    super::{
+        DYN_SP_SLOT, dense_jump_table, machine::lazy_frame::FrameSite, opcode::OpCode, u32_to_be,
+    },
     EvmMachineFunctionLowering,
     stack::{
         emit_narrow_signed_saturating_binary, emit_narrow_unsigned_saturating_binary,
-        fold_stack_actions, init_slot, low_bits_mask, scalar_bit_width, split_at_continuation,
-        swap_op,
+        fold_stack_actions, init_slot, low_bits_mask, push_bytes, scalar_bit_width,
+        split_at_continuation, swap_op,
     },
 };
 
@@ -126,23 +129,66 @@ impl EvmMachineFunctionLowering<'_> {
 
                 emit_pre_actions(ctx, alloc.pre_inst(insn));
 
-                // The lazy-frame plan never transitions inside case compares.
-                for (case_idx, (_, dest)) in table.iter().enumerate() {
-                    let dest = self.canonical_block_target(*dest);
-                    self.emit_actions(
-                        ctx,
-                        alloc.br_table_case(insn, case_idx),
-                        frame_layout,
-                        ActionSite::Case(insn, case_idx),
-                    );
-                    ctx.push(OpCode::EQ);
-                    ctx.push_jump_target(OpCode::PUSH1, Label::Block(dest));
-                    ctx.push(OpCode::JUMPI);
-                }
+                if alloc.br_table_uses_jump_table(insn) {
+                    let jt = dense_jump_table(ctx.function(), insn)
+                        .expect("jump table planned by stackify");
+                    let labels: SmallVec<[Label; 16]> = jt
+                        .targets
+                        .iter()
+                        .map(|&dest| Label::Block(self.canonical_block_target(dest)))
+                        .collect();
+                    let oob_jump = if jt.needs_bounds_check {
+                        // Stack: [idx, ...]
+                        ctx.push(OpCode::DUP1);
+                        push_bytes(ctx, &u32_to_be((jt.targets.len() - 1) as u32));
+                        ctx.push(OpCode::LT);
+                        let push_oob = ctx.push(OpCode::PUSH1);
+                        ctx.push(OpCode::JUMPI);
+                        Some(push_oob)
+                    } else {
+                        None
+                    };
 
-                if !ctx.is_next_block(default) {
-                    ctx.push_jump_target(OpCode::PUSH1, Label::Block(default));
+                    // Stack: [idx, ...] where 0 <= idx < jt.targets.len() <= 16.
+                    // Extract 2-byte big-endian target PC from packed PUSH32 table:
+                    //   target = (table << (idx << 4)) >> 240
+                    push_bytes(ctx, &[4]);
+                    ctx.push(OpCode::SHL);
+                    ctx.push_jump_table(OpCode::PUSH32, &labels);
+                    ctx.push(OpCode::SWAP1);
+                    ctx.push(OpCode::SHL);
+                    push_bytes(ctx, &[240]);
+                    ctx.push(OpCode::SHR);
                     ctx.push(OpCode::JUMP);
+
+                    if let Some(push_oob) = oob_jump {
+                        let oob_dest = ctx.push(OpCode::JUMPDEST);
+                        ctx.add_label_reference(push_oob, Label::Insn(oob_dest));
+                        ctx.push(OpCode::POP);
+                        if !ctx.is_next_block(default) {
+                            ctx.push_jump_target(OpCode::PUSH1, Label::Block(default));
+                            ctx.push(OpCode::JUMP);
+                        }
+                    }
+                } else {
+                    // The lazy-frame plan never transitions inside case compares.
+                    for (case_idx, (_, dest)) in table.iter().enumerate() {
+                        let dest = self.canonical_block_target(*dest);
+                        self.emit_actions(
+                            ctx,
+                            alloc.br_table_case(insn, case_idx),
+                            frame_layout,
+                            ActionSite::Case(insn, case_idx),
+                        );
+                        ctx.push(OpCode::EQ);
+                        ctx.push_jump_target(OpCode::PUSH1, Label::Block(dest));
+                        ctx.push(OpCode::JUMPI);
+                    }
+
+                    if !ctx.is_next_block(default) {
+                        ctx.push_jump_target(OpCode::PUSH1, Label::Block(default));
+                        ctx.push(OpCode::JUMP);
+                    }
                 }
             }
             EvmMachineInstKind::Call(call) => {

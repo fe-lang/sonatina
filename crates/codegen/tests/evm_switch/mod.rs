@@ -24,12 +24,12 @@ fn compile_switch(source: &str, strategy: SwitchLoweringStrategy, level: OptLeve
         OptLevel::O0 => (
             LateCleanupProfile::Off,
             StackifySearchProfile::Fast,
-            ImmediateMaterializationMode::Gas,
+            ImmediateMaterializationMode::Balanced,
         ),
         OptLevel::O1 => (
             LateCleanupProfile::Speed,
             StackifySearchProfile::GreedyWide,
-            ImmediateMaterializationMode::Gas,
+            ImmediateMaterializationMode::Balanced,
         ),
         OptLevel::O2 => (
             LateCleanupProfile::Speed,
@@ -504,7 +504,11 @@ block3:
 object @Contract { section runtime { entry %entry; } }
 "#;
     for level in [OptLevel::O0, OptLevel::O1, OptLevel::O2] {
-        for strategy in [SwitchLoweringStrategy::Linear, SwitchLoweringStrategy::Tree] {
+        for strategy in [
+            SwitchLoweringStrategy::Auto,
+            SwitchLoweringStrategy::Linear,
+            SwitchLoweringStrategy::Tree,
+        ] {
             let bytes = compile_switch(source, strategy, level);
             let mut harness = EvmHarness::from_runtime(&bytes);
             for input in 0..20 {
@@ -521,5 +525,158 @@ object @Contract { section runtime { entry %entry; } }
                 );
             }
         }
+    }
+}
+
+#[test]
+fn switch_lowering_dense_jump_tables_revm() {
+    // 1) Bounded 16-case switch (`and 15`) -> Rel8 jump table (BYTE + PC + ADD + JUMP).
+    let mut bounded = String::from(
+        "target = \"evm-ethereum-osaka\"\n\
+         func public %entry() {\nblock0:\n\
+         v0.i256 = evm_calldata_load 0.i256;\n\
+         v1.i256 = and v0 15.i256;\n\
+         br_table v1 block17",
+    );
+    for k in 0..16 {
+        write!(bounded, " ({k}.i256 block{})", k + 1).unwrap();
+    }
+    bounded.push_str(";\n");
+    for k in 0..16 {
+        writeln!(
+            bounded,
+            "block{}:\nmstore 0.i256 {}.i256 i256;\nevm_return 0.i256 32.i256;",
+            k + 1,
+            k * 100 + 7
+        )
+        .unwrap();
+    }
+    bounded.push_str(
+        "block17:\nmstore 0.i256 9999.i256 i256;\nevm_return 0.i256 32.i256;\n}\n\
+         object @Contract { section runtime { entry %entry; } }\n",
+    );
+    let bytes = compile_switch(&bounded, SwitchLoweringStrategy::Auto, OptLevel::O2);
+    // Verify Rel8 sequence `SWAP1(0x90) BYTE(0x1a) PC(0x58) ADD(0x01) JUMP(0x56)`.
+    assert!(
+        bytes
+            .windows(5)
+            .any(|w| w == [0x90, 0x1a, 0x58, 0x01, 0x56]),
+        "bounded 16-case switch should lower to Rel8 jump table"
+    );
+    let mut harness = EvmHarness::from_runtime(&bytes);
+    for input in [0u64, 1, 2, 7, 14, 15, 16, 31, 0x10005] {
+        check_call(
+            &mut harness,
+            &U256::from(input).to_big_endian(),
+            U256::from((input & 15) * 100 + 7),
+        );
+    }
+    check_call(&mut harness, &U256::MAX.to_big_endian(), U256::from(1507));
+
+    // 2) Unbounded 10-case switch with holes -> bounds-checked jump table.
+    let mut unbounded = String::from(
+        "target = \"evm-ethereum-osaka\"\n\
+         func public %entry() {\nblock0:\n\
+         v0.i256 = evm_calldata_load 0.i256;\n\
+         br_table v0 block100",
+    );
+    let keys = [0u64, 1, 2, 4, 5, 7, 9, 10, 12, 14];
+    for (idx, &k) in keys.iter().enumerate() {
+        write!(unbounded, " ({k}.i256 block{})", idx + 1).unwrap();
+    }
+    unbounded.push_str(";\n");
+    for (idx, &k) in keys.iter().enumerate() {
+        writeln!(
+            unbounded,
+            "block{}:\nmstore 0.i256 {}.i256 i256;\nevm_return 0.i256 32.i256;",
+            idx + 1,
+            k * 10 + 1
+        )
+        .unwrap();
+    }
+    unbounded.push_str(
+        "block100:\nmstore 0.i256 777.i256 i256;\nevm_return 0.i256 32.i256;\n}\n\
+         object @Contract { section runtime { entry %entry; } }\n",
+    );
+    let ubytes = compile_switch(&unbounded, SwitchLoweringStrategy::Auto, OptLevel::O2);
+    assert!(
+        ubytes
+            .windows(5)
+            .any(|w| w == [0x90, 0x1a, 0x58, 0x01, 0x56])
+            || ubytes
+                .windows(5)
+                .any(|w| w == [0x90, 0x1b, 0x60, 0xf0, 0x1c]),
+        "unbounded 10-case switch should lower to a jump table"
+    );
+    let mut uharness = EvmHarness::from_runtime(&ubytes);
+    let test_inputs = [
+        U256::from(0),
+        U256::from(1),
+        U256::from(3), // hole -> default
+        U256::from(6), // hole -> default
+        U256::from(14),
+        U256::from(15), // max+1 -> default
+        U256::from(16),
+        U256::one() << 16,
+        U256::one() << 64,
+        U256::MAX,
+    ];
+    for input in test_inputs {
+        let expected = if input <= U256::from(14) && keys.contains(&input.as_u64()) {
+            U256::from(input.as_u64() * 10 + 1)
+        } else {
+            U256::from(777)
+        };
+        check_call(&mut uharness, &input.to_big_endian(), expected);
+    }
+
+    // 3) End-to-end SwitchFormation::run_evm_dense from an i256 if/else chain.
+    let mut chain = String::from(
+        "target = \"evm-ethereum-osaka\"\n\
+         func public %entry() {\nblock0:\n\
+         v0.i256 = evm_calldata_load 0.i256;\n\
+         v1.i256 = and v0 7.i256;\n\
+         v2.i1 = eq v1 0.i256;\n\
+         br v2 block10 block1;\n",
+    );
+    for k in 1..7 {
+        let next = if k < 6 {
+            format!("block{}", k + 1)
+        } else {
+            "block17".to_string()
+        };
+        writeln!(
+            chain,
+            "block{k}:\nv{}.i1 = eq v1 {k}.i256;\nbr v{} block{} {next};",
+            10 + k,
+            10 + k,
+            10 + k
+        )
+        .unwrap();
+    }
+    for k in 0..8 {
+        writeln!(
+            chain,
+            "block{}:\nmstore 0.i256 {}.i256 i256;\nevm_return 0.i256 32.i256;",
+            10 + k,
+            k * 11 + 3
+        )
+        .unwrap();
+    }
+    chain.push_str("}\nobject @Contract { section runtime { entry %entry; } }\n");
+    let cbytes = compile_switch(&chain, SwitchLoweringStrategy::Auto, OptLevel::O2);
+    assert!(
+        cbytes
+            .windows(5)
+            .any(|w| w == [0x90, 0x1a, 0x58, 0x01, 0x56]),
+        "if/else chain should form dense switch and lower to Rel8 jump table"
+    );
+    let mut charness = EvmHarness::from_runtime(&cbytes);
+    for k in 0..16u64 {
+        check_call(
+            &mut charness,
+            &U256::from(k).to_big_endian(),
+            U256::from((k & 7) * 11 + 3),
+        );
     }
 }

@@ -17,6 +17,7 @@ use crate::{
 };
 
 use super::{
+    compress_rel8_jump_tables,
     emit::{EvmMachineFunctionLowering, push_op},
     exact_func_merge::run_exact_private_func_merge,
     high_alias::compute_high_evm_aliases,
@@ -45,7 +46,8 @@ pub enum LateCleanupProfile {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum SwitchLoweringStrategy {
-    /// Use comparison trees for speed optimization and linear chains otherwise.
+    /// Use packed jump tables and comparison trees for speed optimization, and
+    /// linear chains otherwise.
     #[default]
     Auto,
     /// Retain linear equality chains for all switches.
@@ -58,8 +60,11 @@ pub enum SwitchLoweringStrategy {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImmediateMaterializationMode {
+    /// Minimize runtime gas by emitting direct `PUSH` immediates.
     Gas,
+    /// Balance runtime gas and deploy size with compact mask/shift/NOT plans.
     Balanced,
+    /// Optimize aggressively for deploy size, including hot-immediate caching.
     Size,
 }
 
@@ -92,7 +97,7 @@ impl EvmBackend {
             arena_cost_model: ArenaCostModel::default(),
             late_cleanup_profile: LateCleanupProfile::Off,
             switch_lowering_strategy: SwitchLoweringStrategy::Auto,
-            immediate_materialization_mode: ImmediateMaterializationMode::Gas,
+            immediate_materialization_mode: ImmediateMaterializationMode::Balanced,
             capture_stackify_trace: false,
             record_lowering: false,
         }
@@ -384,6 +389,9 @@ impl EvmBackend {
             self.late_cleanup_profile,
         );
         run_exact_private_func_merge(prepared.module(), lowered, &mut section_units);
+        for (_, lowered_func) in lowered.iter_mut() {
+            compress_rel8_jump_tables(&mut lowered_func.vcode, &lowered_func.block_order);
+        }
         Ok(section_units)
     }
 

@@ -91,7 +91,13 @@ impl<'a> EvmMachineFunctionLowering<'a> {
         frame_layout: Option<DynamicFrameLayout>,
         site: ActionSite,
     ) {
-        perform_actions(ctx, actions, frame_layout, site);
+        perform_actions(
+            ctx,
+            actions,
+            frame_layout,
+            site,
+            self.backend.immediate_materialization_mode,
+        );
     }
 
     fn lazy_frame_plan_matches(&self, pred: impl FnOnce(&LazyFramePlan) -> bool) -> bool {
@@ -166,7 +172,13 @@ impl<'a> EvmMachineFunctionLowering<'a> {
             {
                 self.emit_frame_enter(ctx, frame_layout);
             }
-            perform_action(ctx, action, frame_layout, site.action_site());
+            perform_action(
+                ctx,
+                action,
+                frame_layout,
+                site.action_site(),
+                self.backend.immediate_materialization_mode,
+            );
             if self.lazy_frame_plan_matches(|plan| plan.exit_after_action(site, index))
                 && let Some(frame_layout) = frame_layout
             {

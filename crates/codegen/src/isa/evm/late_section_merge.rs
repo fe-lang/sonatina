@@ -3,7 +3,7 @@ use sonatina_ir::{BlockId, Module, U256, module::FuncRef};
 
 use crate::machinst::{
     lower::{LoweredFunction, SectionCodeUnit},
-    vcode::{Label, SectionCodeUnitId, VCode, VCodeFixup, VCodeInst},
+    vcode::{JumpTableFixup, Label, SectionCodeUnitId, VCode, VCodeFixup, VCodeInst},
 };
 
 use super::{
@@ -862,6 +862,16 @@ fn clone_inst_in_place(vcode: &mut VCode<OpCode>, inst: VCodeInst, block: BlockI
                 VCodeFixup::Label(cloned)
             }
             VCodeFixup::Sym(sym) => VCodeFixup::Sym(sym),
+            VCodeFixup::JumpTable(JumpTableFixup::Abs16(labels)) => {
+                let cloned = labels
+                    .iter()
+                    .map(|&label| vcode.labels.push(vcode.labels[label]))
+                    .collect();
+                VCodeFixup::JumpTable(JumpTableFixup::Abs16(cloned))
+            }
+            VCodeFixup::JumpTable(JumpTableFixup::Rel8 { .. }) => {
+                unreachable!("Rel8 jump tables are formed after late section merging")
+            }
         };
         vcode.fixups.insert((new_inst, cloned_fixup));
     }
@@ -901,7 +911,7 @@ fn analyze_terminal_occurrence(
         let key_part = inst_key(vcode, inst)?;
         if matches!(
             key_part.fixup,
-            FixupKey::Block(_) | FixupKey::SectionCodeUnit(_)
+            FixupKey::Block(_) | FixupKey::SectionCodeUnit(_) | FixupKey::JumpTable(_)
         ) {
             return None;
         }
@@ -1027,6 +1037,9 @@ fn clone_inst(dst: &mut VCode<OpCode>, src: &VCode<OpCode>, inst: VCodeInst, blo
                 VCodeFixup::Label(cloned)
             }
             VCodeFixup::Sym(sym) => VCodeFixup::Sym(sym.clone()),
+            VCodeFixup::JumpTable(_) => {
+                unreachable!("jump tables referencing local blocks are never outlined")
+            }
         };
         dst.fixups.insert((new_inst, cloned_fixup));
     }
@@ -1321,6 +1334,59 @@ block0:
                 vec![BlockId(0), BlockId(1), BlockId(2)]
             );
         }
+    }
+
+    #[test]
+    fn section_outline_skips_jump_table_terminals() {
+        let (module, names) = test_module();
+        let mut lowered = Vec::new();
+        for (idx, func) in [names["a"], names["b"]].into_iter().enumerate() {
+            let mut vcode = VCode::<OpCode>::default();
+            push_block(&mut vcode, BlockId(0), BlockId(1));
+            vcode.add_inst_to_block(OpCode::JUMP, None, BlockId(0));
+
+            // Non-entry stack-closed jump-table dispatch block referencing local BlockIds.
+            vcode.add_inst_to_block(OpCode::JUMPDEST, None, BlockId(1));
+            vcode.add_inst_to_block(OpCode::PUSH0, None, BlockId(1));
+            vcode.add_inst_to_block(OpCode::CALLDATALOAD, None, BlockId(1));
+            let push_tbl = vcode.add_inst_to_block(OpCode::PUSH32, None, BlockId(1));
+            vcode.inst_imm_bytes.insert((push_tbl, smallvec![0u8; 32]));
+            let l2 = vcode.labels.push(Label::Block(BlockId(2)));
+            let l3 = vcode.labels.push(Label::Block(BlockId(3)));
+            vcode.fixups.insert((
+                push_tbl,
+                VCodeFixup::JumpTable(JumpTableFixup::Abs16(smallvec![l2, l3])),
+            ));
+            vcode.add_inst_to_block(OpCode::SWAP1, None, BlockId(1));
+            vcode.add_inst_to_block(OpCode::POP, None, BlockId(1));
+            vcode.add_inst_to_block(OpCode::JUMP, None, BlockId(1));
+
+            vcode.add_inst_to_block(OpCode::JUMPDEST, None, BlockId(2));
+            let p2 = vcode.add_inst_to_block(OpCode::PUSH1, None, BlockId(2));
+            vcode.inst_imm_bytes.insert((p2, smallvec![idx as u8 + 1]));
+            vcode.add_inst_to_block(OpCode::POP, None, BlockId(2));
+            vcode.add_inst_to_block(OpCode::STOP, None, BlockId(2));
+            vcode.add_inst_to_block(OpCode::JUMPDEST, None, BlockId(3));
+            let p3 = vcode.add_inst_to_block(OpCode::PUSH1, None, BlockId(3));
+            vcode.inst_imm_bytes.insert((p3, smallvec![idx as u8 + 10]));
+            vcode.add_inst_to_block(OpCode::POP, None, BlockId(3));
+            vcode.add_inst_to_block(OpCode::STOP, None, BlockId(3));
+
+            lowered.push((
+                func,
+                LoweredFunction {
+                    vcode,
+                    block_order: vec![BlockId(0), BlockId(1), BlockId(2), BlockId(3)],
+                },
+            ));
+        }
+
+        let helpers =
+            run_late_section_terminal_outline(&module, &mut lowered, LateCleanupProfile::Speed);
+        assert!(
+            helpers.is_empty(),
+            "jump-table dispatch referencing local blocks must never be outlined"
+        );
     }
 
     #[test]

@@ -1,27 +1,27 @@
 ---
 source: crates/codegen/tests/evm.rs
-assertion_line: 2514
+assertion_line: 2810
 expression: "String::from_utf8(out).unwrap()"
 input_file: test_files/evm/zk.sntn
 ---
 evm.config: stack_reach=16 vcode=true bytecode_hex=false stackify_trace=true evm_trace=false emit_observability=false opt=2
 
 object: Contract
-  section init: 2159 bytes
-  section runtime: 2148 bytes
-  total: 4307 bytes
+  section init: 2144 bytes
+  section runtime: 2133 bytes
+  total: 4277 bytes
 
 functions:
   mem: global_dyn_base=0x4e0 arena_base=0x4a0 scratch_peak_words=2 stable_chain_peak_words=0
-  smt_store_zero_table: ir_blocks=1 ir_insts=33 vcode_ops=99 fixups=0 imm_bytes=63
+  smt_store_zero_table: ir_blocks=1 ir_insts=33 vcode_ops=98 fixups=0 imm_bytes=63
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=2 abs_words_end=0
   leanimt_root_from_calldata: ir_blocks=12 ir_insts=32 vcode_ops=86 fixups=7 imm_bytes=10
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=2 abs_words_end=0
-  smt_root_from_calldata: ir_blocks=18 ir_insts=65 vcode_ops=165 fixups=13 imm_bytes=26
+  smt_root_from_calldata: ir_blocks=18 ir_insts=65 vcode_ops=164 fixups=12 imm_bytes=26
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=2 abs_words_end=0
   init__StorPtr_Evm___207f35a85ac4062e: ir_blocks=1 ir_insts=4 vcode_ops=8 fixups=2 imm_bytes=2
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=2 abs_words_end=0
-  runtime__StorPtr_Evm___207f35a85ac4062e: ir_blocks=54 ir_insts=190 vcode_ops=499 fixups=41 imm_bytes=91
+  runtime__StorPtr_Evm___207f35a85ac4062e: ir_blocks=54 ir_insts=190 vcode_ops=498 fixups=40 imm_bytes=91
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=2 abs_words_end=0
   hash2_at: ir_blocks=1 ir_insts=5 vcode_ops=15 fixups=0 imm_bytes=2
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=2 abs_words_end=0
@@ -29,16 +29,16 @@ functions:
     mem: scratch_words=2 stable_words=0 stable_mode=None entry_abs_words=2 abs_words_end=2
 
 evm:
-  deploy: success reason=Return gas_used=517644 gas_refunded=0 logs=0 output=create len=2148 addr=0xbd770416a3345f91e4b34576cb804a576fa48eb1
+  deploy: success reason=Return gas_used=514395 gas_refunded=0 logs=0 output=create len=2133 addr=0xbd770416a3345f91e4b34576cb804a576fa48eb1
   case bench_lean_typical_root: calldata_len=1124 success reason=Return gas_used=29972 gas_refunded=0 logs=0 output=call len=32 tx_gas=28616 runtime_gas=1356
   case bench_lean_typical_verify: calldata_len=1156 success reason=Return gas_used=30539 gas_refunded=0 logs=0 output=call len=32 tx_gas=29128 runtime_gas=1411
   case bench_lean_typical_update: calldata_len=1188 success reason=Return gas_used=31421 gas_refunded=0 logs=0 output=call len=32 tx_gas=29640 runtime_gas=1781
   case bench_lean_32_root: calldata_len=1124 success reason=Return gas_used=43792 gas_refunded=0 logs=0 output=call len=32 tx_gas=38216 runtime_gas=5576
   case bench_lean_32_verify: calldata_len=1156 success reason=Return gas_used=44359 gas_refunded=0 logs=0 output=call len=32 tx_gas=38728 runtime_gas=5631
   case bench_lean_32_update: calldata_len=1188 success reason=Return gas_used=46551 gas_refunded=0 logs=0 output=call len=32 tx_gas=39240 runtime_gas=7311
-  case bench_smt_typical_root: calldata_len=1124 success reason=Return gas_used=35934 gas_refunded=0 logs=0 output=call len=32 tx_gas=27932 runtime_gas=8002
-  case bench_smt_typical_verify: calldata_len=1156 success reason=Return gas_used=36501 gas_refunded=0 logs=0 output=call len=32 tx_gas=28444 runtime_gas=8057
-  case bench_smt_typical_update: calldata_len=1188 success reason=Return gas_used=39085 gas_refunded=0 logs=0 output=call len=32 tx_gas=28956 runtime_gas=10129
+  case bench_smt_typical_root: calldata_len=1124 success reason=Return gas_used=35849 gas_refunded=0 logs=0 output=call len=32 tx_gas=27932 runtime_gas=7917
+  case bench_smt_typical_verify: calldata_len=1156 success reason=Return gas_used=36416 gas_refunded=0 logs=0 output=call len=32 tx_gas=28444 runtime_gas=7972
+  case bench_smt_typical_update: calldata_len=1188 success reason=Return gas_used=39000 gas_refunded=0 logs=0 output=call len=32 tx_gas=28956 runtime_gas=10044
   case bench_smt_all_enabled_root: calldata_len=1124 success reason=Return gas_used=43924 gas_refunded=0 logs=0 output=call len=32 tx_gas=38300 runtime_gas=5624
   case bench_smt_all_enabled_verify: calldata_len=1156 success reason=Return gas_used=44491 gas_refunded=0 logs=0 output=call len=32 tx_gas=38812 runtime_gas=5679
   case bench_smt_all_enabled_update: calldata_len=1188 success reason=Return gas_used=46889 gas_refunded=0 logs=0 output=call len=32 tx_gas=39324 runtime_gas=7565
@@ -1329,8 +1329,7 @@ smt_store_zero_table:
     PUSH32 0x887c22bd8750d34016ac3c66b5ff102dacdd73f6b014e710b51e8022af9a1968 (61733876212412868378899538042706916191700740852479346186166481420039640193384)  // evm_mstore 352.i256 -54058213024903327044671446965980991661569243813161217853291102587873489446552.i256;
     PUSH2 0x160 (352)
     MSTORE
-    PUSH31 0x28fea81b7f9c03cc3685faf0809bfdcc409b9336726adb3946d430c54a907c (72431458330187608612315519195370234032328451533895767633715748045868142716)  // evm_mstore 384.i256 -72431458330187608612315519195370234032328451533895767633715748045868142717.i256;
-    NOT
+    PUSH32 0xffd70157e48063fc33c97a050f7f640233bf646cc98d9524c6b92bcf3ab56f83 (115719657778986007814958669489492537619237656214106668271823868259867261497219)  // evm_mstore 384.i256 -72431458330187608612315519195370234032328451533895767633715748045868142717.i256;
     PUSH2 0x180 (384)
     MSTORE
     PUSH32 0x9867cc5f7f196b93bae1e27e6320742445d290f2263827498b54fec539f756af (68934948763163461588092822426762078374572717053448644877002161169584035944111)  // evm_mstore 416.i256 -46857140474152733835478162581925829478697267612191919162455422838329093695825.i256;
@@ -1556,16 +1555,11 @@ smt_root_from_calldata:
     PUSH1 0x20 (32)
     ADD
     SWAP2  // jump block14;
-    SWAP1
-    SWAP2
-    PUSH1 block14
-    JUMP
   block20:
     JUMPDEST
     SWAP1  // jump block14;
     SWAP2
   block14:
-    JUMPDEST
     DUP3  // v45.i256 = and v92 v15;
     PUSH1 0x1 (1)
     AND
@@ -2051,18 +2045,12 @@ runtime__StorPtr_Evm___207f35a85ac4062e:
     PUSH1 0x20 (32)
     ADD
     SWAP3  // jump block40;
-    SWAP1
-    SWAP2
-    SWAP3
-    PUSH1 block40
-    JUMP
   block63:
     JUMPDEST
     SWAP1  // jump block40;
     SWAP2
     SWAP3
   block40:
-    JUMPDEST
     DUP4  // v107.i256 = and 1.i256 v24;
     PUSH1 0x1 (1)
     AND
