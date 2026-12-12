@@ -1,18 +1,19 @@
 ---
 source: crates/codegen/tests/evm.rs
+assertion_line: 2835
 expression: "String::from_utf8(out).unwrap()"
 input_file: test_files/evm/fe_commutative_branch_array5_loop_regression.sntn
 ---
 evm.config: stack_reach=16 vcode=false bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false opt=2
 
 object: Contract
-  section runtime: 156 bytes
-  total: 156 bytes
+  section runtime: 157 bytes
+  total: 157 bytes
 
 functions:
   mem: global_dyn_base=0x200 arena_base=0x0 scratch_peak_words=16 stable_chain_peak_words=0
-  entry: ir_blocks=14 ir_insts=48 vcode_ops=118 fixups=7 imm_bytes=25
+  entry: ir_blocks=14 ir_insts=47 vcode_ops=116 fixups=7 imm_bytes=26
     mem: scratch_words=16 stable_words=0 stable_mode=None entry_abs_words=16 abs_words_end=16
 
 evm:
-  case ok: calldata_len=0 success reason=Return gas_used=21324 gas_refunded=0 logs=0 output=call len=0 tx_gas=21000 runtime_gas=324
+  case ok: calldata_len=0 success reason=Return gas_used=21336 gas_refunded=0 logs=0 output=call len=0 tx_gas=21000 runtime_gas=336

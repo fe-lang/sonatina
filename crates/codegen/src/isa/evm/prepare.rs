@@ -5,6 +5,7 @@ use tracing::{debug, debug_span, info_span, trace_span};
 
 use crate::{
     analysis::func_behavior,
+    bitset::BitSet,
     critical_edge::CriticalEdgeSplitter,
     domtree::DomTree,
     liveness::{InstLiveness, Liveness},
@@ -70,7 +71,7 @@ use super::{
     },
     pipeline::EvmPipeline,
     ptr_escape::PtrEscapeSummaries,
-    ptr_provenance::{Provenance, compute_provenance},
+    ptr_provenance::compute_provenance,
     static_arena_alloc::alloca_size_words,
 };
 
@@ -572,7 +573,7 @@ fn memory_layout_reservation_for_addr_len(
     function: &Function,
     addr: ValueId,
     len: MemoryAccessLen,
-    prov: &SecondaryMap<ValueId, Provenance>,
+    allocation_addrs: &BitSet<ValueId>,
 ) -> Result<MemoryLayoutReservation, UnboundedFixedAccess> {
     if len.is_zero(function) {
         return Ok(MemoryLayoutReservation::None);
@@ -595,7 +596,7 @@ fn memory_layout_reservation_for_addr_len(
         };
     }
 
-    Ok(if prov[addr].names_allocation(|_| false) {
+    Ok(if allocation_addrs.contains(addr) {
         MemoryLayoutReservation::None
     } else {
         MemoryLayoutReservation::ConservativeFloor
@@ -605,7 +606,7 @@ fn memory_layout_reservation_for_addr_len(
 fn memory_layout_reservation_from_effect(
     function: &Function,
     access: &MemoryAccess,
-    prov: &SecondaryMap<ValueId, Provenance>,
+    allocation_addrs: &BitSet<ValueId>,
 ) -> Result<MemoryLayoutReservation, UnboundedFixedAccess> {
     if access.space != MEMORY {
         return Ok(MemoryLayoutReservation::None);
@@ -616,7 +617,7 @@ fn memory_layout_reservation_from_effect(
             function,
             *addr,
             MemoryAccessLen::Known(*bytes),
-            prov,
+            allocation_addrs,
         ),
         AccessLoc::LinearExactImm { addr, bytes, .. } => Ok(immediate_u32(*addr)
             .map_or(MemoryLayoutReservation::ConservativeFloor, |start| {
@@ -626,7 +627,7 @@ fn memory_layout_reservation_from_effect(
             function,
             *addr,
             MemoryAccessLen::Value(*len),
-            prov,
+            allocation_addrs,
         ),
         AccessLoc::WholeSpace | AccessLoc::Unknown => {
             Ok(MemoryLayoutReservation::ConservativeFloor)
@@ -661,7 +662,7 @@ fn reserve_function_memory_layout(
     func: FuncRef,
     function: &Function,
     backend: &EvmBackend,
-    prov: &SecondaryMap<ValueId, Provenance>,
+    allocation_addrs: &BitSet<ValueId>,
 ) -> Result<(), String> {
     let terminal_payload_scratch = terminal_payload_insts(function);
 
@@ -678,7 +679,8 @@ fn reserve_function_memory_layout(
             }
 
             for access in &function.dfg.effects(inst).accesses {
-                let reservation = memory_layout_reservation_from_effect(function, access, prov)
+                let reservation =
+                    memory_layout_reservation_from_effect(function, access, allocation_addrs)
                     .map_err(|access| {
                         let name = function.ctx().func_sig(func, |sig| sig.name().to_string());
                         let mut text = Vec::new();
@@ -855,22 +857,16 @@ pub(crate) fn scan_fixed_reservations(
     entry: FuncRef,
     includes: &[FuncRef],
     backend: &EvmBackend,
-    analyses: &FxHashMap<FuncRef, memory_plan::FuncPreAnalysis>,
+    allocation_addrs: &FxHashMap<FuncRef, BitSet<ValueId>>,
 ) -> Result<SectionMemoryLayout, String> {
     // A literal access is reserved exactly. Any other access with no
     // allocation origin lies in the fixed region, so it raises the arena to the
     // region's end.
     let mut layout = SectionMemoryLayout::new(module.ctx.evm_fixed_memory_limit())?;
     for &func in funcs {
-        let analysis = expect_func_entry(analyses, func, "pre-analysis");
+        let func_alloc_addrs = expect_func_entry(allocation_addrs, func, "allocation addresses");
         module.func_store.view(func, |function| {
-            reserve_function_memory_layout(
-                &mut layout,
-                func,
-                function,
-                backend,
-                &analysis.prov.value,
-            )
+            reserve_function_memory_layout(&mut layout, func, function, backend, func_alloc_addrs)
         })?;
     }
     if memory_plan::align_up_to_word(layout.max_reserved_end).is_none() {
@@ -942,16 +938,21 @@ fn prepare_machine_section_after_pipeline(
     let source_module = work.module();
     let pre_analyses = compute_high_evm_pre_analyses(source_module, &funcs, backend, &ptr_escape);
     let schedule = CallGraphSchedule::compute(source_module, &funcs);
+    let allocation_addrs = fixed_slots::allocation_addresses(
+        source_module,
+        &funcs,
+        work.entry(),
+        work.includes(),
+        &pre_analyses,
+    );
     let fixed_reservations = scan_fixed_reservations(
         source_module,
         &funcs,
         work.entry(),
         work.includes(),
         backend,
-        &pre_analyses,
+        &allocation_addrs,
     )?;
-    let allocation_addrs =
-        fixed_slots::allocation_addresses(source_module, &funcs, work.entry(), &pre_analyses);
     let mut fixed_slot_effects = FxHashSet::default();
     let mut backend_spills = BackendSpillPlan::default();
     let mut last_convergence_error = None;

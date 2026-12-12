@@ -1231,3 +1231,144 @@ return v1;
     });
     assert_eq!(count_loops(&module, f), 1);
 }
+
+#[test]
+fn hint_always_unrolls_uaddo_and_nested_loops_and_never_suppresses_auto() {
+    use sonatina_ir::LoopUnrollHint;
+
+    // 1. Multi-result uaddo loop stays rolled under Auto, unrolls under Always.
+    let auto_uaddo = r#"
+target = "evm-ethereum-london"
+
+func public %uaddo_hint() -> i64 {
+block0:
+jump block1;
+
+block1:
+v0.i64 = phi (0.i64 block0) (v1 block1);
+(v1.i64, v2.i1) = uaddo v0 1.i64;
+v3.i1 = lt v1 4.i64;
+br v3 block1 block2;
+
+block2:
+return v1;
+}
+"#;
+    let module = parse(auto_uaddo);
+    let f = find_func(&module, "uaddo_hint");
+    module.func_store.modify(f, |func| {
+        let header = func.layout.iter_block().nth(1).unwrap();
+        func.set_loop_unroll_hint(header, LoopUnrollHint::Always);
+        assert!(LoopUnroll::default().run(func));
+    });
+    verify_module_or_panic(&module, &VerifierConfig::for_level(VerificationLevel::Full));
+    assert_eq!(count_loops(&module, f), 0);
+
+    // 2. Simple auto-unrollable loop stays rolled under Never.
+    let simple_loop = r#"
+target = "evm-ethereum-london"
+
+func public %never_unroll(v0.i64) -> i64 {
+block0:
+jump block1;
+
+block1:
+v1.i64 = phi (0.i64 block0) (v4 block1);
+v2.i64 = phi (v0 block0) (v3 block1);
+v3.i64 = add v2 1.i64;
+v4.i64 = add v1 1.i64;
+v5.i1 = lt v4 3.i64;
+br v5 block1 block2;
+
+block2:
+return v3;
+}
+"#;
+    let module = parse(simple_loop);
+    let f = find_func(&module, "never_unroll");
+    module.func_store.modify(f, |func| {
+        let header = func.layout.iter_block().nth(1).unwrap();
+        func.set_loop_unroll_hint(header, LoopUnrollHint::Never);
+        assert!(!LoopUnroll::default().run(func));
+    });
+    assert_eq!(count_loops(&module, f), 1);
+
+    // 3. Always hint survives LoopRotate before LoopUnroll.
+    let rotatable = r#"
+target = "evm-ethereum-london"
+
+func public %rot_hint() -> i64 {
+block0:
+jump block1;
+
+block1:
+v0.i64 = phi (0.i64 block0) (v2 block2);
+v1.i1 = lt v0 4.i64;
+br v1 block2 block3;
+
+block2:
+(v2.i64, v3.i1) = uaddo v0 1.i64;
+jump block1;
+
+block3:
+return v0;
+}
+"#;
+    let module = parse(rotatable);
+    let f = find_func(&module, "rot_hint");
+    module.func_store.modify(f, |func| {
+        let header = func.layout.iter_block().nth(1).unwrap();
+        func.set_loop_unroll_hint(header, LoopUnrollHint::Always);
+        assert!(crate::optim::loop_rotate::LoopRotate.run(func));
+        assert!(LoopUnroll::default().run(func));
+    });
+    verify_module_or_panic(&module, &VerifierConfig::for_level(VerificationLevel::Full));
+    assert_eq!(count_loops(&module, f), 0);
+}
+
+#[test]
+fn stale_inner_hint_does_not_override_outer_loop_across_cfg_cleanup_and_rotate() {
+    let src = r#"
+target = "evm-ethereum-london"
+
+func public %stale_hint(v0.i64) -> i64 {
+block0:
+    jump block1;
+
+block1:
+    v1.i64 = phi (0.i64 block0) (v5 block3);
+    v2.i64 = phi (v0 block0) (v4 block3);
+    v3.i1 = lt v1 4.i64;
+    br v3 block2 block4;
+
+block2:
+    jump block3;
+
+block3:
+    v4.i64 = xor v2 v1;
+    v5.i64 = add v1 1.i64;
+    jump block1;
+
+block4:
+    return v2;
+}
+"#;
+    let module = parse(src);
+    let f = find_func(&module, "stale_hint");
+    module.func_store.modify(f, |func| {
+        let blocks: Vec<_> = func.layout.iter_block().collect();
+        let outer_header = blocks[1];
+        let collapsed_inner_header = blocks[2];
+        let body = blocks[3];
+        // Outer loop is Never; collapsed single-pred inner block and body carry stale Always.
+        func.set_loop_unroll_hint(outer_header, LoopUnrollHint::Never);
+        func.set_loop_unroll_hint(collapsed_inner_header, LoopUnrollHint::Always);
+        func.set_loop_unroll_hint(body, LoopUnrollHint::Always);
+
+        crate::optim::cfg_cleanup::CfgCleanup::new().run(func);
+        assert!(crate::optim::loop_rotate::LoopRotate.run(func));
+        assert!(!LoopUnroll::default().run(func));
+    });
+    verify_module_or_panic(&module, &VerifierConfig::for_level(VerificationLevel::Full));
+    assert_eq!(count_loops(&module, f), 1);
+}

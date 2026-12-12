@@ -1,5 +1,6 @@
 ---
 source: crates/codegen/tests/evm.rs
+assertion_line: 2835
 expression: "String::from_utf8(out).unwrap()"
 input_file: test_files/evm/narrow_typed_loads_noopt.sntn
 ---
@@ -19,7 +20,7 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
   load_offset: ir_blocks=1 ir_insts=3 vcode_ops=5 fixups=0 imm_bytes=0
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
-  return_len: ir_blocks=4 ir_insts=9 vcode_ops=17 fixups=1 imm_bytes=5
+  return_len: ir_blocks=1 ir_insts=4 vcode_ops=9 fixups=0 imm_bytes=3
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
 
 evm:

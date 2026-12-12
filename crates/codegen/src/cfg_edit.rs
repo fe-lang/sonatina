@@ -669,10 +669,14 @@ impl<'f> CfgEditor<'f> {
             per_pred_phi_inputs.push((pred, phi_inputs));
         }
 
+        let is_multi_pred = per_pred_phi_inputs.len() >= 2;
         for (pred, phi_inputs) in per_pred_phi_inputs {
             self.replace_succ(pred, block, succ, &phi_inputs);
         }
 
+        if is_multi_pred {
+            self.func.merge_loop_unroll_hint(block, succ);
+        }
         let deleted = self.delete_block_unreachable(block);
         debug_assert!(deleted);
         true
@@ -755,6 +759,7 @@ impl<'f> CfgEditor<'f> {
             }
         }
 
+        self.func.clear_loop_unroll_hint(b);
         InstInserter::at_location(CursorLocation::BlockTop(b)).remove_block(self.func);
         self.recompute_blocks(&[b]);
         true

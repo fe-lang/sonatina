@@ -1,5 +1,6 @@
 ---
 source: crates/codegen/tests/evm.rs
+assertion_line: 2835
 expression: "String::from_utf8(out).unwrap()"
 input_file: test_files/evm/free_ptr_restore_entry_block_loop.sntn
 ---
@@ -19,8 +20,8 @@ functions:
     mem: scratch_words=0 stable_words=1 stable_mode=StableAbs(base=0xa0) entry_abs_words=0 abs_words_end=1
 
 evm:
-  case one_iteration: calldata_len=32 success reason=Return gas_used=21461 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=321
-  case two_iterations: calldata_len=32 success reason=Return gas_used=21665 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=525
+  case one_iteration: calldata_len=32 success reason=Return gas_used=21455 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=315
+  case two_iterations: calldata_len=32 success reason=Return gas_used=21659 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=519
 
 
 --------------- DEBUG ---------------
