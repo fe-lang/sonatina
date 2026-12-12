@@ -4919,3 +4919,94 @@ func public %entry() {{
         }
     }
 }
+
+#[test]
+fn uniform_const_call_arg_executes_at_all_levels() {
+    let body = r#"
+func inline(never) private %fold_buf(v0.*i256, v1.i256) -> i256 {
+    block0:
+        v2.i256 = ptr_to_int v0 i256;
+        v3.i256 = add v2 32.i256;
+        mstore v3 v1 i256;
+        v4.i256 = mload v3 i256;
+        v5.i256 = add v4 7.i256;
+        return v5;
+}
+
+func inline(never) private %self_rec(v0.*i256, v1.i256) -> i256 {
+    block0:
+        v2.i1 = is_zero v1;
+        br v2 block1 block2;
+
+    block1:
+        v3.i256 = ptr_to_int v0 i256;
+        v4.i256 = add v3 32.i256;
+        v5.i256 = mload v4 i256;
+        return v5;
+
+    block2:
+        v6.i256 = sub v1 1.i256;
+        v7.i256 = call %self_rec v0 v6;
+        v8.i256 = add v7 1.i256;
+        return v8;
+}
+
+func inline(never) private %mut_a(v0.*i256, v1.i256) -> i256 {
+    block0:
+        v2.i1 = is_zero v1;
+        br v2 block1 block2;
+
+    block1:
+        v3.i256 = ptr_to_int v0 i256;
+        v4.i256 = add v3 32.i256;
+        v5.i256 = mload v4 i256;
+        return v5;
+
+    block2:
+        v6.i256 = sub v1 1.i256;
+        v7.i256 = call %mut_b v0 v6;
+        v8.i256 = add v7 2.i256;
+        return v8;
+}
+
+func inline(never) private %mut_b(v0.*i256, v1.i256) -> i256 {
+    block0:
+        v2.i1 = is_zero v1;
+        br v2 block1 block2;
+
+    block1:
+        v3.i256 = ptr_to_int v0 i256;
+        v4.i256 = add v3 32.i256;
+        v5.i256 = mload v4 i256;
+        return v5;
+
+    block2:
+        v6.i256 = sub v1 1.i256;
+        v7.i256 = call %mut_a v0 v6;
+        v8.i256 = add v7 3.i256;
+        return v8;
+}
+
+func public %entry() {
+    block0:
+        v0.*[i256; 2] = alloca [i256; 2];
+        v1.*i256 = bitcast v0 *i256;
+        v2.i256 = evm_calldata_load 0.i256;
+        v3.i256 = call %fold_buf v1 v2;
+        v4.i256 = call %fold_buf v1 v3;
+        v5.i256 = call %self_rec v1 3.i256;
+        v6.i256 = call %mut_a v1 2.i256;
+        v7.i256 = add v4 v5;
+        v8.i256 = add v7 v6;
+        mstore 0.i256 v8 i256;
+        evm_return 0.i256 32.i256;
+}
+"#;
+    // v2 = 10 -> v3 = 17, v4 = 24 (buf[1] = 17);
+    // self_rec(buf, 3) = 17 + 3 = 20;
+    // mut_a(buf, 2) = mut_b(buf, 1) + 2 = (mut_a(buf, 0) + 3) + 2 = 17 + 5 = 22;
+    // total = 24 + 20 + 22 = 66.
+    for (level, result) in word_results_at_all_levels(body, &calldata_words(&[10])) {
+        assert_eq!(result, Ok(IrU256::from(66u64)), "{level:?}");
+    }
+}

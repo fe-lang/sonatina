@@ -122,6 +122,7 @@ pub struct FuncSummary {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MachinePassKind {
+    ConstCallArgs,
     CfgCleanup,
     BranchCanonicalize,
     ScalarCanonicalize,
@@ -150,6 +151,7 @@ pub struct MachineStep {
 /// of rounds is one round, the same round of each function it lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepKind {
+    ConstCallArgs,
     CfgCleanup,
     BranchCanonicalize,
     ScalarCanonicalize,
@@ -177,6 +179,9 @@ pub struct FuncStep {
 /// is unknown, except as `demanded_bits` says.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StepFacts {
+    /// `(arg_index, immediate)` pairs proved uniform across all call sites of
+    /// this private callee in the section, for `StepKind::ConstCallArgs`.
+    pub const_args: Vec<(u32, Immediate)>,
     /// `(value, known_zero, known_one)`: the bits of the value known to be
     /// zero and known to be one, for `KnownBitsSimplify`, `SccpPrune`,
     /// `SccpFold`, `GvnPrune` and `GvnRewrite`.

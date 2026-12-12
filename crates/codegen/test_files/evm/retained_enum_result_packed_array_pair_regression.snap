@@ -6,8 +6,8 @@ input_file: test_files/evm/retained_enum_result_packed_array_pair_regression.snt
 evm.config: stack_reach=16 vcode=false bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false opt=2
 
 object: Contract
-  section runtime: 386 bytes
-  total: 386 bytes
+  section runtime: 390 bytes
+  total: 390 bytes
 
 functions:
   mem: global_dyn_base=0x340 arena_base=0xa0 scratch_peak_words=11 stable_chain_peak_words=10
@@ -17,4 +17,4 @@ functions:
     mem: scratch_words=11 stable_words=0 stable_mode=None entry_abs_words=21 abs_words_end=11
 
 evm:
-  case ok: calldata_len=0 success reason=Stop gas_used=22568 gas_refunded=0 logs=0 output=call len=0 tx_gas=21000 runtime_gas=1568
+  case ok: calldata_len=0 success reason=Stop gas_used=22572 gas_refunded=0 logs=0 output=call len=0 tx_gas=21000 runtime_gas=1572

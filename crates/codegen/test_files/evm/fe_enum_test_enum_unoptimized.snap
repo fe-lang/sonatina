@@ -6,13 +6,13 @@ input_file: test_files/evm/fe_enum_test_enum_unoptimized.sntn
 evm.config: stack_reach=16 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false opt=2
 
 object: Contract
-  section runtime: 747 bytes
-  total: 747 bytes
+  section runtime: 732 bytes
+  total: 732 bytes
 
 object: EnumContract
-  section init: 293 bytes
-  section runtime: 282 bytes
-  total: 575 bytes
+  section init: 282 bytes
+  section runtime: 271 bytes
+  total: 553 bytes
 
 functions:
   mem: global_dyn_base=0x160 arena_base=0xa0 scratch_peak_words=0 stable_chain_peak_words=6
@@ -30,7 +30,7 @@ functions:
     mem: scratch_words=0 stable_words=3 stable_mode=StableAbs(base=0xa0) entry_abs_words=0 abs_words_end=3
 
 evm:
-  case ok: calldata_len=0 success reason=Return gas_used=112969 gas_refunded=0 logs=0 output=call len=32 tx_gas=21000 runtime_gas=91969
+  case ok: calldata_len=0 success reason=Return gas_used=110564 gas_refunded=0 logs=0 output=call len=32 tx_gas=21000 runtime_gas=89564
 
 
 --------------- DEBUG ---------------
@@ -60,17 +60,17 @@ __EnumContract_runtime:
     PUSH1 block3  // br v6 block1 block2;
     JUMPI
   block2:
-    PUSH0  // v8.i256 = evm_calldata_load v7;
-    CALLDATALOAD
-    PUSH1 0xe0 (224)  // v11.i256 = shr v10 v8;
-    SHR
-    PUSH0  // evm_mstore 160.i256 v7;
+    PUSH0  // evm_mstore v8 v7;
     PUSH1 0xa0 (160)
     MSTORE
     PUSH1 0x4 (4)  // evm_mstore 192.i256 v1;
     PUSH1 0xc0 (192)
     MSTORE
-    PUSH4 0x6c56cb0c (1817627404)  // br_table v11 block3 (1817627404.i256 block4) (1163776883.i256 block5) (3572425762.i256 block6);
+    PUSH0  // v17.i256 = evm_calldata_load v7;
+    CALLDATALOAD
+    PUSH1 0xe0 (224)  // v9.i256 = shr 224.i256 v17;
+    SHR
+    PUSH4 0x6c56cb0c (1817627404)  // br_table v9 block3 (1817627404.i256 block4) (1163776883.i256 block5) (3572425762.i256 block6);
     DUP2
     EQ
     PUSH1 block4
@@ -92,7 +92,7 @@ __EnumContract_runtime:
     REVERT
   block4:
     JUMPDEST
-    PUSH1 0xa0 (160)  // v13.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 160.i256;
+    PUSH1 0xa0 (160)  // v13.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v8;
     PUSH1 `pc + (4)`
     SWAP1
     PUSH1 FuncRef(33)
@@ -109,7 +109,7 @@ __EnumContract_runtime:
     INVALID  // unreachable;
   block6:
     JUMPDEST
-    PUSH1 0xa0 (160)  // v14.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 160.i256;
+    PUSH1 0xa0 (160)  // v14.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v8;
     PUSH1 `pc + (4)`
     SWAP1
     PUSH1 FuncRef(33)

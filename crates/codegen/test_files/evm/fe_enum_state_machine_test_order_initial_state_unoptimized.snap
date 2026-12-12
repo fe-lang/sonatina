@@ -6,13 +6,13 @@ input_file: test_files/evm/fe_enum_state_machine_test_order_initial_state_unopti
 evm.config: stack_reach=16 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false opt=2
 
 object: Contract
-  section runtime: 731 bytes
-  total: 731 bytes
+  section runtime: 716 bytes
+  total: 716 bytes
 
 object: Order
-  section init: 457 bytes
-  section runtime: 443 bytes
-  total: 900 bytes
+  section init: 442 bytes
+  section runtime: 428 bytes
+  total: 870 bytes
 
 functions:
   mem: global_dyn_base=0x100 arena_base=0xa0 scratch_peak_words=0 stable_chain_peak_words=3
@@ -28,7 +28,7 @@ functions:
     mem: scratch_words=0 stable_words=3 stable_mode=StableAbs(base=0xa0) entry_abs_words=0 abs_words_end=3
 
 evm:
-  case ok: calldata_len=0 success reason=Return gas_used=166247 gas_refunded=0 logs=0 output=call len=32 tx_gas=21000 runtime_gas=145247
+  case ok: calldata_len=0 success reason=Return gas_used=163132 gas_refunded=0 logs=0 output=call len=32 tx_gas=21000 runtime_gas=142132
 
 
 --------------- DEBUG ---------------
