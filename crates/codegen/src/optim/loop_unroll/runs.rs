@@ -645,6 +645,9 @@ fn collect_runs_candidates(
 
     for lp in lpt.loops().rev() {
         let header = lpt.loop_header(lp);
+        if func.loop_unroll_hint(header) == sonatina_ir::LoopUnrollHint::Never {
+            continue;
+        }
         let Ok(plan) = plan_general(
             func,
             &cfg,
@@ -750,7 +753,7 @@ pub fn run_loop_unroll_for_policy(
 ) -> LoopUnrollPolicyStats {
     let mut stats = LoopUnrollPolicyStats::default();
 
-    let sections = collect_runtime_sections(module, policy.target_runs);
+    let sections = collect_runtime_sections(module);
     if sections.is_empty() {
         return stats;
     }

@@ -1655,7 +1655,7 @@ object @ContractB {
             .1
             .bytes_added as usize
     });
-    let sections = collect_runtime_sections(&module, RunsTarget::MaxRuntime);
+    let sections = collect_runtime_sections(&module);
     let base_sec_bytes: usize = sections[0]
         .funcs
         .iter()
@@ -1688,5 +1688,67 @@ object @ContractB {
         count_loops(&module, shared),
         1,
         "2-copy %shared must remain rolled when tight per-section budgets are better spent on local loops"
+    );
+}
+
+#[test]
+fn runs_policy_honors_never_unroll_hint() {
+    use crate::{
+        isa::evm::EvmCostPolicy,
+        optim::loop_unroll::{RuntimeSizeBudget, run_loop_unroll_for_policy},
+    };
+    use sonatina_ir::{LoopUnrollHint, cfg::ControlFlowGraph};
+
+    let src = r#"
+target = "evm-ethereum-osaka"
+
+func public %entry() -> i256 {
+block0:
+    jump block1;
+block1:
+    v0.i256 = phi (0.i256 block0) (v2 block1);
+    v1.i256 = phi (0.i256 block0) (v3 block1);
+    v2.i256 = add v0 1.i256;
+    v3.i256 = add v1 v2;
+    v4.i1 = lt v2 4.i256;
+    br v4 block1 block2;
+block2:
+    return v3;
+}
+
+object @Contract {
+  section runtime {
+    entry %entry;
+  }
+}
+"#;
+    let parsed = parse_module(src).expect("module parses");
+    let entry = parsed
+        .module
+        .funcs()
+        .into_iter()
+        .find(|&f| parsed.module.ctx.func_sig(f, |s| s.name() == "entry"))
+        .unwrap();
+    parsed.module.func_store.modify(entry, |func| {
+        let mut cfg = ControlFlowGraph::new();
+        cfg.compute(func);
+        let mut dom = DomTree::new();
+        dom.compute(&cfg);
+        let mut lpt = LoopTree::new();
+        lpt.compute(&cfg, &dom);
+        let lp = lpt.loops().next().expect("loop exists");
+        let header = lpt.loop_header(lp);
+        func.set_loop_unroll_hint(header, LoopUnrollHint::Never);
+    });
+
+    run_loop_unroll_for_policy(
+        &parsed.module,
+        EvmCostPolicy::max_runtime(),
+        &RuntimeSizeBudget::uniform(24_576),
+    );
+    assert_eq!(
+        count_loops(&parsed.module, entry),
+        1,
+        "LoopUnrollHint::Never must prevent policy-driven unrolling"
     );
 }

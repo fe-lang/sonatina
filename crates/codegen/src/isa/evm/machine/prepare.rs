@@ -16,7 +16,8 @@ use crate::{
 
 use super::{
     super::{
-        EvmBackend, ImmediateMaterializationMode, LateCleanupProfile, SwitchLoweringStrategy, RunsTarget,
+        EvmBackend, ImmediateMaterializationMode, LateCleanupProfile, RunsTarget,
+        SwitchLoweringStrategy,
         fixed_slots::{FixedSlotConflicts, FixedSlotSummaries, SlotBytes},
         memory_plan::MachineStackifyAnalysis,
     },

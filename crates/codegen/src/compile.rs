@@ -208,8 +208,10 @@ impl<B: Backend> Compile<B> {
         self.optimize();
         on_post_opt(self);
         let allow_ir_retries = has_post_opt_hook || !self.provenance_stamped;
+        let has_retry_snapshot = self.pre_growth_module.is_some() || self.pre_opt_module.is_some();
         let initial_budget = self.backend.initial_size_budget(&self.options);
         let defer_tier1 = allow_ir_retries
+            && has_retry_snapshot
             && initial_budget.is_some()
             && self
                 .backend
@@ -220,8 +222,6 @@ impl<B: Backend> Compile<B> {
                 .compile_module_with_recovery(&self.module, &self.options, tier1_ran)?;
 
         if let Some(mut budget) = initial_budget {
-            let pre_opt = self.pre_opt_module.take();
-            let pre_growth = self.pre_growth_module.take();
             if !allow_ir_retries {
                 let retry_ctx = SizeRetryContext {
                     options: &self.options,
@@ -261,17 +261,18 @@ impl<B: Backend> Compile<B> {
                         SizeRetryAction::TightenGrowth { next_budget } => {
                             tier2_attempts += 1;
                             budget = next_budget;
-                            let mut retry_module = if let Some(base) = pre_growth.as_ref() {
-                                let funcs = base.funcs();
-                                base.clone_for_funcs(&funcs)
-                            } else if let Some(base) = pre_opt.as_ref() {
-                                let funcs = base.funcs();
-                                let module = base.clone_for_funcs(&funcs);
-                                fold_fresh_aggregates(&module);
-                                module
-                            } else {
-                                break;
-                            };
+                            let mut retry_module =
+                                if let Some(base) = self.pre_growth_module.as_ref() {
+                                    let funcs = base.funcs();
+                                    base.clone_for_funcs(&funcs)
+                                } else if let Some(base) = self.pre_opt_module.as_ref() {
+                                    let funcs = base.funcs();
+                                    let module = base.clone_for_funcs(&funcs);
+                                    fold_fresh_aggregates(&module);
+                                    module
+                                } else {
+                                    break;
+                                };
                             let retry_report = self
                                 .backend
                                 .growth_pipeline(&self.options, &budget)
@@ -322,7 +323,7 @@ impl<B: Backend> Compile<B> {
                             }
                         }
                         SizeRetryAction::FullSizeFallback => {
-                            let Some(base) = pre_opt.as_ref() else {
+                            let Some(base) = self.pre_opt_module.as_ref() else {
                                 break;
                             };
                             let funcs = base.funcs();
@@ -681,6 +682,7 @@ impl Backend for EvmCompiler {
             emit_symtab: self.emit_symbol_table,
             emit_observability: self.emit_observability,
             emit_lowering: self.emit_lowering,
+            emit_geas: self.emit_geas,
             ..CompileOptions::default()
         };
         compile_all_objects(module, &backend, &opts)
@@ -1806,6 +1808,20 @@ object @Contract {
         assert!(
             has_any_provenance(&hooked_arts, "hooked:"),
             "compile_with_post_opt() must retain re-stamped provenance after retry"
+        );
+
+        // 3. Repeated compile_with_post_opt() calls must preserve retry snapshots
+        //    so recovery still succeeds identically on subsequent compilations.
+        let second_arts = hooked
+            .compile_with_post_opt(|c| {
+                c.stamp_all_post_opt_provenance(|f, inst| {
+                    Some(format!("second:{}:{}", f.as_u32(), inst.raw().0))
+                });
+            })
+            .expect("second compile_with_post_opt succeeds");
+        assert!(
+            has_any_provenance(&second_arts, "second:"),
+            "repeated compile_with_post_opt() must preserve recovery state and provenance"
         );
     }
 }

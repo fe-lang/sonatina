@@ -4,7 +4,9 @@ use crate::{
     cfg_scc::CfgSccAnalysis,
     domtree::DomTree,
     isa::evm::{
-        ImmediateMaterializationMode, immediate_materialization_code_len_for_mode, immediate_materialization_plan_for_mode, RunsTarget, immediate_materialization_code_len_for_runs, static_arena_alloc::StackObjId,
+        ImmediateMaterializationMode, RunsTarget, immediate_materialization_code_len_for_mode,
+        immediate_materialization_code_len_for_runs, immediate_materialization_plan_for_mode,
+        static_arena_alloc::StackObjId,
     },
     liveness::Liveness,
     stackalloc::{Action, normalize_value_alias_map},
@@ -661,9 +663,7 @@ fn compute_hot_stack_cached_immediates(
                     Some(runs) => immediate_materialization_code_len_for_runs(imm, runs),
                     None => immediate_materialization_code_len_for_mode(imm, imm_mode),
                 };
-                entry.1 = entry
-                    .1
-                    .max(code_len);
+                entry.1 = entry.1.max(code_len);
             }
         }
 

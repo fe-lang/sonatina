@@ -1,8 +1,7 @@
 use crate::{
     bitset::BitSet,
-    isa::evm::{ImmediateMaterializationMode, immediate_materialization_cost_i256_for_mode},
     isa::evm::{
-        RunsTarget, immediate_materialization_cost_i256,
+        ImmediateMaterializationMode, RunsTarget, immediate_materialization_cost_i256_for_mode,
         immediate_materialization_cost_i256_for_runs,
     },
 };
@@ -4373,8 +4372,7 @@ func public %f() {
                 gas: 1_000,
                 bytes: 1_000,
             },
-            ..EstimatedCostModel::default(),
-            runs_target: None,
+            ..EstimatedCostModel::default()
         }
     }
 

@@ -26,6 +26,7 @@ use sonatina_ir::{
 };
 
 use crate::{
+    analysis::func_behavior,
     domtree::DomTree,
     isa::evm::{
         COLD_FUNC_RUNS_DIVISOR, RunsTarget, immediate_materialization_plan_for_runs,
@@ -441,8 +442,21 @@ fn block_needs_jumpdest(
         .is_none_or(|jump| *jump.dest() != block)
 }
 
-/// Whether `block` terminates in a revert/trap/unreachable instruction.
+/// Whether `block` terminates in a revert/trap/unreachable instruction without
+/// first invoking a committing non-returning helper (or invokes a non-committing
+/// non-returning helper such as a revert helper).
 pub(crate) fn is_trap_exit_block(func: &Function, block: BlockId) -> bool {
+    for inst in func.layout.iter_inst(block) {
+        if let Some(call) = func.dfg.call_info(inst) {
+            let effects = func.ctx().func_effects(call.callee());
+            if effects.noreturn {
+                return !effects.may_commit_visible_writes;
+            }
+        }
+        if func.dfg.is_terminator(inst) {
+            break;
+        }
+    }
     let Some(term) = func.layout.last_inst_of(block) else {
         return false;
     };
@@ -452,35 +466,20 @@ pub(crate) fn is_trap_exit_block(func: &Function, block: BlockId) -> bool {
         || func.dfg.downcast::<&EvmInvalid>(term).is_some()
 }
 
-/// Computes blocks in `func` that can reach at least one non-trap exit block.
+/// Computes blocks in `func` that can reach at least one normal/committing exit
+/// (including blocks that terminate through a committing `noreturn` helper such
+/// as one ending in `evm_return` or `evm_stop`).
 ///
 /// Wholly reverting/trapping functions (for example `noinline` revert helpers)
-/// have no non-trap exits and return an empty set so every block inside them
+/// have no committing exits and return an empty set so every block inside them
 /// receives zero normal-execution frequency.
 pub(crate) fn blocks_reaching_normal_exit(
     func: &Function,
     cfg: &ControlFlowGraph,
 ) -> FxHashSet<BlockId> {
-    let reachable = cfg.reachable_blocks();
-    let mut normal_exits = Vec::new();
-    for block in func.layout.iter_block() {
-        if !reachable[block] {
-            continue;
-        }
-        if cfg.succs_of(block).next().is_none() && !is_trap_exit_block(func, block) {
-            normal_exits.push(block);
-        }
-    }
-    let mut seen: FxHashSet<BlockId> = normal_exits.iter().copied().collect();
-    let mut stack = normal_exits;
-    while let Some(block) = stack.pop() {
-        for &pred in cfg.preds_of(block) {
-            if reachable[pred] && seen.insert(pred) {
-                stack.push(pred);
-            }
-        }
-    }
-    seen
+    func_behavior::blocks_that_may_reach_commit(func, cfg, |func_ref| {
+        func.ctx().func_effects(func_ref)
+    })
 }
 
 /// Estimates the base execution frequency (fixed-point, `FREQ_SCALE = 1.0`) of
@@ -627,13 +626,14 @@ impl FuncFreqMap {
     }
 
     pub(crate) fn compute(module: &Module, sections: &[RuntimeSectionInfo]) -> Self {
+        func_behavior::analyze_module(module);
         let mut all_funcs: Vec<FuncRef> = Vec::new();
         let mut func_set: FxHashSet<FuncRef> = FxHashSet::default();
-        let mut root_set: FxHashSet<FuncRef> = FxHashSet::default();
+        let mut root_counts: FxHashMap<FuncRef, u64> = FxHashMap::default();
 
         for sec in sections {
             for &root in &sec.roots {
-                root_set.insert(root);
+                *root_counts.entry(root).or_insert(0) += 1;
             }
             for &f in &sec.funcs {
                 if func_set.insert(f) {
@@ -649,15 +649,27 @@ impl FuncFreqMap {
         // Collect weighted call edges (caller -> callee, weight_x1024 relative to caller entry).
         let mut outgoing: Vec<Vec<(usize, u64)>> = vec![Vec::new(); n];
         let mut incoming: Vec<Vec<(usize, u64)>> = vec![Vec::new(); n];
+        let mut has_any_caller = vec![false; n];
         let mut has_normal_exit = vec![false; n];
         let mut is_cold = vec![false; n];
         let max_freq = FREQ_SCALE.saturating_mul(MAX_FREQ_MULTIPLIER);
 
         for (caller_idx, &caller) in all_funcs.iter().enumerate() {
             is_cold[caller_idx] = module.ctx.func_hints(caller).contains(FuncHints::COLD);
-            let (normal_non_empty, edges) = module.func_store.view(caller, |func| {
+            let (normal_non_empty, edges, raw_callees) = module.func_store.view(caller, |func| {
                 if func.layout.entry_block().is_none() {
-                    return (false, Vec::new());
+                    return (false, Vec::new(), Vec::new());
+                }
+                let mut raw_callees: Vec<usize> = Vec::new();
+                for block in func.layout.iter_block() {
+                    for inst in func.layout.iter_inst(block) {
+                        if let Some(call) = func.dfg.call_info(inst)
+                            && let Some(&callee_idx) = func_to_idx.get(&call.callee())
+                            && callee_idx != caller_idx
+                        {
+                            raw_callees.push(callee_idx);
+                        }
+                    }
                 }
                 let mut cfg = ControlFlowGraph::new();
                 let mut domtree = DomTree::new();
@@ -667,7 +679,7 @@ impl FuncFreqMap {
                 lpt.compute(&cfg, &domtree);
                 let normal_exits = blocks_reaching_normal_exit(func, &cfg);
                 if normal_exits.is_empty() {
-                    return (false, Vec::new());
+                    return (false, Vec::new(), raw_callees);
                 }
 
                 let mut edges: Vec<(usize, u64)> = Vec::new();
@@ -701,13 +713,19 @@ impl FuncFreqMap {
                             if let Some(&callee_idx) = func_to_idx.get(&callee) {
                                 edges.push((callee_idx, block_w));
                             }
+                            if func.ctx().func_effects(callee).noreturn {
+                                break;
+                            }
                         }
                     }
                 }
-                (true, edges)
+                (true, edges, raw_callees)
             });
 
             has_normal_exit[caller_idx] = normal_non_empty;
+            for callee_idx in raw_callees {
+                has_any_caller[callee_idx] = true;
+            }
             for &(callee_idx, weight) in &edges {
                 if callee_idx != caller_idx {
                     incoming[callee_idx].push((caller_idx, weight));
@@ -716,10 +734,19 @@ impl FuncFreqMap {
             outgoing[caller_idx] = edges;
         }
 
-        let is_root: Vec<bool> = all_funcs
+        let root_seed: Vec<u64> = all_funcs
             .iter()
             .enumerate()
-            .map(|(i, &f)| root_set.contains(&f) || incoming[i].is_empty())
+            .map(|(i, &f)| {
+                let count = root_counts.get(&f).copied().unwrap_or(0);
+                if count > 0 {
+                    FREQ_SCALE.saturating_mul(count).min(max_freq)
+                } else if root_counts.is_empty() && !has_any_caller[i] {
+                    FREQ_SCALE
+                } else {
+                    0
+                }
+            })
             .collect();
 
         // Propagate in topological order over call-graph SCCs so DAGs of any
@@ -749,7 +776,7 @@ impl FuncFreqMap {
         for (cur_scc_id, scc) in sccs.iter().enumerate() {
             if scc.len() == 1 {
                 let u = scc[0];
-                let mut raw = if is_root[u] { FREQ_SCALE } else { 0 };
+                let mut raw = root_seed[u];
                 for &(caller_idx, weight) in &incoming[u] {
                     let caller_f = freqs[caller_idx];
                     if caller_f == 0 {
@@ -765,7 +792,7 @@ impl FuncFreqMap {
                 let ext_base: Vec<u64> = scc
                     .iter()
                     .map(|&u| {
-                        let mut raw = if is_root[u] { FREQ_SCALE } else { 0 };
+                        let mut raw = root_seed[u];
                         for &(caller_idx, weight) in &incoming[u] {
                             if scc_id[caller_idx] == cur_scc_id {
                                 continue;
@@ -875,13 +902,9 @@ struct SectionDirectInfo {
     embeds: Vec<(String, String)>,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn accumulate_embedded_section(
     target_key: &(String, String),
     direct_sections: &FxHashMap<(String, String), SectionDirectInfo>,
-    func_bytes_cache: &mut FxHashMap<FuncRef, usize>,
-    module: &Module,
-    runs_target: RunsTarget,
     visiting: &mut FxHashSet<(String, String)>,
     data_bytes: &mut usize,
     embedded_funcs: &mut Vec<FuncRef>,
@@ -891,25 +914,14 @@ fn accumulate_embedded_section(
     }
     if let Some(target) = direct_sections.get(target_key) {
         *data_bytes = data_bytes.saturating_add(target.data_bytes);
-        if target.is_runtime {
-            embedded_funcs.extend(target.funcs.iter().copied());
-        } else {
-            for &func_ref in &target.funcs {
-                let bytes = *func_bytes_cache.entry(func_ref).or_insert_with(|| {
-                    module
-                        .func_store
-                        .view(func_ref, |f| estimate_function_bytes(f, runs_target))
-                });
-                *data_bytes = data_bytes.saturating_add(bytes);
-            }
-        }
+        // Keep all embedded section functions (including embedded initcode) in
+        // `embedded_funcs` so shared helpers remain in live size and
+        // multiplicity accounting if a runtime section later unrolls them.
+        embedded_funcs.extend(target.funcs.iter().copied());
         for sub_embed in &target.embeds {
             accumulate_embedded_section(
                 sub_embed,
                 direct_sections,
-                func_bytes_cache,
-                module,
-                runs_target,
                 visiting,
                 data_bytes,
                 embedded_funcs,
@@ -925,10 +937,7 @@ fn accumulate_embedded_section(
 /// If `module` declares no `object` directives (for example standalone IR
 /// tests), all defined functions form a single synthetic section so call-graph
 /// frequency propagation and budget accounting still apply uniformly.
-pub fn collect_runtime_sections(
-    module: &Module,
-    runs_target: RunsTarget,
-) -> Vec<RuntimeSectionInfo> {
+pub fn collect_runtime_sections(module: &Module) -> Vec<RuntimeSectionInfo> {
     if module.objects.is_empty() {
         let mut funcs = module.funcs();
         funcs.sort_unstable();
@@ -1014,7 +1023,6 @@ pub fn collect_runtime_sections(
     }
 
     let mut sections = Vec::new();
-    let mut func_bytes_cache: FxHashMap<FuncRef, usize> = FxHashMap::default();
     for key in ordered_keys {
         let info = &direct_sections[&key];
         if !info.is_runtime {
@@ -1028,9 +1036,6 @@ pub fn collect_runtime_sections(
             accumulate_embedded_section(
                 embed_target,
                 &direct_sections,
-                &mut func_bytes_cache,
-                module,
-                runs_target,
                 &mut visiting,
                 &mut data_bytes,
                 &mut embedded_funcs,
@@ -1089,7 +1094,7 @@ object @Contract {
 }
 "#;
         let module = sonatina_parser::parse_module(src).unwrap().module;
-        let sections = collect_runtime_sections(&module, RunsTarget::Finite(200));
+        let sections = collect_runtime_sections(&module);
         let freq_map = FuncFreqMap::compute(&module, &sections);
         let helper = module
             .funcs()
@@ -1151,7 +1156,7 @@ object @Contract {
 }
 "#;
         let module = sonatina_parser::parse_module(src).unwrap().module;
-        let sections = collect_runtime_sections(&module, RunsTarget::Finite(200));
+        let sections = collect_runtime_sections(&module);
         let freq_map = FuncFreqMap::compute(&module, &sections);
         let arm_a = module
             .funcs()
@@ -1200,7 +1205,7 @@ object @Contract {
 "#,
         );
         let module = sonatina_parser::parse_module(&src).unwrap().module;
-        let sections = collect_runtime_sections(&module, RunsTarget::Finite(200));
+        let sections = collect_runtime_sections(&module);
         let freq_map = FuncFreqMap::compute(&module, &sections);
         let leaf = module
             .funcs()
@@ -1257,7 +1262,7 @@ object @Contract {
             .unwrap();
         module.ctx.set_func_hints(cold_caller, FuncHints::COLD);
 
-        let sections = collect_runtime_sections(&module, RunsTarget::Finite(200));
+        let sections = collect_runtime_sections(&module);
         let freq_map = FuncFreqMap::compute(&module, &sections);
         let expected = FREQ_SCALE / COLD_FUNC_RUNS_DIVISOR;
         assert_eq!(freq_map.get(cold_caller), expected);
@@ -1266,5 +1271,210 @@ object @Contract {
             expected,
             "callee of a cold caller must inherit 16x attenuation once, not 256x"
         );
+    }
+
+    #[test]
+    fn returning_helper_called_only_on_revert_path_gets_zero_frequency() {
+        let src = r#"
+target = "evm-ethereum-osaka"
+
+func private %format_err(v0.i256) -> i256 {
+block0:
+    v1.i256 = add v0 1.i256;
+    return v1;
+}
+
+func public %runtime() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i1 = is_zero v0;
+    br v1 block1 block2;
+block1:
+    v2.i256 = call %format_err v0;
+    mstore 0.i256 v2 i256;
+    evm_revert 0.i256 32.i256;
+block2:
+    evm_return 0.i256 0.i256;
+}
+
+object @Contract {
+  section runtime {
+    entry %runtime;
+  }
+}
+"#;
+        let module = sonatina_parser::parse_module(src).unwrap().module;
+        let format_err = module
+            .funcs()
+            .into_iter()
+            .find(|&f| module.ctx.func_sig(f, |s| s.name() == "format_err"))
+            .unwrap();
+        let sections = collect_runtime_sections(&module);
+        let freq_map = FuncFreqMap::compute(&module, &sections);
+        assert_eq!(
+            freq_map.get(format_err),
+            0,
+            "returning helper called only from a reverting block must stay at zero frequency"
+        );
+    }
+
+    #[test]
+    fn embedded_initcode_shared_helper_stays_in_embedded_funcs() {
+        let src = r#"
+target = "evm-ethereum-osaka"
+
+func private %shared(v0.i256) -> i256 {
+block0:
+    v1.i256 = add v0 7.i256;
+    return v1;
+}
+
+func public %child_init() {
+block0:
+    v0.i256 = call %shared 1.i256;
+    mstore 0.i256 v0 i256;
+    evm_return 0.i256 32.i256;
+}
+
+func public %child_runtime() {
+block0:
+    evm_stop;
+}
+
+func public %factory_runtime() {
+block0:
+    v0.i256 = call %shared 2.i256;
+    mstore 0.i256 v0 i256;
+    evm_return 0.i256 32.i256;
+}
+
+object @Child {
+  section init {
+    entry %child_init;
+    embed .runtime as &child_rt;
+  }
+  section runtime {
+    entry %child_runtime;
+  }
+}
+
+object @Factory {
+  section runtime {
+    entry %factory_runtime;
+    embed @Child.init as &child_init;
+  }
+}
+"#;
+        let module = sonatina_parser::parse_module(src).unwrap().module;
+        let shared = module
+            .funcs()
+            .into_iter()
+            .find(|&f| module.ctx.func_sig(f, |s| s.name() == "shared"))
+            .unwrap();
+        let sections = collect_runtime_sections(&module);
+        let factory = sections
+            .iter()
+            .find(|s| s.name == "Factory.runtime")
+            .expect("Factory.runtime section");
+        assert!(
+            factory.funcs.contains(&shared) && factory.embedded_funcs.contains(&shared),
+            "shared helper in embedded initcode must be tracked in embedded_funcs for live size accounting"
+        );
+    }
+
+    #[test]
+    fn committing_noreturn_helper_preserves_caller_and_callee_frequency() {
+        let src = r#"
+target = "evm-ethereum-osaka"
+
+func private %finish(v0.i256) {
+block0:
+    mstore 0.i256 v0 i256;
+    evm_return 0.i256 32.i256;
+}
+
+func private %work(v0.i256) -> i256 {
+block0:
+    v1.i256 = add v0 1.i256;
+    return v1;
+}
+
+func public %runtime() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = call %work v0;
+    call %finish v1;
+    unreachable;
+}
+
+object @Contract {
+  section runtime {
+    entry %runtime;
+  }
+}
+"#;
+        let module = sonatina_parser::parse_module(src).unwrap().module;
+        let by_name = |name: &str| {
+            module
+                .funcs()
+                .into_iter()
+                .find(|&f| module.ctx.func_sig(f, |s| s.name() == name))
+                .unwrap()
+        };
+        let runtime = by_name("runtime");
+        let work = by_name("work");
+        let finish = by_name("finish");
+        let sections = collect_runtime_sections(&module);
+        let freq_map = FuncFreqMap::compute(&module, &sections);
+        assert_eq!(freq_map.get(runtime), FREQ_SCALE);
+        assert_eq!(freq_map.get(work), FREQ_SCALE);
+        assert_eq!(freq_map.get(finish), FREQ_SCALE);
+    }
+
+    #[test]
+    fn shared_runtime_entry_preserves_section_multiplicity() {
+        let src = r#"
+target = "evm-ethereum-osaka"
+
+func private %helper(v0.i256) -> i256 {
+block0:
+    v1.i256 = add v0 1.i256;
+    return v1;
+}
+
+func public %shared_entry() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = call %helper v0;
+    mstore 0.i256 v1 i256;
+    evm_return 0.i256 32.i256;
+}
+
+object @ContractA {
+  section runtime {
+    entry %shared_entry;
+  }
+}
+
+object @ContractB {
+  section runtime {
+    entry %shared_entry;
+  }
+}
+"#;
+        let module = sonatina_parser::parse_module(src).unwrap().module;
+        let by_name = |name: &str| {
+            module
+                .funcs()
+                .into_iter()
+                .find(|&f| module.ctx.func_sig(f, |s| s.name() == name))
+                .unwrap()
+        };
+        let entry = by_name("shared_entry");
+        let helper = by_name("helper");
+        let sections = collect_runtime_sections(&module);
+        let freq_map = FuncFreqMap::compute(&module, &sections);
+        assert_eq!(freq_map.get(entry), 2 * FREQ_SCALE);
+        assert_eq!(freq_map.get(helper), 2 * FREQ_SCALE);
     }
 }

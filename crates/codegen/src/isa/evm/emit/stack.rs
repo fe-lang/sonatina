@@ -13,7 +13,9 @@ use crate::{
 
 use super::super::{
     DYN_SP_SLOT, DynSpInitKind, DynamicFrameLayout, FREE_PTR_SLOT, FrameLocalWord,
-    ImmediateMaterializationMode, ImmediateMaterializationPlan, OpCode, immediate_materialization_plan_for_mode, RunsTarget, immediate_materialization_plan_for_runs, u32_to_be, u256_to_be,
+    ImmediateMaterializationMode, ImmediateMaterializationPlan, OpCode, RunsTarget,
+    immediate_materialization_plan_for_mode, immediate_materialization_plan_for_runs, u32_to_be,
+    u256_to_be,
 };
 
 pub(crate) fn is_push_opcode(op: OpCode) -> bool {
@@ -474,16 +476,10 @@ pub(crate) fn perform_action(
             ctx.push(swap_op(n));
         }
         Action::Push(imm) => {
-            emit_immediate_materialization(
-                ctx,
-                plan_imm(imm),
-            );
+            emit_immediate_materialization(ctx, plan_imm(imm));
         }
         Action::LoadCalldata(offset) => {
-            emit_immediate_materialization(
-                ctx,
-                plan_imm(offset),
-            );
+            emit_immediate_materialization(ctx, plan_imm(offset));
             ctx.push(OpCode::CALLDATALOAD);
         }
         Action::Pop => {

@@ -55,14 +55,10 @@ pub(crate) use high_alias::canonicalize_alias_value;
 pub(crate) use immediate::immediate_materialization_code_len;
 pub(crate) use immediate::{
     ImmediateMaterializationPlan, immediate_materialization_code_len_for_mode,
-    immediate_materialization_cost_i256_for_mode,
-immediate_materialization_plan,
-    immediate_materialization_plan_for_mode,
-u32_to_be,
-u256_to_be,
-    immediate_materialization_code_len_for_runs,
-    immediate_materialization_cost_i256_for_runs,
-    immediate_materialization_plan_for_runs,
+    immediate_materialization_code_len_for_runs, immediate_materialization_cost_i256_for_mode,
+    immediate_materialization_cost_i256_for_runs, immediate_materialization_plan,
+    immediate_materialization_plan_for_mode, immediate_materialization_plan_for_runs, u32_to_be,
+    u256_to_be,
 };
 pub(crate) use jump_table::{
     MAX_DENSE_ENTRIES, compress_rel8_jump_tables, dense_jump_table, known_u64_upper_bound,

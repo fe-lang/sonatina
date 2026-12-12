@@ -13,7 +13,8 @@ use clap::{Parser, Subcommand};
 use sonatina_codegen::{
     Compile, EvmCompile, OptLevel as CodegenOptLevel, RunsTarget,
     object::{ObjectArtifact, SectionArtifact},
-    optim::pipeline::Pipeline, runtime_section_overflows,
+    optim::pipeline::Pipeline,
+    runtime_section_overflows,
 };
 use sonatina_cranelift::CraneliftObjectBackend;
 use sonatina_ir::{ir_writer::ModuleWriter, module::Module};
@@ -307,19 +308,19 @@ fn run_build(
             return 1;
         }
         let object = match measure_stage(&mut stages, "codegen", || {
-        Compile::new(parsed.module, CraneliftObjectBackend::new())
-            .with_opt_level(opt_level.codegen())
-            .compile()
-    }) {
-        Ok(object) => object,
-        Err(errors) => {
-            eprintln!("error: native compilation failed:");
-            for error in errors {
-                eprintln!("  {error:?}");
+            Compile::new(parsed.module, CraneliftObjectBackend::new())
+                .with_opt_level(opt_level.codegen())
+                .compile()
+        }) {
+            Ok(object) => object,
+            Err(errors) => {
+                eprintln!("error: native compilation failed:");
+                for error in errors {
+                    eprintln!("  {error:?}");
+                }
+                return 1;
             }
-            return 1;
-        }
-    };
+        };
         let output_path = output_path(input, "o");
         if let Err(err) = measure_stage(&mut stages, "write", || {
             fs::write(&output_path, object.as_bytes())
@@ -459,8 +460,7 @@ fn compile_artifacts(
         compile = compile.with_max_runtime_bytes(limit.into_option());
     }
     let effective_limit = compile.effective_max_runtime_bytes();
-    let artifacts = compile.compile_with_post_opt(|_| {})
-        .map_err(|errors| {
+    let artifacts = compile.compile_with_post_opt(|_| {}).map_err(|errors| {
         eprintln!("error: object compilation failed:");
         for error in errors {
             eprintln!("  {error:?}");

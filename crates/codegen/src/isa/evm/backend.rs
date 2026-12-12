@@ -17,9 +17,7 @@ use crate::{
 };
 
 use super::{
-    compress_rel8_jump_tables,
-    EvmCostPolicy,
-RunsTarget,
+    EvmCostPolicy, RunsTarget, compress_rel8_jump_tables,
     emit::{EvmMachineFunctionLowering, push_op},
     exact_func_merge::run_exact_private_func_merge,
     high_alias::compute_high_evm_aliases,

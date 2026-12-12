@@ -11,7 +11,9 @@ use crate::{
 };
 
 use super::{
-    super::{ImmediateMaterializationMode, EvmCostPolicy, LateCleanupProfile, SwitchLoweringStrategy},
+    super::{
+        EvmCostPolicy, ImmediateMaterializationMode, LateCleanupProfile, SwitchLoweringStrategy,
+    },
     branch::canonicalize_machine_branch_conditions,
     copy::coalesce_machine_copies,
     switch::{lower_switches, lower_switches_for_runs},
@@ -51,6 +53,7 @@ pub(crate) fn run_machine_opt_pipeline(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_machine_opt_pipeline_with_policy(
     module: &Module,
     funcs: &[FuncRef],
