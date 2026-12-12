@@ -7,7 +7,7 @@ use sonatina_ir::{
 
 use crate::machinst::{
     lower::{LoweredFunction, SectionCodeUnit},
-    vcode::{Label, VCode, VCodeFixup, VCodeInst},
+    vcode::{JumpTableFixup, Label, VCode, VCodeFixup, VCodeInst},
 };
 
 use super::OpCode;
@@ -31,6 +31,7 @@ enum FuncBodyFixupKey {
     Insn(u32),
     Function(u32),
     SectionCodeUnit(u32),
+    JumpTable(Vec<FuncBodyFixupKey>),
 }
 
 pub(crate) fn run_exact_private_func_merge(
@@ -175,19 +176,14 @@ fn collect_indexes(
     (block_indexes, inst_indexes)
 }
 
-fn func_body_fixup_key(
+fn label_fixup_key(
     func: FuncRef,
-    vcode: &VCode<OpCode>,
-    fixup: &VCodeFixup,
+    label: Label,
     block_indexes: &FxHashMap<sonatina_ir::BlockId, u32>,
     inst_indexes: &FxHashMap<VCodeInst, u32>,
     aliases: &FxHashMap<FuncRef, FuncRef>,
 ) -> Option<FuncBodyFixupKey> {
-    let VCodeFixup::Label(label) = fixup else {
-        return None;
-    };
-
-    match vcode.labels[*label] {
+    match label {
         Label::Block(block) => block_indexes
             .get(&block)
             .copied()
@@ -201,6 +197,39 @@ fn func_body_fixup_key(
             Some(FuncBodyFixupKey::Function(canonical.as_u32()))
         }
         Label::SectionCodeUnit(unit) => Some(FuncBodyFixupKey::SectionCodeUnit(unit.0)),
+    }
+}
+
+fn func_body_fixup_key(
+    func: FuncRef,
+    vcode: &VCode<OpCode>,
+    fixup: &VCodeFixup,
+    block_indexes: &FxHashMap<sonatina_ir::BlockId, u32>,
+    inst_indexes: &FxHashMap<VCodeInst, u32>,
+    aliases: &FxHashMap<FuncRef, FuncRef>,
+) -> Option<FuncBodyFixupKey> {
+    match fixup {
+        VCodeFixup::Label(label) => label_fixup_key(
+            func,
+            vcode.labels[*label],
+            block_indexes,
+            inst_indexes,
+            aliases,
+        ),
+        VCodeFixup::JumpTable(JumpTableFixup::Abs16(labels)) => {
+            let mut keys = Vec::with_capacity(labels.len());
+            for &label in labels.iter() {
+                keys.push(label_fixup_key(
+                    func,
+                    vcode.labels[label],
+                    block_indexes,
+                    inst_indexes,
+                    aliases,
+                )?);
+            }
+            Some(FuncBodyFixupKey::JumpTable(keys))
+        }
+        VCodeFixup::JumpTable(JumpTableFixup::Rel8 { .. }) | VCodeFixup::Sym(_) => None,
     }
 }
 
@@ -460,5 +489,65 @@ block0:
         assert!(!lowered.iter().any(|(func, _)| *func == helper_b));
         assert!(!section_units_reference(&section_units, helper_b));
         assert!(section_units_reference(&section_units, helper_a));
+    }
+
+    #[test]
+    fn exact_private_func_merge_merges_functions_with_jump_tables() {
+        let builder = test_module_builder();
+        let entry = builder
+            .declare_function(Signature::new_unit("entry", Linkage::Public, &[]))
+            .unwrap();
+        let helper_a = builder
+            .declare_function(Signature::new_unit("helper_a", Linkage::Private, &[]))
+            .unwrap();
+        let helper_b = builder
+            .declare_function(Signature::new_unit("helper_b", Linkage::Private, &[]))
+            .unwrap();
+        let module = builder.build();
+
+        let make_jt_func = || {
+            let b0 = sonatina_ir::BlockId(0);
+            let b1 = sonatina_ir::BlockId(1);
+            let mut vcode = VCode::<OpCode>::default();
+            let p = vcode.add_inst_to_block(OpCode::PUSH32, None, b0);
+            vcode.inst_imm_bytes.insert((p, smallvec![0u8; 32]));
+            let l0 = vcode.labels.push(Label::Block(b1));
+            vcode.fixups.insert((
+                p,
+                VCodeFixup::JumpTable(JumpTableFixup::Abs16(smallvec![l0])),
+            ));
+            vcode.add_inst_to_block(OpCode::JUMP, None, b0);
+            vcode.add_inst_to_block(OpCode::JUMPDEST, None, b1);
+            vcode.add_inst_to_block(OpCode::STOP, None, b1);
+            LoweredFunction {
+                vcode,
+                block_order: vec![b0, b1],
+            }
+        };
+
+        let mut entry_vcode = VCode::<OpCode>::default();
+        let block = sonatina_ir::BlockId(0);
+        let push = entry_vcode.add_inst_to_block(OpCode::PUSH1, None, block);
+        let label = entry_vcode.labels.push(Label::Function(helper_b));
+        entry_vcode.fixups.insert((push, VCodeFixup::Label(label)));
+        entry_vcode.add_inst_to_block(OpCode::JUMP, None, block);
+
+        let mut lowered = vec![
+            (
+                entry,
+                LoweredFunction {
+                    vcode: entry_vcode,
+                    block_order: vec![block],
+                },
+            ),
+            (helper_a, make_jt_func()),
+            (helper_b, make_jt_func()),
+        ];
+
+        assert_eq!(
+            run_exact_private_func_merge(&module, &mut lowered, &mut []),
+            1
+        );
+        assert!(!lowered.iter().any(|(f, _)| *f == helper_b));
     }
 }

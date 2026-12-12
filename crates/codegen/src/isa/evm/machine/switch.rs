@@ -15,7 +15,9 @@ use crate::{
     liveness::{Liveness, phi_args_for_edge},
 };
 
-use super::super::immediate_materialization_cost_i256;
+use super::super::{
+    ImmediateMaterializationMode, dense_jump_table, immediate_materialization_cost_i256_for_mode,
+};
 
 // An extra pivot comparison only reduces the average number of comparisons above four
 // uniformly likely cases. Small leaves also avoid paying for extra branch destinations.
@@ -25,13 +27,22 @@ const LINEAR_LEAF_SIZE: usize = 4;
 const PRESSURED_LINEAR_LEAF_SIZE: usize = 8;
 
 /// Expand switches before stack allocation: BrTable's allocator and emitter jointly
-/// implement a linear chain, so a tree must have explicit CFG edges at this boundary.
-pub(crate) fn lower_switches(func: &mut Function, reach_depth: u8) {
+/// implement a linear chain (or a packed jump table when `skip_jump_tables` is set),
+/// so a comparison tree must have explicit CFG edges at this boundary.
+pub(crate) fn lower_switches(
+    func: &mut Function,
+    reach_depth: u8,
+    skip_jump_tables: bool,
+    imm_mode: ImmediateMaterializationMode,
+) {
     let switches: Vec<_> = func
         .layout
         .iter_block()
         .filter_map(|block| {
             let term = func.layout.last_inst_of(block)?;
+            if skip_jump_tables && dense_jump_table(func, term).is_some() {
+                return None;
+            }
             let BranchKind::BrTable(table) = func.dfg.branch_info(term)?.branch_kind() else {
                 return None;
             };
@@ -54,7 +65,7 @@ pub(crate) fn lower_switches(func: &mut Function, reach_depth: u8) {
                 .into_iter()
                 .map(|(_, value, dest)| (value, dest))
                 .collect();
-            split_index(func, &cases, LINEAR_LEAF_SIZE)?;
+            split_index(func, &cases, LINEAR_LEAF_SIZE, imm_mode)?;
             Some((term, *table.scrutinee(), default, cases))
         })
         .collect();
@@ -109,6 +120,7 @@ pub(crate) fn lower_switches(func: &mut Function, reach_depth: u8) {
             scrutinee,
             default,
             leaf_size,
+            imm_mode,
         }
         .emit(root, &cases);
         // Every old edge is now owned by a leaf. Copy its phi input once per leaf
@@ -120,7 +132,12 @@ pub(crate) fn lower_switches(func: &mut Function, reach_depth: u8) {
     }
 }
 
-fn split_index(func: &Function, cases: &[(ValueId, BlockId)], leaf_size: usize) -> Option<usize> {
+fn split_index(
+    func: &Function,
+    cases: &[(ValueId, BlockId)],
+    leaf_size: usize,
+    imm_mode: ImmediateMaterializationMode,
+) -> Option<usize> {
     if cases.len() <= leaf_size {
         return None;
     }
@@ -129,7 +146,7 @@ fn split_index(func: &Function, cases: &[(ValueId, BlockId)], leaf_size: usize) 
     // With equally likely keys, upper-half hits save all lower-half comparisons.
     let comparison_cost = |value| {
         let imm = func.dfg.value_imm(value).expect("constant switch key");
-        u128::from(immediate_materialization_cost_i256(imm.as_i256()).gas) + 19
+        u128::from(immediate_materialization_cost_i256_for_mode(imm.as_i256(), imm_mode).gas) + 19
     };
     let mid = cases.len() / 2;
     let saved = cases[..mid]
@@ -150,6 +167,7 @@ struct SwitchTree<'a> {
     // Keep the original pressure classification throughout the tree; estimating
     // each subtree's allocation would make this inexpensive heuristic much heavier.
     leaf_size: usize,
+    imm_mode: ImmediateMaterializationMode,
 }
 
 impl SwitchTree<'_> {
@@ -157,7 +175,7 @@ impl SwitchTree<'_> {
         let machine = EvmMachine::new(self.func.ctx().triple);
         let is = machine.inst_set();
         let mut cursor = InstInserter::at_location(CursorLocation::BlockBottom(block));
-        let Some(mid) = split_index(self.func, cases, self.leaf_size) else {
+        let Some(mid) = split_index(self.func, cases, self.leaf_size, self.imm_mode) else {
             cursor.insert_inst_data_from(
                 self.func,
                 self.term,

@@ -1,6 +1,8 @@
 use smallvec::{SmallVec, smallvec};
 use sonatina_ir::{I256, Immediate, U256};
 
+use super::ImmediateMaterializationMode;
+
 // Shifted materialization saves deploy bytes but pays an extra runtime SHL.
 // Require a clear win so this only fires for large left-aligned constants.
 const SHIFTED_IMMEDIATE_MIN_BYTE_SAVINGS: u32 = 8;
@@ -66,12 +68,43 @@ pub(crate) fn immediate_materialization_plan(imm: Immediate) -> ImmediateMateria
         .unwrap_or(baseline)
 }
 
-pub(crate) fn immediate_materialization_cost_i256(value: I256) -> ImmediateMaterializationCost {
+pub(crate) fn immediate_materialization_plan_for_mode(
+    imm: Immediate,
+    mode: ImmediateMaterializationMode,
+) -> ImmediateMaterializationPlan {
+    if mode == ImmediateMaterializationMode::Gas {
+        return plain_materialization_plan(imm);
+    }
+    immediate_materialization_plan(imm)
+}
+
+fn plain_materialization_plan(imm: Immediate) -> ImmediateMaterializationPlan {
+    match imm {
+        Immediate::I1(v) => ImmediateMaterializationPlan::Plain(smallvec![v as u8]),
+        _ => ImmediateMaterializationPlan::Plain(u256_to_be(&imm.as_i256().to_u256())),
+    }
+}
+
+pub(crate) fn immediate_materialization_cost_i256_for_mode(
+    value: I256,
+    mode: ImmediateMaterializationMode,
+) -> ImmediateMaterializationCost {
+    if mode == ImmediateMaterializationMode::Gas {
+        return push_cost(&u256_to_be(&value.to_u256()));
+    }
     immediate_materialization_plan_i256(value).cost()
 }
 
+#[cfg(test)]
 pub(crate) fn immediate_materialization_code_len(imm: Immediate) -> usize {
-    immediate_materialization_plan(imm).byte_len()
+    immediate_materialization_code_len_for_mode(imm, ImmediateMaterializationMode::Balanced)
+}
+
+pub(crate) fn immediate_materialization_code_len_for_mode(
+    imm: Immediate,
+    mode: ImmediateMaterializationMode,
+) -> usize {
+    immediate_materialization_plan_for_mode(imm, mode).byte_len()
 }
 
 fn immediate_materialization_plan_i256(value: I256) -> ImmediateMaterializationPlan {
@@ -90,8 +123,10 @@ fn baseline_materialization_plan(imm: Immediate) -> ImmediateMaterializationPlan
     if let Some(bytes) = compact_not_push_bytes(imm, &bytes) {
         return ImmediateMaterializationPlan::Not(bytes);
     }
-    if imm.is_negative() && bytes.len() < 32 {
+    if imm.is_negative() && bytes.len() < 30 {
         ImmediateMaterializationPlan::SignExtend(bytes)
+    } else if imm.is_negative() {
+        ImmediateMaterializationPlan::Plain(u256_to_be(&imm.as_i256().to_u256()))
     } else {
         ImmediateMaterializationPlan::Plain(bytes)
     }
@@ -106,8 +141,10 @@ fn baseline_i256_materialization_plan(value: I256) -> ImmediateMaterializationPl
     if let Some(bytes) = compact_not_i256_bytes(value, &bytes) {
         return ImmediateMaterializationPlan::Not(bytes);
     }
-    if value.is_negative() && bytes.len() < 32 {
+    if value.is_negative() && bytes.len() < 30 {
         ImmediateMaterializationPlan::SignExtend(bytes)
+    } else if value.is_negative() {
+        ImmediateMaterializationPlan::Plain(u256_to_be(&value.to_u256()))
     } else {
         ImmediateMaterializationPlan::Plain(bytes)
     }
@@ -186,11 +223,13 @@ fn compact_not_i256_bytes(value: I256, bytes: &[u8]) -> Option<SmallVec<[u8; 8]>
 }
 
 fn baseline_i256_push_len(value: I256, bytes: &[u8]) -> usize {
-    let mut len = push_len(bytes);
-    if value.is_negative() && bytes.len() < 32 {
-        len += push_len(&u32_to_be((bytes.len() - 1) as u32)) + 1;
+    if value.is_negative() && bytes.len() < 30 {
+        push_len(bytes) + push_len(&u32_to_be((bytes.len() - 1) as u32)) + 1
+    } else if value.is_negative() {
+        33
+    } else {
+        push_len(bytes)
     }
-    len
 }
 
 fn push_cost(bytes: &[u8]) -> ImmediateMaterializationCost {
@@ -419,5 +458,63 @@ mod tests {
             immediate_materialization_plan(Immediate::I256(value)),
             ImmediateMaterializationPlan::Plain(_)
         ));
+    }
+
+    #[test]
+    fn gas_mode_uses_plain_push_and_preserves_i1_true() {
+        let mask = Immediate::I256(I256::from_u256((U256::one() << 160usize) - U256::one()));
+        let plan = immediate_materialization_plan_for_mode(mask, ImmediateMaterializationMode::Gas);
+        assert_eq!(
+            plan,
+            ImmediateMaterializationPlan::Plain(smallvec![0xff; 20])
+        );
+        assert_eq!(plan.cost().gas, 3);
+        assert_eq!(
+            immediate_materialization_cost_i256_for_mode(
+                mask.as_i256(),
+                ImmediateMaterializationMode::Gas
+            ),
+            plan.cost()
+        );
+        assert_eq!(
+            immediate_materialization_code_len_for_mode(mask, ImmediateMaterializationMode::Gas),
+            21
+        );
+
+        assert_eq!(
+            immediate_materialization_plan_for_mode(
+                Immediate::I1(true),
+                ImmediateMaterializationMode::Gas
+            ),
+            ImmediateMaterializationPlan::Plain(smallvec![1])
+        );
+        assert_eq!(
+            immediate_materialization_plan_for_mode(
+                Immediate::I1(false),
+                ImmediateMaterializationMode::Gas
+            ),
+            ImmediateMaterializationPlan::Plain(smallvec![0])
+        );
+        assert_eq!(
+            immediate_materialization_plan_for_mode(
+                Immediate::I256(I256::from(-1i8)),
+                ImmediateMaterializationMode::Gas
+            ),
+            ImmediateMaterializationPlan::Plain(smallvec![0xff; 32])
+        );
+    }
+
+    #[test]
+    fn negative_31_byte_word_stays_plain_push32() {
+        let raw = U256::from_str_radix(
+            "ffd70157e48063fc33c97a050f7f640233bf646cc98d9524c6b92bcf3ab56f83",
+            16,
+        )
+        .unwrap();
+        let imm = Immediate::I256(I256::from_u256(raw));
+        let plan = immediate_materialization_plan(imm);
+        assert_eq!(plan, ImmediateMaterializationPlan::Plain(u256_to_be(&raw)));
+        assert_eq!(plan.cost().gas, 3);
+        assert_eq!(plan.cost().bytes, 33);
     }
 }

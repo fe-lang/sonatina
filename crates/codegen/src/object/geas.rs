@@ -348,6 +348,7 @@ fn relocation(
                 },
             }
         }
+        VCodeFixup::JumpTable(_) => return None,
     })
 }
 

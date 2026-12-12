@@ -1,4 +1,7 @@
-use crate::{bitset::BitSet, isa::evm::immediate_materialization_cost_i256};
+use crate::{
+    bitset::BitSet,
+    isa::evm::{ImmediateMaterializationMode, immediate_materialization_cost_i256_for_mode},
+};
 use rustc_hash::{FxHashMap, FxHasher};
 use smallvec::{SmallVec, smallvec};
 use sonatina_ir::{I256, Immediate, ValueId};
@@ -70,12 +73,23 @@ pub(super) trait CostModel {
 #[derive(Clone, Copy, Debug)]
 pub(super) struct EstimatedCostModel {
     pub(super) load_cost: Cost,
+    pub(super) imm_mode: ImmediateMaterializationMode,
 }
 
 impl Default for EstimatedCostModel {
     fn default() -> Self {
         Self {
             load_cost: Cost { gas: 15, bytes: 7 },
+            imm_mode: ImmediateMaterializationMode::Balanced,
+        }
+    }
+}
+
+impl EstimatedCostModel {
+    pub(super) fn with_imm_mode(imm_mode: ImmediateMaterializationMode) -> Self {
+        Self {
+            imm_mode,
+            ..Self::default()
         }
     }
 }
@@ -94,7 +108,7 @@ impl CostModel for EstimatedCostModel {
     }
 
     fn cost_push_imm(&self, imm: I256) -> Cost {
-        let cost = immediate_materialization_cost_i256(imm);
+        let cost = immediate_materialization_cost_i256_for_mode(imm, self.imm_mode);
         Cost {
             gas: cost.gas,
             bytes: cost.bytes,
@@ -4317,6 +4331,7 @@ func public %f() {
                 gas: 1_000,
                 bytes: 1_000,
             },
+            ..EstimatedCostModel::default()
         }
     }
 

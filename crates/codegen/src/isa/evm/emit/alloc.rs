@@ -301,6 +301,10 @@ impl Allocator for FinalAlloc {
     fn post_inst(&self, inst: InstId) -> &Actions {
         self.inner.post_inst(inst)
     }
+
+    fn br_table_uses_jump_table(&self, inst: InstId) -> bool {
+        self.inner.br_table_uses_jump_table(inst)
+    }
 }
 
 #[cfg(test)]
