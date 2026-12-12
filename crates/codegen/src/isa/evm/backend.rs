@@ -11,14 +11,16 @@ use tracing::debug_span;
 use crate::{
     machinst::{
         lower::{FixupUpdate, LoweredFunction, SectionCodeUnit, SectionWorkModule},
-        vcode::{SymFixup, VCode, VCodeInst},
+        vcode::{JumpTableFixup, SymFixup, VCode, VCodeFixup, VCodeInst},
     },
     stackalloc::StackifySearchProfile,
 };
 
 use super::{
     EvmCostPolicy, RunsTarget, compress_rel8_jump_tables,
-    emit::{EvmMachineFunctionLowering, push_op},
+    emit::{
+        EvmMachineFunctionLowering, prune_redundant_opcode_sequences_post_jump_tables, push_op,
+    },
     exact_func_merge::run_exact_private_func_merge,
     high_alias::compute_high_evm_aliases,
     late_section_merge::run_late_section_terminal_outline_for_policy,
@@ -460,7 +462,18 @@ impl EvmBackend {
         );
         run_exact_private_func_merge(prepared.module(), lowered, &mut section_units);
         for (_, lowered_func) in lowered.iter_mut() {
-            compress_rel8_jump_tables(&mut lowered_func.vcode, &lowered_func.block_order);
+            let compressed =
+                compress_rel8_jump_tables(&mut lowered_func.vcode, &lowered_func.block_order);
+            let has_abs16 =
+                lowered_func.vcode.fixups.values().any(|(_, fixup)| {
+                    matches!(fixup, VCodeFixup::JumpTable(JumpTableFixup::Abs16(_)))
+                });
+            if compressed || has_abs16 {
+                prune_redundant_opcode_sequences_post_jump_tables(
+                    &mut lowered_func.vcode,
+                    &lowered_func.block_order,
+                );
+            }
         }
         Ok(section_units)
     }

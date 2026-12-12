@@ -1,14 +1,13 @@
 ---
 source: crates/codegen/tests/evm.rs
-assertion_line: 2136
 expression: "String::from_utf8(out).unwrap()"
 input_file: test_files/evm/lazy_frame_noreturn_call_dyn_sp.sntn
 ---
 evm.config: stack_reach=16 vcode=false bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false
 
 object: Contract
-  section runtime: 188 bytes
-  total: 188 bytes
+  section runtime: 186 bytes
+  total: 186 bytes
 
 functions:
   mem: global_dyn_base=0xa0 arena_base=0xa0 scratch_peak_words=0 stable_chain_peak_words=0
@@ -22,4 +21,4 @@ functions:
     mem: scratch_words=0 stable_words=1 stable_mode=DynamicFrame entry_abs_words=0 abs_words_end=0
 
 evm:
-  case ok: calldata_len=32 success reason=Return gas_used=21906 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=766
+  case ok: calldata_len=32 success reason=Return gas_used=21900 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=760

@@ -1,6 +1,5 @@
 ---
 source: crates/codegen/tests/evm.rs
-assertion_line: 2136
 expression: "String::from_utf8(out).unwrap()"
 input_file: test_files/evm/malloc_dynamic_frame_clamp_trace.sntn
 ---
@@ -60,6 +59,7 @@ dyn:
     SUB
     MSTORE
     POP
+    PUSH1 `pc + (10)`  // v6.i256 = call %dyn v4;
     PUSH1 0x40 (64)  // v4.i256 = sub v2 64.i256;
     PUSH1 0x80 (128)  // v2.i256 = evm_mload v1;
     MLOAD
@@ -67,9 +67,7 @@ dyn:
     PUSH0  // evm_mstore v4 0.i256;
     DUP2
     MSTORE
-    PUSH1 `pc + (4)`  // v6.i256 = call %dyn v4;
-    SWAP1
-    PUSH1 FuncRef(0)
+    PUSH1 FuncRef(0)  // v6.i256 = call %dyn v4;
     JUMP
     JUMPDEST
     PUSH1 0x20 (32)  // return v6;

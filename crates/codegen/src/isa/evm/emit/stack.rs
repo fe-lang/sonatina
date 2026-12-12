@@ -6,7 +6,7 @@ use sonatina_ir::{BlockId, Immediate, Type, U256};
 use crate::{
     machinst::{
         lower::Lower,
-        vcode::{Label, VCode, VCodeFixup, VCodeInst},
+        vcode::{JumpTableFixup, Label, VCode, VCodeFixup, VCodeInst},
     },
     stackalloc::{Action, ActionSite, SpillPoint, SpillWord},
 };
@@ -221,6 +221,21 @@ fn is_noop_stack_action_sequence(actions: &[Action]) -> bool {
 }
 
 pub(crate) fn prune_redundant_opcode_sequences(vcode: &mut VCode<OpCode>, block_order: &[BlockId]) {
+    prune_redundant_opcode_sequences_impl(vcode, block_order, false);
+}
+
+pub(crate) fn prune_redundant_opcode_sequences_post_jump_tables(
+    vcode: &mut VCode<OpCode>,
+    block_order: &[BlockId],
+) {
+    prune_redundant_opcode_sequences_impl(vcode, block_order, true);
+}
+
+fn prune_redundant_opcode_sequences_impl(
+    vcode: &mut VCode<OpCode>,
+    block_order: &[BlockId],
+    allow_abs16_hoist: bool,
+) {
     let label_targets = super::layout::referenced_insn_label_targets(vcode);
 
     for block in block_order.iter().copied() {
@@ -374,6 +389,37 @@ pub(crate) fn prune_redundant_opcode_sequences(vcode: &mut VCode<OpCode>, block_
                 continue;
             }
 
+            // Simplify `SWAP1` against already-emitted `kept` instructions:
+            // 1. `DUP1; SWAP1` -> `DUP1` (top two words are equal).
+            // 2. `[pure +1 expr]; PUSH/DUP; SWAP1` -> `PUSH/DUP'; [pure +1 expr']`.
+            if is_plain_inst(vcode, &label_targets, insts[i])
+                && (vcode.insts[insts[i]] as u8) == (OpCode::SWAP1 as u8)
+                && let Some(&last) = kept.last()
+            {
+                if is_plain_inst(vcode, &label_targets, last)
+                    && (vcode.insts[last] as u8) == (OpCode::DUP1 as u8)
+                {
+                    changed = true;
+                    i += 1;
+                    continue;
+                }
+                if kept.len() >= 2 {
+                    let hoist = kept.pop().unwrap();
+                    if try_hoist_before_pure_expr(
+                        vcode,
+                        &label_targets,
+                        &mut kept,
+                        hoist,
+                        allow_abs16_hoist,
+                    ) {
+                        changed = true;
+                        i += 1;
+                        continue;
+                    }
+                    kept.push(hoist);
+                }
+            }
+
             kept.push(insts[i]);
             i += 1;
         }
@@ -386,6 +432,151 @@ pub(crate) fn prune_redundant_opcode_sequences(vcode: &mut VCode<OpCode>, block_
             vcode.blocks[block] = list;
         }
     }
+}
+
+const MAX_SWAP1_HOIST_WINDOW: usize = 16;
+
+/// Returns `(pops, pushes, dup_index)` for opcodes that can safely follow an
+/// inserted pure `PUSH` or `DUP` without changing stack, memory, or PC-relative
+/// semantics. Local memory stores (`MSTORE`/`MSTORE8`) are allowed because
+/// `PUSH`/`DUP` neither reads nor writes memory and all operands of the window
+/// remain in their original order.
+fn pure_hoistable_stack_effect(
+    vcode: &VCode<OpCode>,
+    label_targets: &FxHashSet<VCodeInst>,
+    inst: VCodeInst,
+) -> Option<(usize, usize, Option<u8>)> {
+    if label_targets.contains(&inst) || vcode.fixups.get(inst).is_some() {
+        return None;
+    }
+    let op = vcode.insts[inst];
+    if is_unlabeled_literal_push(vcode, label_targets, inst) {
+        return Some((0, 1, None));
+    }
+    if vcode.inst_imm_bytes.get(inst).is_some() {
+        return None;
+    }
+    let byte = op as u8;
+    if (OpCode::DUP1 as u8..=OpCode::DUP16 as u8).contains(&byte) {
+        return Some((0, 1, Some(byte - OpCode::DUP1 as u8 + 1)));
+    }
+    match op {
+        OpCode::CALLDATASIZE
+        | OpCode::CALLVALUE
+        | OpCode::ADDRESS
+        | OpCode::ORIGIN
+        | OpCode::CALLER
+        | OpCode::CODESIZE
+        | OpCode::GASPRICE
+        | OpCode::RETURNDATASIZE
+        | OpCode::CHAINID
+        | OpCode::SELFBALANCE
+        | OpCode::BASEFEE
+        | OpCode::TIMESTAMP
+        | OpCode::NUMBER
+        | OpCode::COINBASE
+        | OpCode::PREVRANDAO
+        | OpCode::GASLIMIT
+        | OpCode::BLOBBASEFEE => Some((0, 1, None)),
+        OpCode::ISZERO | OpCode::NOT | OpCode::CALLDATALOAD | OpCode::MLOAD => Some((1, 1, None)),
+        OpCode::ADD
+        | OpCode::MUL
+        | OpCode::SUB
+        | OpCode::DIV
+        | OpCode::SDIV
+        | OpCode::MOD
+        | OpCode::SMOD
+        | OpCode::EXP
+        | OpCode::SIGNEXTEND
+        | OpCode::LT
+        | OpCode::GT
+        | OpCode::SLT
+        | OpCode::SGT
+        | OpCode::EQ
+        | OpCode::AND
+        | OpCode::OR
+        | OpCode::XOR
+        | OpCode::BYTE
+        | OpCode::SHL
+        | OpCode::SHR
+        | OpCode::SAR => Some((2, 1, None)),
+        OpCode::ADDMOD | OpCode::MULMOD => Some((3, 1, None)),
+        OpCode::MSTORE | OpCode::MSTORE8 => Some((2, 0, None)),
+        _ => None,
+    }
+}
+
+fn try_hoist_before_pure_expr(
+    vcode: &mut VCode<OpCode>,
+    label_targets: &FxHashSet<VCodeInst>,
+    kept: &mut Vec<VCodeInst>,
+    hoist: VCodeInst,
+    allow_abs16_hoist: bool,
+) -> bool {
+    let hoist_dup = if !label_targets.contains(&hoist) && is_push_opcode(vcode.insts[hoist]) {
+        if !allow_abs16_hoist
+            && matches!(
+                vcode.fixups.get(hoist),
+                Some((_, VCodeFixup::JumpTable(JumpTableFixup::Abs16(_))))
+            )
+        {
+            return false;
+        }
+        None
+    } else if is_plain_inst(vcode, label_targets, hoist) {
+        let byte = vcode.insts[hoist] as u8;
+        if (OpCode::DUP2 as u8..=OpCode::DUP16 as u8).contains(&byte) {
+            Some(byte - OpCode::DUP1 as u8 + 1)
+        } else {
+            return false;
+        }
+    } else {
+        return false;
+    };
+
+    let len = kept.len();
+    let min_start = len.saturating_sub(MAX_SWAP1_HOIST_WINDOW);
+    // Find the shortest self-contained suffix `kept[start..len]` with net +1
+    // stack effect and zero reads below `start` except adjustable `DUP1..DUP15`.
+    'outer: for start in (min_start..len).rev() {
+        let mut height: usize = 0;
+        let mut bumped_dups: SmallVec<[(VCodeInst, u8); 4]> = SmallVec::new();
+        for &inst in &kept[start..len] {
+            let Some((pops, pushes, dup_n)) =
+                pure_hoistable_stack_effect(vcode, label_targets, inst)
+            else {
+                // This instruction cannot be crossed; no longer suffix can either.
+                break 'outer;
+            };
+            if pops > height {
+                // Needs a value from before `start`; try a longer suffix.
+                continue 'outer;
+            }
+            if let Some(d) = dup_n
+                && usize::from(d) > height
+            {
+                if d >= 16 {
+                    // Hoisting one word below this `DUP16` would make it unreachable.
+                    continue 'outer;
+                }
+                bumped_dups.push((inst, d));
+            }
+            height = height - pops + pushes;
+        }
+        if height != 1 {
+            continue;
+        }
+
+        if let Some(k) = hoist_dup {
+            vcode.insts[hoist] = dup_op(k - 2);
+        }
+        for (dup_inst, old_d) in bumped_dups {
+            vcode.insts[dup_inst] = dup_op(old_d);
+        }
+        kept.insert(start, hoist);
+        return true;
+    }
+    false
 }
 
 pub(crate) fn immediate_u32(imm: Immediate) -> Option<u32> {
@@ -957,6 +1148,152 @@ mod tests {
         assert_eq!(
             push_immediate_u256(&vcode, insts[1]),
             Some(U256::from(0x80u8))
+        );
+    }
+
+    #[test]
+    fn prune_drops_noop_dup1_swap1_and_hoists_push_or_dup_past_pure_expr() {
+        let mut vcode = VCode::<OpCode>::default();
+        let block = BlockId(0);
+        // `DUP1; SWAP1` -> `DUP1`
+        vcode.add_inst_to_block(OpCode::DUP1, None, block);
+        vcode.add_inst_to_block(OpCode::SWAP1, None, block);
+        // `DUP6; PUSH1 1; AND; DUP5; SWAP1; BYTE` -> `DUP4; DUP7; PUSH1 1; AND; BYTE`
+        vcode.add_inst_to_block(OpCode::DUP6, None, block);
+        push_imm(&mut vcode, block, &[0x01]);
+        vcode.add_inst_to_block(OpCode::AND, None, block);
+        vcode.add_inst_to_block(OpCode::DUP5, None, block);
+        vcode.add_inst_to_block(OpCode::SWAP1, None, block);
+        vcode.add_inst_to_block(OpCode::BYTE, None, block);
+        // `DUP2; PUSH1 4; SHR; PUSH1 0x0f; AND; PUSH1 0x77; SWAP1; ADD`
+        // -> `PUSH1 0x77; DUP3; PUSH1 4; SHR; PUSH1 0x0f; AND; ADD`
+        vcode.add_inst_to_block(OpCode::DUP2, None, block);
+        push_imm(&mut vcode, block, &[0x04]);
+        vcode.add_inst_to_block(OpCode::SHR, None, block);
+        push_imm(&mut vcode, block, &[0x0f]);
+        vcode.add_inst_to_block(OpCode::AND, None, block);
+        push_imm(&mut vcode, block, &[0x77]);
+        vcode.add_inst_to_block(OpCode::SWAP1, None, block);
+        vcode.add_inst_to_block(OpCode::ADD, None, block);
+
+        prune_redundant_opcode_sequences(&mut vcode, &[block]);
+
+        assert_eq!(
+            block_ops(&vcode, block),
+            vec![
+                OpCode::DUP1 as u8,
+                OpCode::DUP4 as u8,
+                OpCode::DUP7 as u8,
+                OpCode::PUSH1 as u8,
+                OpCode::AND as u8,
+                OpCode::BYTE as u8,
+                OpCode::PUSH1 as u8,
+                OpCode::DUP3 as u8,
+                OpCode::PUSH1 as u8,
+                OpCode::SHR as u8,
+                OpCode::PUSH1 as u8,
+                OpCode::AND as u8,
+                OpCode::ADD as u8,
+            ]
+        );
+    }
+
+    #[test]
+    fn prune_hoist_respects_dup16_limit_and_pc() {
+        // DUP16 inside the expression prevents hoisting below it.
+        let mut vcode = VCode::<OpCode>::default();
+        let block = BlockId(0);
+        vcode.add_inst_to_block(OpCode::DUP16, None, block);
+        push_imm(&mut vcode, block, &[0x01]);
+        vcode.add_inst_to_block(OpCode::AND, None, block);
+        vcode.add_inst_to_block(OpCode::DUP5, None, block);
+        vcode.add_inst_to_block(OpCode::SWAP1, None, block);
+        prune_redundant_opcode_sequences(&mut vcode, &[block]);
+        assert_eq!(
+            block_ops(&vcode, block),
+            vec![
+                OpCode::DUP16 as u8,
+                OpCode::PUSH1 as u8,
+                OpCode::AND as u8,
+                OpCode::DUP5 as u8,
+                OpCode::SWAP1 as u8,
+            ]
+        );
+
+        // PC cannot be crossed by a hoisted PUSH.
+        let mut vcode_pc = VCode::<OpCode>::default();
+        vcode_pc.add_inst_to_block(OpCode::PC, None, block);
+        push_imm(&mut vcode_pc, block, &[0x03]);
+        vcode_pc.add_inst_to_block(OpCode::SWAP1, None, block);
+        prune_redundant_opcode_sequences(&mut vcode_pc, &[block]);
+        assert_eq!(
+            block_ops(&vcode_pc, block),
+            vec![OpCode::PC as u8, OpCode::PUSH1 as u8, OpCode::SWAP1 as u8]
+        );
+
+        // Abs16 jump table must not hoist before compress_rel8_jump_tables runs,
+        // but hoists once post-jump-table pruning runs.
+        let mut vcode_abs = VCode::<OpCode>::default();
+        vcode_abs.add_inst_to_block(OpCode::DUP2, None, block);
+        let jt = vcode_abs.add_inst_to_block(OpCode::PUSH32, None, block);
+        vcode_abs.fixups.insert((
+            jt,
+            VCodeFixup::JumpTable(JumpTableFixup::Abs16(Default::default())),
+        ));
+        vcode_abs.add_inst_to_block(OpCode::SWAP1, None, block);
+        prune_redundant_opcode_sequences(&mut vcode_abs, &[block]);
+        assert_eq!(
+            block_ops(&vcode_abs, block),
+            vec![
+                OpCode::DUP2 as u8,
+                OpCode::PUSH32 as u8,
+                OpCode::SWAP1 as u8,
+            ]
+        );
+        prune_redundant_opcode_sequences_post_jump_tables(&mut vcode_abs, &[block]);
+        assert_eq!(
+            block_ops(&vcode_abs, block),
+            vec![OpCode::PUSH32 as u8, OpCode::DUP3 as u8]
+        );
+    }
+
+    #[test]
+    fn prune_hoists_dup_past_mstore_window() {
+        let mut vcode = VCode::<OpCode>::default();
+        let block = BlockId(0);
+        // `DUP8; PUSH1 1; SHR; DUP1; DUP12; OR; PUSH1 8; MSTORE; PUSH1 1; AND; DUP4; SWAP1; BYTE`
+        vcode.add_inst_to_block(OpCode::DUP8, None, block);
+        push_imm(&mut vcode, block, &[0x01]);
+        vcode.add_inst_to_block(OpCode::SHR, None, block);
+        vcode.add_inst_to_block(OpCode::DUP1, None, block);
+        vcode.add_inst_to_block(OpCode::DUP12, None, block);
+        vcode.add_inst_to_block(OpCode::OR, None, block);
+        push_imm(&mut vcode, block, &[0x08]);
+        vcode.add_inst_to_block(OpCode::MSTORE, None, block);
+        push_imm(&mut vcode, block, &[0x01]);
+        vcode.add_inst_to_block(OpCode::AND, None, block);
+        vcode.add_inst_to_block(OpCode::DUP4, None, block);
+        vcode.add_inst_to_block(OpCode::SWAP1, None, block);
+        vcode.add_inst_to_block(OpCode::BYTE, None, block);
+
+        prune_redundant_opcode_sequences(&mut vcode, &[block]);
+
+        assert_eq!(
+            block_ops(&vcode, block),
+            vec![
+                OpCode::DUP3 as u8,
+                OpCode::DUP9 as u8,
+                OpCode::PUSH1 as u8,
+                OpCode::SHR as u8,
+                OpCode::DUP1 as u8,
+                OpCode::DUP13 as u8,
+                OpCode::OR as u8,
+                OpCode::PUSH1 as u8,
+                OpCode::MSTORE as u8,
+                OpCode::PUSH1 as u8,
+                OpCode::AND as u8,
+                OpCode::BYTE as u8,
+            ]
         );
     }
 }

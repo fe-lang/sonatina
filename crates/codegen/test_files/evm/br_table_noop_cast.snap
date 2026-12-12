@@ -6,8 +6,8 @@ input_file: test_files/evm/br_table_noop_cast.sntn
 evm.config: stack_reach=16 vcode=false bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false
 
 object: Contract
-  section runtime: 51 bytes
-  total: 51 bytes
+  section runtime: 50 bytes
+  total: 50 bytes
 
 functions:
   mem: global_dyn_base=0x0 arena_base=0x0 scratch_peak_words=0 stable_chain_peak_words=0
@@ -17,4 +17,4 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
 
 evm:
-  case ok: calldata_len=32 success reason=Return gas_used=21237 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=97
+  case ok: calldata_len=32 success reason=Return gas_used=21234 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=94

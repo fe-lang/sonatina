@@ -6,6 +6,7 @@ use sonatina_ir::{
     inst::{
         BinaryInstKind, InstClassKind,
         arith::{Sar, Shr},
+        evm::EvmByte,
         logic::And,
     },
 };
@@ -141,6 +142,7 @@ impl KnownBitsSimplify {
 
         let mut counts = Vec::new();
         let mut divisions = Vec::new();
+        let mut byte_tables = Vec::new();
         // Whether a rewrite of `plans` may rest on a range fact.
         let mut ranged_plans = false;
         let blocks: Vec<_> = func.layout.iter_block().collect();
@@ -149,6 +151,8 @@ impl KnownBitsSimplify {
                 .as_ref()
                 .filter(|analysis| analysis.is_reachable(block))
                 .map(|analysis| analysis.entry_env(block).clone());
+            let mut block_byte_tables = Vec::new();
+            let mut packed_counts: FxHashMap<I256, u32> = FxHashMap::default();
 
             for inst in func.layout.iter_inst(block) {
                 let ranged = Cell::new(false);
@@ -167,7 +171,12 @@ impl KnownBitsSimplify {
                         ranged_plans |= ranged.get();
                     }
                     Some((plan, true)) => self.demand_plans.push(plan),
-                    None => {}
+                    None => {
+                        if let Some(cand) = evm_byte_table_select(func, &scalar_facts, inst) {
+                            *packed_counts.entry(cand.packed.as_i256()).or_insert(0) += 1;
+                            block_byte_tables.push(cand);
+                        }
+                    }
                 }
                 if let Some(range_env) = range_env.as_ref()
                     && let Some(count) = bounded_shift_count(func, range_env, inst)
@@ -182,12 +191,24 @@ impl KnownBitsSimplify {
                     analysis.transfer_inst(func, range_env, inst);
                 }
             }
+
+            for cand in block_byte_tables {
+                if packed_counts
+                    .get(&cand.packed.as_i256())
+                    .copied()
+                    .unwrap_or(0)
+                    >= EVM_BYTE_TABLE_MIN_CACHED_USES
+                {
+                    byte_tables.push((cand.inst, cand.bit, cand.packed));
+                }
+            }
         }
 
-        let deferred = !self.plans.is_empty() && !self.demand_plans.is_empty();
+        let has_rewrites = !self.plans.is_empty() || !byte_tables.is_empty();
+        let deferred = has_rewrites && !self.demand_plans.is_empty();
         // Rewrites from demanded bits apply only in a round without others.
-        let from_demand = self.plans.is_empty() && !self.demand_plans.is_empty();
-        if self.plans.is_empty() {
+        let from_demand = !has_rewrites && !self.demand_plans.is_empty();
+        if from_demand {
             std::mem::swap(&mut self.plans, &mut self.demand_plans);
         }
         let facts = steps.is_some().then(|| StepFacts {
@@ -213,12 +234,19 @@ impl KnownBitsSimplify {
             };
             func.dfg.replace_inst(inst, replacement);
         }
+        let byte_tabled = !byte_tables.is_empty();
+        for (inst, bit, packed) in byte_tables {
+            let table = func.dfg.make_imm_value(packed);
+            let replacement: Box<dyn sonatina_ir::Inst> =
+                Box::new(EvmByte::new_unchecked(func.inst_set(), bit, table));
+            func.dfg.replace_inst(inst, replacement);
+        }
         let masked = !counts.is_empty();
         for (inst, count, mask) in counts {
             mask_shift_count(func, inst, count, mask);
         }
 
-        let changed = masked || divided || !self.plans.is_empty();
+        let changed = masked || divided || byte_tabled || !self.plans.is_empty();
         let resolved = resolve_replacements(&self.plans);
         for &plan in &self.plans {
             apply_plan(func, plan, &resolved);
@@ -366,6 +394,125 @@ fn signed_pow2_division(
         Immediate::from_i256(I256::from(shift), ty),
         arithmetic,
     ))
+}
+
+const EVM_BYTE_TABLE_MIN_CACHED_USES: u32 = 4;
+
+#[derive(Clone, Copy)]
+struct EvmByteTableCandidate {
+    inst: InstId,
+    bit: ValueId,
+    packed: Immediate,
+}
+
+/// Rewrites a 1-bit affine/bitwise selection of two `u8` constants into an EVM
+/// `BYTE` lookup:
+///
+///   `op(c0, mul(bit, d))`  or  `op(c0, shl(s, bit))`
+///       -> `evm_byte(bit, (v0 << 248) | (v1 << 240))`
+///
+/// when `known_bits(bit)` proves `bit in {0, 1}`, both outcomes `v0 = op(c0, 0)`
+/// and `v1 = op(c0, d)` fit in `0..=255`, the inner `mul`/`shl` has no other
+/// uses, and the packed table is reused enough times in the same block that
+/// stackify's hot-immediate cache amortizes materialization to a single `DUP`.
+fn evm_byte_table_select(
+    func: &Function,
+    facts: &ScalarFacts<'_, '_>,
+    inst: InstId,
+) -> Option<EvmByteTableCandidate> {
+    if func.ctx().triple.architecture != Architecture::Evm
+        || func.inst_set().has_gep().is_some()
+        || func.inst_set().has_evm_byte().is_none()
+    {
+        return None;
+    }
+
+    let InstClassKind::Binary(kind) = func.dfg.inst(inst).kind() else {
+        return None;
+    };
+    if !matches!(
+        kind,
+        BinaryInstKind::Add | BinaryInstKind::Sub | BinaryInstKind::Or | BinaryInstKind::Xor
+    ) {
+        return None;
+    }
+
+    let [result] = func.dfg.inst_results(inst) else {
+        return None;
+    };
+    if func.dfg.value_ty(*result) != Type::I256 {
+        return None;
+    }
+
+    let [lhs, rhs] = func.dfg.inst(inst).collect_values()[..] else {
+        return None;
+    };
+    let (c0, scaled) = match (func.dfg.value_imm(lhs), func.dfg.value_imm(rhs)) {
+        (Some(imm), None) => (imm.as_i256().to_u256(), rhs),
+        (None, Some(imm)) if kind != BinaryInstKind::Sub => (imm.as_i256().to_u256(), lhs),
+        _ => return None,
+    };
+
+    if func.dfg.users_num(scaled) != 1 {
+        return None;
+    }
+    let Value::Inst {
+        inst: scaled_inst, ..
+    } = func.dfg.value(scaled)
+    else {
+        return None;
+    };
+    let [s_lhs, s_rhs] = func.dfg.inst(*scaled_inst).collect_values()[..] else {
+        return None;
+    };
+    let (bit, delta) = match func.dfg.inst(*scaled_inst).kind() {
+        InstClassKind::Binary(BinaryInstKind::Mul) => {
+            match (func.dfg.value_imm(s_lhs), func.dfg.value_imm(s_rhs)) {
+                (Some(imm), None) => (s_rhs, imm.as_i256().to_u256()),
+                (None, Some(imm)) => (s_lhs, imm.as_i256().to_u256()),
+                _ => return None,
+            }
+        }
+        InstClassKind::Binary(BinaryInstKind::Shl) => {
+            let shift = func.dfg.value_imm(s_lhs)?.as_i256().to_u256();
+            if shift.is_zero() || shift >= U256::from(256u32) {
+                return None;
+            }
+            (s_rhs, U256::one() << shift.as_usize())
+        }
+        _ => return None,
+    };
+    if delta <= U256::one() {
+        return None;
+    }
+
+    let bits = facts.known_bits(bit);
+    if bits.exact_imm(Type::I256).is_some() || !bits.all_zero_in(!U256::one()) {
+        return None;
+    }
+
+    let v0 = c0;
+    let v1 = match kind {
+        BinaryInstKind::Add => c0.overflowing_add(delta).0,
+        BinaryInstKind::Sub => c0.overflowing_sub(delta).0,
+        BinaryInstKind::Or => c0 | delta,
+        BinaryInstKind::Xor => c0 ^ delta,
+        _ => unreachable!(),
+    };
+    let max_byte = U256::from(u8::MAX);
+    if v0 > max_byte || v1 > max_byte || v0 == v1 {
+        return None;
+    }
+    if (v0.is_zero() && v1 == U256::one()) || (v0 == U256::one() && v1.is_zero()) {
+        return None;
+    }
+
+    let packed = (v0 << 248) | (v1 << 240);
+    Some(EvmByteTableCandidate {
+        inst,
+        bit,
+        packed: Immediate::I256(I256::from(packed)),
+    })
 }
 
 fn has_variable_shift(func: &Function) -> bool {
@@ -603,5 +750,165 @@ impl RewritePlan {
         match self {
             RewritePlan::Const { result, .. } | RewritePlan::Copy { result, .. } => result,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sonatina_ir::{
+        Linkage, Signature, Type,
+        builder::ModuleBuilder,
+        func_cursor::InstInserter,
+        inst::{
+            arith::{Add, Mul, Shl},
+            control_flow::Return,
+            logic::And,
+        },
+        ir_writer::FuncWriter,
+        isa::{Isa, evm::EvmMachine},
+        module::ModuleCtx,
+    };
+    use sonatina_triple::{Architecture, EvmVersion, OperatingSystem, TargetTriple, Vendor};
+
+    use super::*;
+
+    fn osaka_triple() -> TargetTriple {
+        TargetTriple::new(
+            Architecture::Evm,
+            Vendor::Ethereum,
+            OperatingSystem::Evm(EvmVersion::Osaka),
+        )
+    }
+
+    #[test]
+    fn evm_byte_table_rewrites_1bit_mul_and_repeated_shl_on_machine_ir() {
+        let mb = ModuleBuilder::new(ModuleCtx::new(&EvmMachine::new(osaka_triple())));
+        let f = mb
+            .declare_function(Signature::new(
+                "f",
+                Linkage::Public,
+                &[Type::I256],
+                &[Type::I256],
+            ))
+            .unwrap();
+        let is = EvmMachine::new(osaka_triple()).inst_set();
+        let mut fb = mb.func_builder::<InstInserter>(f);
+        let b0 = fb.append_block();
+        fb.switch_to_block(b0);
+        let arg = fb.args()[0];
+        let one = fb.make_imm_value(Immediate::from_i256(I256::from(1u64), Type::I256));
+        let c18 = fb.make_imm_value(Immediate::from_i256(I256::from(18u64), Type::I256));
+        let c40 = fb.make_imm_value(Immediate::from_i256(I256::from(40u64), Type::I256));
+        let c4 = fb.make_imm_value(Immediate::from_i256(I256::from(4u64), Type::I256));
+        let c32 = fb.make_imm_value(Immediate::from_i256(I256::from(32u64), Type::I256));
+        let c3 = fb.make_imm_value(Immediate::from_i256(I256::from(3u64), Type::I256));
+
+        let bit = fb.insert_inst(And::new_unchecked(is, arg, one), Type::I256);
+
+        // 4 repeated mul+add selections with the same (0x28, 0x3a) table.
+        let mut acc = fb.make_imm_value(Immediate::from_i256(I256::from(0u64), Type::I256));
+        for _ in 0..4 {
+            let scaled = fb.insert_inst(Mul::new_unchecked(is, bit, c18), Type::I256);
+            let mul_sel = fb.insert_inst(Add::new_unchecked(is, c40, scaled), Type::I256);
+            acc = fb.insert_inst(Add::new_unchecked(is, acc, mul_sel), Type::I256);
+        }
+
+        // 4 repeated shl+add selections with the same (0x20, 0x30) table.
+        for _ in 0..4 {
+            let sh = fb.insert_inst(Shl::new_unchecked(is, c4, bit), Type::I256);
+            let sel = fb.insert_inst(Add::new_unchecked(is, c32, sh), Type::I256);
+            acc = fb.insert_inst(Add::new_unchecked(is, acc, sel), Type::I256);
+        }
+
+        // Non-1-bit value (2 bits) must NOT be rewritten.
+        let two_bit = fb.insert_inst(And::new_unchecked(is, arg, c3), Type::I256);
+        let wide_scaled = fb.insert_inst(Mul::new_unchecked(is, two_bit, c18), Type::I256);
+        let wide_add = fb.insert_inst(Add::new_unchecked(is, c40, wide_scaled), Type::I256);
+        let out = fb.insert_inst(Add::new_unchecked(is, acc, wide_add), Type::I256);
+        fb.insert_inst_no_result(Return::new_single(is, out));
+        fb.seal_all();
+        fb.finish();
+        let module = mb.build();
+
+        module.func_store.modify(f, |func| {
+            assert!(KnownBitsSimplify::new().run(func));
+            let dumped = FuncWriter::new(f, func).dump_string();
+            assert_eq!(
+                dumped.matches("evm_byte").count(),
+                8,
+                "expected 4 cached mul-table + 4 cached shl-table rewrites:\n{dumped}"
+            );
+            assert!(
+                dumped.contains("mul v"),
+                "non-1-bit mul must remain untouched:\n{dumped}"
+            );
+        });
+    }
+
+    #[test]
+    fn evm_byte_table_skips_single_use_and_high_level_ir() {
+        // Single-use `shl + add` and `mul + add` on machine IR should not be rewritten.
+        let mb = ModuleBuilder::new(ModuleCtx::new(&EvmMachine::new(osaka_triple())));
+        let f = mb
+            .declare_function(Signature::new(
+                "g",
+                Linkage::Public,
+                &[Type::I256],
+                &[Type::I256],
+            ))
+            .unwrap();
+        let is = EvmMachine::new(osaka_triple()).inst_set();
+        let mut fb = mb.func_builder::<InstInserter>(f);
+        let b0 = fb.append_block();
+        fb.switch_to_block(b0);
+        let arg = fb.args()[0];
+        let one = fb.make_imm_value(Immediate::from_i256(I256::from(1u64), Type::I256));
+        let c4 = fb.make_imm_value(Immediate::from_i256(I256::from(4u64), Type::I256));
+        let c18 = fb.make_imm_value(Immediate::from_i256(I256::from(18u64), Type::I256));
+        let c32 = fb.make_imm_value(Immediate::from_i256(I256::from(32u64), Type::I256));
+        let c40 = fb.make_imm_value(Immediate::from_i256(I256::from(40u64), Type::I256));
+        let bit = fb.insert_inst(And::new_unchecked(is, arg, one), Type::I256);
+        let sh = fb.insert_inst(Shl::new_unchecked(is, c4, bit), Type::I256);
+        let sel1 = fb.insert_inst(Add::new_unchecked(is, c32, sh), Type::I256);
+        let mul = fb.insert_inst(Mul::new_unchecked(is, bit, c18), Type::I256);
+        let sel2 = fb.insert_inst(Add::new_unchecked(is, c40, mul), Type::I256);
+        let out = fb.insert_inst(Add::new_unchecked(is, sel1, sel2), Type::I256);
+        fb.insert_inst_no_result(Return::new_single(is, out));
+        fb.seal_all();
+        fb.finish();
+        let module = mb.build();
+
+        module.func_store.modify(f, |func| {
+            assert!(!KnownBitsSimplify::new().run(func));
+        });
+
+        // High-level EVM IR (which has `gep`) must defer `evm_byte` until machine IR.
+        let hi_parsed = sonatina_parser::parse_module(
+            r#"
+target = "evm-ethereum-osaka"
+
+func public %h(v0.i256) -> i256 {
+block0:
+    v1.i256 = and v0 1.i256;
+    v2.i256 = mul v1 18.i256;
+    v3.i256 = add 40.i256 v2;
+    v4.i256 = mul v1 18.i256;
+    v5.i256 = add 40.i256 v4;
+    v6.i256 = mul v1 18.i256;
+    v7.i256 = add 40.i256 v6;
+    v8.i256 = mul v1 18.i256;
+    v9.i256 = add 40.i256 v8;
+    v10.i256 = add v3 v5;
+    v11.i256 = add v7 v9;
+    v12.i256 = add v10 v11;
+    return v12;
+}
+"#,
+        )
+        .expect("parses");
+        let f = hi_parsed.debug.func_order[0];
+        hi_parsed.module.func_store.modify(f, |func| {
+            assert!(!KnownBitsSimplify::new().run(func));
+        });
     }
 }

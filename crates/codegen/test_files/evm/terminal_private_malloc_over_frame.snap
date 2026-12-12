@@ -6,8 +6,8 @@ input_file: test_files/evm/terminal_private_malloc_over_frame.sntn
 evm.config: stack_reach=4 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false
 
 object: Contract
-  section runtime: 256 bytes
-  total: 256 bytes
+  section runtime: 248 bytes
+  total: 248 bytes
 
 functions:
   mem: global_dyn_base=0xa0 arena_base=0xa0 scratch_peak_words=0 stable_chain_peak_words=0
@@ -17,7 +17,7 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
 
 evm:
-  case one: calldata_len=32 success reason=Return gas_used=21985 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=845
+  case one: calldata_len=32 success reason=Return gas_used=21961 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=821
 
 
 --------------- DEBUG ---------------
@@ -148,48 +148,41 @@ rec:
     PUSH0  // evm_mstore v28 v52;
     DUP2
     MSTORE
-    PUSH1 0x20 (32)  // v30.i256 = add v28 32.i256;
-    DUP2
-    ADD
     PUSH0  // evm_mstore v30 v52;
-    SWAP1
-    MSTORE
-    PUSH1 0x40 (64)  // v31.i256 = add v28 v56;
-    DUP2
+    PUSH1 0x20 (32)  // v30.i256 = add v28 32.i256;
+    DUP3
     ADD
+    MSTORE  // evm_mstore v30 v52;
     PUSH0  // evm_mstore v31 v52;
-    SWAP1
-    MSTORE
-    PUSH1 0x60 (96)  // v33.i256 = add v28 96.i256;
-    DUP2
+    PUSH1 0x40 (64)  // v31.i256 = add v28 v56;
+    DUP3
     ADD
+    MSTORE  // evm_mstore v31 v52;
     PUSH0  // evm_mstore v33 v52;
-    SWAP1
-    MSTORE
-    PUSH1 0x80 (128)  // v34.i256 = add v28 v20;
-    DUP2
+    PUSH1 0x60 (96)  // v33.i256 = add v28 96.i256;
+    DUP3
     ADD
+    MSTORE  // evm_mstore v33 v52;
     PUSH0  // evm_mstore v34 v52;
-    SWAP1
-    MSTORE
-    PUSH1 0xa0 (160)  // v35.i256 = add v28 160.i256;
-    DUP2
+    PUSH1 0x80 (128)  // v34.i256 = add v28 v20;
+    DUP3
     ADD
+    MSTORE  // evm_mstore v34 v52;
     PUSH0  // evm_mstore v35 v52;
-    SWAP1
-    MSTORE
-    PUSH1 0xc0 (192)  // v37.i256 = add v28 192.i256;
-    DUP2
+    PUSH1 0xa0 (160)  // v35.i256 = add v28 160.i256;
+    DUP3
     ADD
+    MSTORE  // evm_mstore v35 v52;
     PUSH0  // evm_mstore v37 v52;
-    SWAP1
-    MSTORE
-    PUSH1 0xe0 (224)  // v39.i256 = add v28 224.i256;
-    DUP2
+    PUSH1 0xc0 (192)  // v37.i256 = add v28 192.i256;
+    DUP3
     ADD
+    MSTORE  // evm_mstore v37 v52;
     PUSH0  // evm_mstore v39 v52;
-    SWAP1
-    MSTORE
+    PUSH1 0xe0 (224)  // v39.i256 = add v28 224.i256;
+    DUP3
+    ADD
+    MSTORE  // evm_mstore v39 v52;
     PUSH1 0x80 (128)  // v53.i256 = add v2 v4;
     PUSH1 0x80 (128)
     MLOAD
@@ -229,11 +222,10 @@ rec:
 // func public %entry()
 entry:
   block0:
+    PUSH1 `pc + (5)`  // v2.i256 = call %rec v1;
     PUSH0  // v1.i256 = evm_calldata_load v0;
     CALLDATALOAD
-    PUSH1 `pc + (4)`  // v2.i256 = call %rec v1;
-    SWAP1
-    PUSH1 FuncRef(0)
+    PUSH1 FuncRef(0)  // v2.i256 = call %rec v1;
     JUMP
     JUMPDEST
     PUSH0  // evm_mstore v0 v2;

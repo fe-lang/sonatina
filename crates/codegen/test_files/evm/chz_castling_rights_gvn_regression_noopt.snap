@@ -1,14 +1,13 @@
 ---
 source: crates/codegen/tests/evm.rs
-assertion_line: 2835
 expression: "String::from_utf8(out).unwrap()"
 input_file: test_files/evm/chz_castling_rights_gvn_regression_noopt.sntn
 ---
 evm.config: stack_reach=16 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false
 
 object: Contract
-  section runtime: 3303 bytes
-  total: 3303 bytes
+  section runtime: 3272 bytes
+  total: 3272 bytes
 
 functions:
   mem: global_dyn_base=0xc40 arena_base=0xa0 scratch_peak_words=7 stable_chain_peak_words=86
@@ -94,7 +93,7 @@ functions:
     mem: scratch_words=1 stable_words=0 stable_mode=None entry_abs_words=79 abs_words_end=1
 
 evm:
-  case captured_rook_clears_castling_rights: calldata_len=0 success reason=Return gas_used=30754 gas_refunded=0 logs=0 output=call len=32 tx_gas=21000 runtime_gas=9754
+  case captured_rook_clears_castling_rights: calldata_len=0 success reason=Return gas_used=30619 gas_refunded=0 logs=0 output=call len=32 tx_gas=21000 runtime_gas=9619
 
 
 --------------- DEBUG ---------------
@@ -198,44 +197,39 @@ apply_rook:
     PUSH1 block2  // br v105 block2 block1;
     JUMPI
   block1:
-    PUSH1 0x20 (32)  // v26.i256 = add v0 v25;
-    DUP2
-    ADD
     PUSH1 0x3 (3)  // evm_mstore v26 v27;
-    SWAP1
-    MSTORE
+    PUSH1 0x20 (32)  // v26.i256 = add v0 v25;
+    DUP3
+    ADD
+    MSTORE  // evm_mstore v26 v27;
     PUSH0  // evm_mstore v0 v22;
     SWAP1
     MSTORE
     JUMP  // return;
   block2:
     JUMPDEST
+    PUSH1 `pc + (5)`  // v29.i256 = call %sq_file v28;
     PUSH2 0xa80 (2688)  // v28.i256 = evm_mload v12;
     MLOAD
-    PUSH1 `pc + (4)`  // v29.i256 = call %sq_file v28;
-    SWAP1
-    PUSH1 FuncRef(34)
+    PUSH1 FuncRef(34)  // v29.i256 = call %sq_file v28;
     JUMP
     JUMPDEST
+    PUSH1 `pc + (5)`  // v31.i256 = call %sq_rank v30;
     PUSH2 0xa80 (2688)  // v30.i256 = evm_mload v12;
     MLOAD
-    PUSH1 `pc + (4)`  // v31.i256 = call %sq_rank v30;
-    SWAP1
-    PUSH1 FuncRef(35)
+    PUSH1 FuncRef(35)  // v31.i256 = call %sq_rank v30;
     JUMP
     JUMPDEST
+    PUSH1 `pc + (5)`  // v33.i256 = call %sq_file v32;
     PUSH2 0xaa0 (2720)  // v32.i256 = evm_mload v13;
     MLOAD
-    PUSH1 `pc + (4)`  // v33.i256 = call %sq_file v32;
-    SWAP1
-    PUSH1 FuncRef(34)
+    PUSH1 FuncRef(34)  // v33.i256 = call %sq_file v32;
     JUMP
     JUMPDEST
+    PUSH1 `pc + (5)`  // v35.i256 = call %sq_rank v34;
     PUSH2 0xaa0 (2720)  // v34.i256 = evm_mload v13;
     MLOAD
-    PUSH1 `pc + (4)`  // v35.i256 = call %sq_rank v34;
-    SWAP1
-    PUSH1 FuncRef(35)
+    PUSH1 FuncRef(35)  // v35.i256 = call %sq_rank v34;
     JUMP
     JUMPDEST
     SWAP1  // v36.i256 = call %abs_diff v33 v29;
@@ -264,12 +258,11 @@ apply_rook:
     POP  // v43.i256 = add v0 v25;
     POP
     POP
-    PUSH1 0x20 (32)
-    DUP2
-    ADD
     PUSH1 0x3 (3)  // evm_mstore v43 v27;
-    SWAP1
-    MSTORE
+    PUSH1 0x20 (32)  // v43.i256 = add v0 v25;
+    DUP3
+    ADD
+    MSTORE  // evm_mstore v43 v27;
     PUSH0  // evm_mstore v0 v22;
     SWAP1
     MSTORE
@@ -290,12 +283,11 @@ apply_rook:
     PUSH1 block6
     JUMPI
   block5:
-    PUSH1 0x20 (32)  // v50.i256 = add v0 v25;
-    DUP2
-    ADD
     PUSH1 0x4 (4)  // evm_mstore v50 v51;
-    SWAP1
-    MSTORE
+    PUSH1 0x20 (32)  // v50.i256 = add v0 v25;
+    DUP3
+    ADD
+    MSTORE  // evm_mstore v50 v51;
     PUSH0  // evm_mstore v0 v22;
     SWAP1
     MSTORE
@@ -420,9 +412,8 @@ apply_rook:
     PUSH1 0x20 (32)  // v112.i256 = add v0 v25;
     DUP2
     ADD
-    PUSH1 0xe0 (224)  // evm_mcopy v112 v14 224.i256;
-    PUSH1 0xa0 (160)
-    SWAP1
+    PUSH1 0xa0 (160)  // evm_mcopy v112 v14 224.i256;
+    PUSH1 0xe0 (224)
     SWAP2
     MCOPY
     PUSH1 0x1 (1)  // evm_mstore v0 1.i256;
@@ -557,14 +548,13 @@ path_clear_file:
     MLOAD
     PUSH1 0xff (255)  // v73.i256 = and v72 v29;
     AND
+    PUSH1 0x1 (1)  // v61.i256 = lt v73 v14;
     PUSH1 0x1 (1)  // v74.i256 = sub v73 v14;
-    DUP2
+    DUP3
     SUB
     PUSH1 0xff (255)  // v82.i256 = and v74 v29;
     AND
-    PUSH1 0x1 (1)  // v61.i256 = lt v73 v14;
-    SWAP1
-    SWAP2
+    SWAP2  // v61.i256 = lt v73 v14;
     LT
     PUSH1 block24  // br v61 block38 block30;
     JUMPI
@@ -766,11 +756,10 @@ downcast_truncate__g0587:
     JUMPDEST
     PUSH1 0xa0 (160)  // evm_mstore v2 v0;
     MSTORE
+    PUSH1 `pc + (5)`  // v8.i256 = call %core__lib__num__impl_trait_u256_7874__to_word_23c1 v3;
     PUSH1 0xa0 (160)  // v3.i256 = evm_mload v2;
     MLOAD
-    PUSH1 `pc + (4)`  // v8.i256 = call %core__lib__num__impl_trait_u256_7874__to_word_23c1 v3;
-    SWAP1
-    PUSH1 FuncRef(36)
+    PUSH1 FuncRef(36)  // v8.i256 = call %core__lib__num__impl_trait_u256_7874__to_word_23c1 v3;
     JUMP
     JUMPDEST
     PUSH1 0xff (255)  // v12.i256 = and v8 v11;
@@ -872,35 +861,32 @@ decode_move:
     JUMPDEST
     PUSH2 0xa80 (2688)  // evm_mstore v1 v0;
     MSTORE
+    PUSH1 `pc + (7)`  // v6.i256 = call %downcast_truncate__gcd17 v5;
     PUSH2 0xa80 (2688)  // v2.i256 = evm_mload v1;
     MLOAD
     PUSH1 0x3f (63)  // v5.i256 = and v2 v4;
     AND
-    PUSH1 `pc + (4)`  // v6.i256 = call %downcast_truncate__gcd17 v5;
-    SWAP1
-    PUSH1 FuncRef(5)
+    PUSH1 FuncRef(5)  // v6.i256 = call %downcast_truncate__gcd17 v5;
     JUMP
     JUMPDEST
+    PUSH1 `pc + (9)`  // v13.i256 = call %downcast_truncate__gcd17 v11;
     PUSH2 0xa80 (2688)  // v8.i256 = evm_mload v1;
     MLOAD
     PUSH1 0x6 (6)  // v10.i256 = shr v9 v8;
     SHR
     PUSH1 0x3f (63)  // v11.i256 = and v10 v4;
     AND
-    PUSH1 `pc + (4)`  // v13.i256 = call %downcast_truncate__gcd17 v11;
-    SWAP1
-    PUSH1 FuncRef(5)
+    PUSH1 FuncRef(5)  // v13.i256 = call %downcast_truncate__gcd17 v11;
     JUMP
     JUMPDEST
+    PUSH1 `pc + (9)`  // v23.i256 = call %downcast_truncate__gcd17 v21;
     PUSH2 0xa80 (2688)  // v15.i256 = evm_mload v1;
     MLOAD
     PUSH1 0xc (12)  // v17.i256 = shr v16 v15;
     SHR
     PUSH1 0x7 (7)  // v21.i256 = and v17 v19;
     AND
-    PUSH1 `pc + (4)`  // v23.i256 = call %downcast_truncate__gcd17 v21;
-    SWAP1
-    PUSH1 FuncRef(5)
+    PUSH1 FuncRef(5)  // v23.i256 = call %downcast_truncate__gcd17 v21;
     JUMP
     JUMPDEST
     SWAP2  // evm_mstore v24 v6;
@@ -928,11 +914,10 @@ downcast_truncate__gcd17:
     JUMPDEST
     PUSH1 0xa0 (160)  // evm_mstore v2 v0;
     MSTORE
+    PUSH1 `pc + (5)`  // v8.i256 = call %impl_trait_u32__to_word v3;
     PUSH1 0xa0 (160)  // v3.i256 = evm_mload v2;
     MLOAD
-    PUSH1 `pc + (4)`  // v8.i256 = call %impl_trait_u32__to_word v3;
-    SWAP1
-    PUSH1 FuncRef(38)
+    PUSH1 FuncRef(38)  // v8.i256 = call %impl_trait_u32__to_word v3;
     JUMP
     JUMPDEST
     PUSH1 0xff (255)  // v12.i256 = and v8 v11;
@@ -1008,11 +993,10 @@ downcast_truncate__gaa7e:
     JUMPDEST
     PUSH1 0xa0 (160)  // evm_mstore v2 v0;
     MSTORE
+    PUSH1 `pc + (5)`  // v8.i256 = call %core__lib__num__impl_trait_u256_7874__to_word_7f21 v3;
     PUSH1 0xa0 (160)  // v3.i256 = evm_mload v2;
     MLOAD
-    PUSH1 `pc + (4)`  // v8.i256 = call %core__lib__num__impl_trait_u256_7874__to_word_7f21 v3;
-    SWAP1
-    PUSH1 FuncRef(37)
+    PUSH1 FuncRef(37)  // v8.i256 = call %core__lib__num__impl_trait_u256_7874__to_word_7f21 v3;
     JUMP
     JUMPDEST
     PUSH2 0xffff (65535)  // v12.i256 = and v8 v11;
@@ -1117,11 +1101,10 @@ is_black_piece:
     JUMPDEST
     PUSH1 0xa0 (160)  // evm_mstore v1 v0;
     MSTORE
+    PUSH1 0x8 (8)  // v5.i256 = lt v2 v4;
     PUSH1 0xa0 (160)  // v2.i256 = evm_mload v1;
     MLOAD
-    PUSH1 0x8 (8)  // v5.i256 = lt v2 v4;
-    SWAP1
-    LT
+    LT  // v5.i256 = lt v2 v4;
     ISZERO  // v6.i256 = is_zero v5;
     SWAP1  // return v6;
     JUMP
@@ -1136,11 +1119,10 @@ is_white_piece:
     MLOAD
     ISZERO  // v5.i256 = is_zero v2;
     ISZERO  // v6.i256 = is_zero v5;
+    PUSH1 0x8 (8)  // v10.i256 = lt v8 v9;
     PUSH1 0xa0 (160)  // v8.i256 = evm_mload v1;
     MLOAD
-    PUSH1 0x8 (8)  // v10.i256 = lt v8 v9;
-    SWAP1
-    LT
+    LT  // v10.i256 = lt v8 v9;
     AND  // v11.i256 = and v6 v10;
     SWAP1  // return v11;
     JUMP
@@ -1162,11 +1144,10 @@ main_root:
     PUSH2 0x1a0 (416)
     PUSH2 0x1e0 (480)
     MCOPY
+    PUSH1 `pc + (5)`  // v16.i256 = call %meta_castling_rights v15;
     PUSH2 0x200 (512)  // v15.i256 = evm_mload 512.i256;
     MLOAD
-    PUSH1 `pc + (4)`  // v16.i256 = call %meta_castling_rights v15;
-    SWAP1
-    PUSH1 FuncRef(15)
+    PUSH1 FuncRef(15)  // v16.i256 = call %meta_castling_rights v15;
     JUMP
     JUMPDEST
     PUSH0  // evm_mstore 0.i256 v16;
@@ -1181,15 +1162,14 @@ meta_castling_rights:
     JUMPDEST
     PUSH1 0xa0 (160)  // evm_mstore v1 v0;
     MSTORE
+    PUSH1 `pc + (9)`  // v9.i256 = call %downcast_truncate__g0587 v8;
     PUSH1 0xa0 (160)  // v2.i256 = evm_mload v1;
     MLOAD
     PUSH1 0x1 (1)  // v6.i256 = shr v4 v2;
     SHR
     PUSH1 0xf (15)  // v8.i256 = and v6 v7;
     AND
-    PUSH1 `pc + (4)`  // v9.i256 = call %downcast_truncate__g0587 v8;
-    SWAP1
-    PUSH1 FuncRef(4)
+    PUSH1 FuncRef(4)  // v9.i256 = call %downcast_truncate__g0587 v8;
     JUMP
     JUMPDEST
     SWAP1  // return v9;
@@ -1288,9 +1268,8 @@ validate_rook_capture:
     MLOAD
     PUSH1 0xe0 (224)  // v145.i256 = evm_mload v198;
     MLOAD
-    DUP4  // v146.i256 = call %meta_side_to_move_is_white v80;
-    PUSH1 `pc + (4)`
-    SWAP1
+    PUSH1 `pc + (4)`  // v146.i256 = call %meta_side_to_move_is_white v80;
+    DUP5
     PUSH1 FuncRef(26)
     JUMP
     JUMPDEST
@@ -1328,9 +1307,8 @@ validate_rook_capture:
     PUSH1 block4
     JUMPI
   block3:
-    DUP1  // v151.i256 = call %is_white_piece v147;
-    PUSH1 `pc + (4)`
-    SWAP1
+    PUSH1 `pc + (4)`  // v151.i256 = call %is_white_piece v147;
+    DUP2
     PUSH1 FuncRef(13)
     JUMP
     JUMPDEST
@@ -1366,9 +1344,8 @@ validate_rook_capture:
     JUMP
   block4:
     JUMPDEST
-    DUP1  // v155.i256 = call %is_black_piece v147;
-    PUSH1 `pc + (4)`
-    SWAP1
+    PUSH1 `pc + (4)`  // v155.i256 = call %is_black_piece v147;
+    DUP2
     PUSH1 FuncRef(11)
     JUMP
     JUMPDEST
@@ -1421,9 +1398,8 @@ validate_rook_capture:
     PUSH1 block15
     JUMPI
   block14:
-    DUP2  // v162.i256 = call %is_white_piece v159;
-    PUSH1 `pc + (4)`
-    SWAP1
+    PUSH1 `pc + (4)`  // v162.i256 = call %is_white_piece v159;
+    DUP3
     PUSH1 FuncRef(13)
     JUMP
     JUMPDEST
@@ -1450,9 +1426,8 @@ validate_rook_capture:
     JUMP
   block15:
     JUMPDEST
-    DUP2  // v167.i256 = call %is_black_piece v159;
-    PUSH1 `pc + (4)`
-    SWAP1
+    PUSH1 `pc + (4)`  // v167.i256 = call %is_black_piece v159;
+    DUP3
     PUSH1 FuncRef(11)
     JUMP
     JUMPDEST
@@ -1479,9 +1454,8 @@ validate_rook_capture:
     JUMP
   block18:
     JUMPDEST
-    DUP2  // v170.i256 = call %piece_kind v159;
-    PUSH1 `pc + (4)`
-    SWAP1
+    PUSH1 `pc + (4)`  // v170.i256 = call %piece_kind v159;
+    DUP3
     PUSH1 FuncRef(29)
     JUMP
     JUMPDEST
@@ -1778,9 +1752,8 @@ validate_rook_capture:
     MLOAD
     PUSH2 0x160 (352)  // v219.i256 = evm_mload 352.i256;
     MLOAD
-    DUP13  // v220.i256 = call %meta_castling_rights v80;
-    PUSH1 `pc + (4)`
-    SWAP1
+    PUSH1 `pc + (4)`  // v220.i256 = call %meta_castling_rights v80;
+    DUP14
     PUSH1 FuncRef(15)
     JUMP
     JUMPDEST
@@ -1843,9 +1816,8 @@ validate_rook_capture:
     PUSH1 block82
     JUMPI
   block39:
-    DUP7  // v238.i256 = call %piece_kind v159;
-    PUSH1 `pc + (4)`
-    SWAP1
+    PUSH1 `pc + (4)`  // v238.i256 = call %piece_kind v159;
+    DUP8
     PUSH1 FuncRef(29)
     JUMP
     JUMPDEST
@@ -2092,9 +2064,8 @@ validate_rook_capture:
     SWAP4
   block50:
     JUMPDEST
-    DUP6  // v270.i256 = call %meta_halfmove_clock v80;
-    PUSH1 `pc + (4)`
-    SWAP1
+    PUSH1 `pc + (4)`  // v270.i256 = call %meta_halfmove_clock v80;
+    DUP7
     PUSH1 FuncRef(18)
     JUMP
     JUMPDEST
@@ -2285,11 +2256,10 @@ meta_custom:
     MSTORE
     PUSH2 0xb20 (2848)  // evm_mstore v13 v6;
     MSTORE
+    PUSH0  // v24.i256 = call %meta_set_side_to_move v23 v22;
     PUSH1 0xa0 (160)  // v22.i256 = evm_mload v7;
     MLOAD
-    PUSH0  // v24.i256 = call %meta_set_side_to_move v23 v22;
-    SWAP1
-    PUSH1 `pc + (4)`
+    PUSH1 `pc + (4)`  // v24.i256 = call %meta_set_side_to_move v23 v22;
     SWAP2
     PUSH1 FuncRef(24)
     JUMP
@@ -2542,15 +2512,14 @@ meta_fullmove_number:
     JUMPDEST
     PUSH1 0xa0 (160)  // evm_mstore v1 v0;
     MSTORE
+    PUSH1 `pc + (9)`  // v9.i256 = call %downcast_truncate__gaa7e v8;
     PUSH1 0xa0 (160)  // v2.i256 = evm_mload v1;
     MLOAD
     PUSH1 0x11 (17)  // v6.i256 = shr v4 v2;
     SHR
     PUSH2 0xffff (65535)  // v8.i256 = and v6 v7;
     AND
-    PUSH1 `pc + (4)`  // v9.i256 = call %downcast_truncate__gaa7e v8;
-    SWAP1
-    PUSH1 FuncRef(6)
+    PUSH1 FuncRef(6)  // v9.i256 = call %downcast_truncate__gaa7e v8;
     JUMP
     JUMPDEST
     SWAP1  // return v9;
@@ -2562,15 +2531,14 @@ meta_halfmove_clock:
     JUMPDEST
     PUSH1 0xa0 (160)  // evm_mstore v1 v0;
     MSTORE
+    PUSH1 `pc + (9)`  // v9.i256 = call %downcast_truncate__gaa7e v8;
     PUSH1 0xa0 (160)  // v2.i256 = evm_mload v1;
     MLOAD
     PUSH1 0x9 (9)  // v6.i256 = shr v4 v2;
     SHR
     PUSH1 0xff (255)  // v8.i256 = and v6 v7;
     AND
-    PUSH1 `pc + (4)`  // v9.i256 = call %downcast_truncate__gaa7e v8;
-    SWAP1
-    PUSH1 FuncRef(6)
+    PUSH1 FuncRef(6)  // v9.i256 = call %downcast_truncate__gaa7e v8;
     JUMP
     JUMPDEST
     SWAP1  // return v9;

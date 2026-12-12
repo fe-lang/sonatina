@@ -6,8 +6,8 @@ input_file: test_files/evm/spilled_phi_shares_source_word.sntn
 evm.config: stack_reach=4 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false
 
 object: Contract
-  section runtime: 409 bytes
-  total: 409 bytes
+  section runtime: 408 bytes
+  total: 408 bytes
 
 functions:
   mem: global_dyn_base=0x2e0 arena_base=0x40 scratch_peak_words=0 stable_chain_peak_words=21
@@ -17,9 +17,9 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
 
 evm:
-  case zero: calldata_len=32 success reason=Return gas_used=21718 gas_refunded=0 logs=0 output=call len=32 tx_gas=21128 runtime_gas=590
-  case one: calldata_len=32 success reason=Return gas_used=22030 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=890
-  case three: calldata_len=32 success reason=Return gas_used=22630 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=1490
+  case zero: calldata_len=32 success reason=Return gas_used=21715 gas_refunded=0 logs=0 output=call len=32 tx_gas=21128 runtime_gas=587
+  case one: calldata_len=32 success reason=Return gas_used=22027 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=887
+  case three: calldata_len=32 success reason=Return gas_used=22627 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=1487
 
 
 --------------- DEBUG ---------------
@@ -290,11 +290,10 @@ rotate:
 // func public %entry()
 entry:
   block0:
+    PUSH1 `pc + (5)`  // v2.i256 = call %rotate v1;
     PUSH0  // v1.i256 = evm_calldata_load v0;
     CALLDATALOAD
-    PUSH1 `pc + (4)`  // v2.i256 = call %rotate v1;
-    SWAP1
-    PUSH1 FuncRef(0)
+    PUSH1 FuncRef(0)  // v2.i256 = call %rotate v1;
     JUMP
     JUMPDEST
     PUSH0  // evm_mstore v0 v2;

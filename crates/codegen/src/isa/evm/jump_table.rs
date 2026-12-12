@@ -184,9 +184,10 @@ fn is_push_u8(vcode: &VCode<OpCode>, inst: VCodeInst, expected: u8) -> bool {
 }
 
 /// Compresses local forward `Abs16` `PUSH32` jump-table dispatches into 1-byte
-/// PC-relative `Rel8` dispatches (`PUSH32; SWAP1; BYTE; PC; ADD; JUMP`, 22 gas
-/// vs 29 gas, 38 bytes vs 42 bytes) whenever every target block is provably
-/// within `[pc_of_PC, pc_of_PC + 255]` under conservative worst-case sizing.
+/// PC-relative `Rel8` dispatches (`PUSH32; ...; BYTE; PC; ADD; JUMP`, 19 gas
+/// vs 29 gas, 37 bytes vs 42 bytes after post-compression `SWAP1` hoisting)
+/// whenever every target block is provably within `[pc_of_PC, pc_of_PC + 255]`
+/// under conservative worst-case sizing.
 pub(crate) fn compress_rel8_jump_tables(
     vcode: &mut VCode<OpCode>,
     block_order: &[BlockId],

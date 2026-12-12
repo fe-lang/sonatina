@@ -6,8 +6,8 @@ input_file: test_files/evm/dyn_frame_entry_block_loop.sntn
 evm.config: stack_reach=4 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false
 
 object: Contract
-  section runtime: 220 bytes
-  total: 220 bytes
+  section runtime: 213 bytes
+  total: 213 bytes
 
 functions:
   mem: global_dyn_base=0xc0 arena_base=0xa0 scratch_peak_words=0 stable_chain_peak_words=1
@@ -19,7 +19,7 @@ functions:
     mem: scratch_words=0 stable_words=1 stable_mode=StableAbs(base=0xa0) entry_abs_words=0 abs_words_end=1
 
 evm:
-  case one_level: calldata_len=192 success reason=Return gas_used=23590 gas_refunded=0 logs=0 output=call len=32 tx_gas=21840 runtime_gas=1750
+  case one_level: calldata_len=192 success reason=Return gas_used=23515 gas_refunded=0 logs=0 output=call len=32 tx_gas=21840 runtime_gas=1675
 
 
 --------------- DEBUG ---------------
@@ -74,6 +74,7 @@ rec:
     POP
   block0:
     JUMPDEST
+    PUSH1 0x3 (3)  // v5.i256 = lt v4 v30;
     PUSH1 0x80 (128)  // v2.i256 = evm_mload v0;
     PUSH1 0x80 (128)
     MLOAD
@@ -89,9 +90,7 @@ rec:
     SUB
     MLOAD
     MSTORE
-    PUSH1 0x3 (3)  // v5.i256 = lt v4 v30;
-    SWAP1
-    LT
+    LT  // v5.i256 = lt v4 v30;
     PUSH1 block0  // br v5 block5 block1;
     JUMPI
   block1:
@@ -102,11 +101,10 @@ rec:
     SUB
     MLOAD
     MSTORE
+    PUSH1 `pc + (5)`  // v7.i256 = call %id v32;
     PUSH1 0x20 (32)  // v32.i256 = evm_calldata_load v6;
     CALLDATALOAD
-    PUSH1 `pc + (4)`  // v7.i256 = call %id v32;
-    SWAP1
-    PUSH1 FuncRef(1)
+    PUSH1 FuncRef(1)  // v7.i256 = call %id v32;
     JUMP
     JUMPDEST
     DUP1
@@ -115,32 +113,28 @@ rec:
     MLOAD
     SUB
     MSTORE
+    PUSH1 `pc + (5)`  // v34.i256 = call %id v8;
     PUSH1 0x40 (64)  // v8.i256 = evm_calldata_load v33;
     CALLDATALOAD
-    PUSH1 `pc + (4)`  // v34.i256 = call %id v8;
-    SWAP1
-    PUSH1 FuncRef(1)
+    PUSH1 FuncRef(1)  // v34.i256 = call %id v8;
     JUMP
     JUMPDEST
+    PUSH1 `pc + (5)`  // v11.i256 = call %id v10;
     PUSH1 0x60 (96)  // v10.i256 = evm_calldata_load v9;
     CALLDATALOAD
-    PUSH1 `pc + (4)`  // v11.i256 = call %id v10;
-    SWAP1
-    PUSH1 FuncRef(1)
+    PUSH1 FuncRef(1)  // v11.i256 = call %id v10;
     JUMP
     JUMPDEST
+    PUSH1 `pc + (5)`  // v14.i256 = call %id v13;
     PUSH1 0x80 (128)  // v13.i256 = evm_calldata_load v12;
     CALLDATALOAD
-    PUSH1 `pc + (4)`  // v14.i256 = call %id v13;
-    SWAP1
-    PUSH1 FuncRef(1)
+    PUSH1 FuncRef(1)  // v14.i256 = call %id v13;
     JUMP
     JUMPDEST
+    PUSH1 `pc + (5)`  // v17.i256 = call %id v16;
     PUSH1 0xa0 (160)  // v16.i256 = evm_calldata_load v15;
     CALLDATALOAD
-    PUSH1 `pc + (4)`  // v17.i256 = call %id v16;
-    SWAP1
-    PUSH1 FuncRef(1)
+    PUSH1 FuncRef(1)  // v17.i256 = call %id v16;
     JUMP
     JUMPDEST
     PUSH1 0x60 (96)  // v36.i256 = is_zero v1;
@@ -225,14 +219,13 @@ id:
 // func public %entry()
 entry:
   block0:
+    PUSH1 0xa0 (160)  // v3.i256 = call %rec v2 v1;
     PUSH0  // v1.i256 = evm_calldata_load v0;
     CALLDATALOAD
     PUSH0  // evm_mstore v2 v0;
     PUSH1 0xa0 (160)
     MSTORE
-    PUSH1 0xa0 (160)  // v3.i256 = call %rec v2 v1;
-    SWAP1
-    PUSH1 `pc + (4)`
+    PUSH1 `pc + (4)`  // v3.i256 = call %rec v2 v1;
     SWAP2
     PUSH1 FuncRef(0)
     JUMP

@@ -1,14 +1,13 @@
 ---
 source: crates/codegen/tests/evm.rs
-assertion_line: 1937
 expression: "String::from_utf8(out).unwrap()"
 input_file: test_files/evm/dyn_frame_sp_shift_bug.sntn
 ---
 evm.config: stack_reach=16 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false
 
 object: Contract
-  section runtime: 107 bytes
-  total: 107 bytes
+  section runtime: 105 bytes
+  total: 105 bytes
 
 functions:
   mem: global_dyn_base=0xc0 arena_base=0xa0 scratch_peak_words=1 stable_chain_peak_words=0
@@ -18,7 +17,7 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=1 abs_words_end=0
 
 evm:
-  case ok: calldata_len=0 success reason=Return gas_used=21392 gas_refunded=0 logs=0 output=call len=32 tx_gas=21000 runtime_gas=392
+  case ok: calldata_len=0 success reason=Return gas_used=21386 gas_refunded=0 logs=0 output=call len=32 tx_gas=21000 runtime_gas=386
 
 
 --------------- DEBUG ---------------
@@ -72,9 +71,8 @@ f:
     PUSH2 0x3e7 (999)  // evm_mstore v6 v7;
     PUSH1 0xa0 (160)
     MSTORE
-    PUSH0  // v9.i256 = call %f 0.i256;
-    PUSH1 `pc + (4)`
-    SWAP1
+    PUSH1 `pc + (4)`  // v9.i256 = call %f 0.i256;
+    PUSH0
     PUSH1 FuncRef(0)
     JUMP
     JUMPDEST
@@ -106,9 +104,8 @@ f:
 // func public %entry()
 entry:
   block0:
-    PUSH1 0x1 (1)  // v1.i256 = call %f v0;
-    PUSH1 `pc + (4)`
-    SWAP1
+    PUSH1 `pc + (4)`  // v1.i256 = call %f v0;
+    PUSH1 0x1 (1)
     PUSH1 FuncRef(0)
     JUMP
     JUMPDEST

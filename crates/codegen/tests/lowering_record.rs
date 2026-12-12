@@ -1028,7 +1028,7 @@ fn lowering_record_gives_each_malloc_rule() {
         ("fe_wide_abi32_sum.sntn", "terminal"),
         ("malloc_transient_symbolic_size_fixed_base.sntn", "program"),
         (
-            "free_ptr_restore_skips_raw_allocator.sntn",
+            "fresh_entry_heap_base_after_free_ptr_moving_calls.sntn",
             "private static",
         ),
         (

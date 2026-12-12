@@ -6,8 +6,8 @@ input_file: test_files/evm/i1_compare_zext_no_mask.sntn
 evm.config: stack_reach=16 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false
 
 object: Contract
-  section runtime: 21 bytes
-  total: 21 bytes
+  section runtime: 20 bytes
+  total: 20 bytes
 
 functions:
   mem: global_dyn_base=0x0 arena_base=0x0 scratch_peak_words=0 stable_chain_peak_words=0
@@ -17,7 +17,7 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
 
 evm:
-  case ok: calldata_len=32 success reason=Return gas_used=21194 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=54
+  case ok: calldata_len=32 success reason=Return gas_used=21191 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=51
 
 
 --------------- DEBUG ---------------
@@ -26,11 +26,10 @@ evm:
 main:
   block0:
     JUMPDEST
+    PUSH1 0x5 (5)  // v3.i256 = lt v1 v2;
     PUSH0  // v1.i256 = evm_calldata_load v0;
     CALLDATALOAD
-    PUSH1 0x5 (5)  // v3.i256 = lt v1 v2;
-    SWAP1
-    LT
+    LT  // v3.i256 = lt v1 v2;
     SWAP1  // return v3;
     JUMP
 

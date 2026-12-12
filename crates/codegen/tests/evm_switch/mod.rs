@@ -556,11 +556,10 @@ fn switch_lowering_dense_jump_tables_revm() {
          object @Contract { section runtime { entry %entry; } }\n",
     );
     let bytes = compile_switch(&bounded, SwitchLoweringStrategy::Auto, OptLevel::O2);
-    // Verify Rel8 sequence `SWAP1(0x90) BYTE(0x1a) PC(0x58) ADD(0x01) JUMP(0x56)`.
+    // Verify Rel8 sequence `BYTE(0x1a) PC(0x58) ADD(0x01) JUMP(0x56)` (the
+    // `SWAP1` before `BYTE` may be eliminated by hoisting `PUSH32` past the index).
     assert!(
-        bytes
-            .windows(5)
-            .any(|w| w == [0x90, 0x1a, 0x58, 0x01, 0x56]),
+        bytes.windows(4).any(|w| w == [0x1a, 0x58, 0x01, 0x56]),
         "bounded 16-case switch should lower to Rel8 jump table"
     );
     let mut harness = EvmHarness::from_runtime(&bytes);
@@ -600,12 +599,8 @@ fn switch_lowering_dense_jump_tables_revm() {
     );
     let ubytes = compile_switch(&unbounded, SwitchLoweringStrategy::Auto, OptLevel::O2);
     assert!(
-        ubytes
-            .windows(5)
-            .any(|w| w == [0x90, 0x1a, 0x58, 0x01, 0x56])
-            || ubytes
-                .windows(5)
-                .any(|w| w == [0x90, 0x1b, 0x60, 0xf0, 0x1c]),
+        ubytes.windows(4).any(|w| w == [0x1a, 0x58, 0x01, 0x56])
+            || ubytes.windows(4).any(|w| w == [0x1b, 0x60, 0xf0, 0x1c]),
         "unbounded 10-case switch should lower to a jump table"
     );
     let mut uharness = EvmHarness::from_runtime(&ubytes);
@@ -666,9 +661,7 @@ fn switch_lowering_dense_jump_tables_revm() {
     chain.push_str("}\nobject @Contract { section runtime { entry %entry; } }\n");
     let cbytes = compile_switch(&chain, SwitchLoweringStrategy::Auto, OptLevel::O2);
     assert!(
-        cbytes
-            .windows(5)
-            .any(|w| w == [0x90, 0x1a, 0x58, 0x01, 0x56]),
+        cbytes.windows(4).any(|w| w == [0x1a, 0x58, 0x01, 0x56]),
         "if/else chain should form dense switch and lower to Rel8 jump table"
     );
     let mut charness = EvmHarness::from_runtime(&cbytes);

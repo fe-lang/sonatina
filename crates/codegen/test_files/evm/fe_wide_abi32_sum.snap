@@ -6,9 +6,9 @@ input_file: test_files/evm/fe_wide_abi32_sum.sntn
 evm.config: stack_reach=16 vcode=false bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false opt=2
 
 object: Contract
-  section init: 496 bytes
-  section runtime: 476 bytes
-  total: 972 bytes
+  section init: 493 bytes
+  section runtime: 473 bytes
+  total: 966 bytes
 
 functions:
   mem: global_dyn_base=0x0 arena_base=0x0 scratch_peak_words=0 stable_chain_peak_words=0
@@ -18,10 +18,10 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
 
 evm:
-  deploy: success reason=Return gas_used=156284 gas_refunded=0 logs=0 output=create len=476 addr=0xbd770416a3345f91e4b34576cb804a576fa48eb1
-  case sum: calldata_len=1028 success reason=Return gas_used=26729 gas_refunded=0 logs=0 output=call len=32 tx_gas=25544 runtime_gas=1185
-  case maximum_sum: calldata_len=1028 success reason=Return gas_used=26729 gas_refunded=0 logs=0 output=call len=32 tx_gas=25544 runtime_gas=1185
-  case overflow: calldata_len=1028 revert gas_used=25743 output_len=36 tx_gas=25556 runtime_gas=187
-  case truncated: calldata_len=36 revert gas_used=21321 output_len=0 tx_gas=21204 runtime_gas=117
-  case unknown_selector: calldata_len=4 revert gas_used=21137 output_len=0 tx_gas=21064 runtime_gas=73
-  case short_calldata: calldata_len=1 revert gas_used=21045 output_len=0 tx_gas=21016 runtime_gas=29
+  deploy: success reason=Return gas_used=155636 gas_refunded=0 logs=0 output=create len=473 addr=0xbd770416a3345f91e4b34576cb804a576fa48eb1
+  case sum: calldata_len=1028 success reason=Return gas_used=26720 gas_refunded=0 logs=0 output=call len=32 tx_gas=25544 runtime_gas=1176
+  case maximum_sum: calldata_len=1028 success reason=Return gas_used=26720 gas_refunded=0 logs=0 output=call len=32 tx_gas=25544 runtime_gas=1176
+  case overflow: calldata_len=1028 revert gas_used=25734 output_len=36 tx_gas=25556 runtime_gas=178
+  case truncated: calldata_len=36 revert gas_used=21312 output_len=0 tx_gas=21204 runtime_gas=108
+  case unknown_selector: calldata_len=4 revert gas_used=21134 output_len=0 tx_gas=21064 runtime_gas=70
+  case short_calldata: calldata_len=1 revert gas_used=21042 output_len=0 tx_gas=21016 runtime_gas=26

@@ -6,8 +6,8 @@ input_file: test_files/evm/mixed_frame_recursion_reach4.sntn
 evm.config: stack_reach=4 vcode=false bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false
 
 object: Contract
-  section runtime: 110 bytes
-  total: 110 bytes
+  section runtime: 107 bytes
+  total: 107 bytes
 
 functions:
   mem: global_dyn_base=0x60 arena_base=0x40 scratch_peak_words=1 stable_chain_peak_words=0
@@ -21,4 +21,4 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=1 abs_words_end=0
 
 evm:
-  case ok: calldata_len=8 success reason=Return gas_used=21549 gas_refunded=0 logs=0 output=call len=32 tx_gas=21056 runtime_gas=493
+  case ok: calldata_len=8 success reason=Return gas_used=21537 gas_refunded=0 logs=0 output=call len=32 tx_gas=21056 runtime_gas=481

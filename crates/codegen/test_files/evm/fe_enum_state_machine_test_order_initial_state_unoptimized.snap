@@ -6,13 +6,13 @@ input_file: test_files/evm/fe_enum_state_machine_test_order_initial_state_unopti
 evm.config: stack_reach=16 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false opt=2
 
 object: Contract
-  section runtime: 731 bytes
-  total: 731 bytes
+  section runtime: 722 bytes
+  total: 722 bytes
 
 object: Order
-  section init: 457 bytes
-  section runtime: 443 bytes
-  total: 900 bytes
+  section init: 454 bytes
+  section runtime: 440 bytes
+  total: 894 bytes
 
 functions:
   mem: global_dyn_base=0x100 arena_base=0xa0 scratch_peak_words=0 stable_chain_peak_words=3
@@ -28,7 +28,7 @@ functions:
     mem: scratch_words=0 stable_words=3 stable_mode=StableAbs(base=0xa0) entry_abs_words=0 abs_words_end=3
 
 evm:
-  case ok: calldata_len=0 success reason=Return gas_used=166247 gas_refunded=0 logs=0 output=call len=32 tx_gas=21000 runtime_gas=145247
+  case ok: calldata_len=0 success reason=Return gas_used=165608 gas_refunded=0 logs=0 output=call len=32 tx_gas=21000 runtime_gas=144608
 
 
 --------------- DEBUG ---------------
@@ -54,10 +54,9 @@ __Order_init:
 // func private %__Order_runtime()
 __Order_runtime:
   block0:
-    CALLDATASIZE  // v15.i256 = evm_calldata_size;
     PUSH1 0x4 (4)  // v7.i256 = lt v15 v17;
-    SWAP1
-    LT
+    CALLDATASIZE  // v15.i256 = evm_calldata_size;
+    LT  // v7.i256 = lt v15 v17;
     PUSH1 __evm_shared_tail_0  // br v7 block1 block2;
     JUMPI
   block2:
@@ -354,12 +353,11 @@ return_value__Evm_hef0af3106e109414_Sol_hfd482bb803ad8c5f_u256__c4b26908c66ef75f
     MLOAD
     PUSH1 0xe0 (224)  // v12.i256 = evm_mload 224.i256;
     MLOAD
-    DUP2  // v13.i256 = sub v12 v19;
-    DUP2
+    DUP2  // v14.i256 = lt v12 v19;
+    DUP3  // v13.i256 = sub v12 v19;
+    DUP3
     SUB
-    DUP3  // v14.i256 = lt v12 v19;
-    SWAP1
-    SWAP2
+    SWAP2  // v14.i256 = lt v12 v19;
     LT
     PUSH1 __evm_shared_tail_0  // br v14 block3 block4;
     JUMPI
@@ -401,12 +399,11 @@ solencoder_h1b9228b90dad6928_abiencoder_hffd58d20d4321024_reserve_head:
     DUP1  // evm_mstore v0 v13;
     DUP3
     MSTORE
+    DUP1  // evm_mstore v16 v13;
     PUSH1 0x20 (32)  // v16.i256 = add v0 32.i256;
-    DUP3
+    DUP4
     ADD
-    DUP2  // evm_mstore v16 v13;
-    SWAP1
-    MSTORE
+    MSTORE  // evm_mstore v16 v13;
     SWAP2  // v24.i256 = add v13 v1;
     DUP3
     ADD
@@ -458,12 +455,11 @@ entry:
     SWAP2
     DUP3
     CODECOPY
-    DUP2  // v8.i256 = add v7 v0;
-    DUP2
+    DUP1  // v9.i256 = lt v8 v7;
+    DUP3  // v8.i256 = add v7 v0;
+    DUP3
     ADD
-    DUP2  // v9.i256 = lt v8 v7;
-    SWAP1
-    LT
+    LT  // v9.i256 = lt v8 v7;
     PUSH1 __evm_shared_tail_0  // br v9 block2 block3;
     JUMPI
   block3:
@@ -527,12 +523,11 @@ entry:
     MLOAD
     PUSH1 0xe0 (224)  // v26.i256 = evm_mload 224.i256;
     MLOAD
-    DUP2  // v27.i256 = sub v26 v25;
-    DUP2
+    DUP2  // v28.i256 = lt v26 v25;
+    DUP3  // v27.i256 = sub v26 v25;
+    DUP3
     SUB
-    DUP3  // v28.i256 = lt v26 v25;
-    SWAP1
-    SWAP2
+    SWAP2  // v28.i256 = lt v26 v25;
     LT
     PUSH1 __evm_shared_tail_0  // br v28 block7 block8;
     JUMPI
@@ -609,12 +604,11 @@ entry:
     MLOAD
     PUSH1 0xe0 (224)  // v46.i256 = evm_mload 224.i256;
     MLOAD
-    DUP2  // v47.i256 = sub v46 v45;
-    DUP2
+    DUP2  // v48.i256 = lt v46 v45;
+    DUP3  // v47.i256 = sub v46 v45;
+    DUP3
     SUB
-    DUP3  // v48.i256 = lt v46 v45;
-    SWAP1
-    SWAP2
+    SWAP2  // v48.i256 = lt v46 v45;
     LT
     PUSH1 __evm_shared_tail_0  // br v48 block17 block18;
     JUMPI

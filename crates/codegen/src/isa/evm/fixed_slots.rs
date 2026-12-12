@@ -25,6 +25,8 @@ use super::{
     emit::immediate_u32,
     machine::module::FuncMachineMap,
     memory_plan::{FuncPreAnalysis, WORD_BYTES},
+    ptr_escape::PtrEscapeSummaries,
+    ptr_provenance::{ProvenanceInfo, compute_provenance_with_non_ptr_args},
 };
 
 // The fixed spill slots are memory `[0, 64)`, which the IR may also use. A value
@@ -76,6 +78,8 @@ pub(crate) fn allocation_addresses(
     entry: FuncRef,
     includes: &[FuncRef],
     analyses: &FxHashMap<FuncRef, FuncPreAnalysis>,
+    isa: &sonatina_ir::isa::evm::Evm,
+    ptr_escape: &PtrEscapeSummaries,
 ) -> FxHashMap<FuncRef, BitSet<ValueId>> {
     let mut calls: Vec<(FuncRef, FuncRef, SmallVec<[ValueId; 8]>)> = Vec::new();
     let mut unseen_callers: FxHashSet<FuncRef> =
@@ -92,6 +96,53 @@ pub(crate) fn allocation_addresses(
         });
     }
 
+    // Greatest fixed point: an argument of a private callee carries no linear-memory
+    // allocation pointer until a call passes a value that may hold one.
+    let mut arg_non_ptr: FxHashMap<FuncRef, Vec<bool>> = calls
+        .iter()
+        .filter(|(_, callee, _)| !unseen_callers.contains(callee))
+        .map(|(_, callee, args)| (*callee, vec![true; args.len()]))
+        .collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (caller, callee, args) in &calls {
+            for (arg, &value) in args.iter().enumerate() {
+                if arg_non_ptr.get(callee).is_some_and(|args| args[arg]) {
+                    let value_is_non_ptr = analyses[caller].prov.value[value].is_non_pointer(|a| {
+                        arg_non_ptr
+                            .get(caller)
+                            .is_some_and(|caller_args| caller_args[a as usize])
+                    });
+                    if !value_is_non_ptr {
+                        arg_non_ptr.get_mut(callee).expect("checked above")[arg] = false;
+                        changed = true;
+                    }
+                }
+            }
+        }
+    }
+
+    // Recompute intraprocedural provenance for private callees that have proven
+    // non-pointer arguments so pointer arithmetic like `work + offset(index_arg)`
+    // does not inherit a bogus pointer base from `index_arg`.
+    let mut refined_prov: FxHashMap<FuncRef, ProvenanceInfo> = FxHashMap::default();
+    for (&func, non_ptr) in &arg_non_ptr {
+        if non_ptr.iter().any(|&flag| flag) {
+            let prov = module.func_store.view(func, |function| {
+                compute_provenance_with_non_ptr_args(
+                    function,
+                    &module.ctx,
+                    isa,
+                    ptr_escape,
+                    Some(non_ptr),
+                )
+            });
+            refined_prov.insert(func, prov);
+        }
+    }
+    let prov_of = |func: FuncRef| refined_prov.get(&func).unwrap_or(&analyses[&func].prov);
+
     // Greatest fixed point: an argument names an allocation until a call passes
     // something else, or the null pointer, which the callee may convert to the
     // integer 0.
@@ -102,7 +153,7 @@ pub(crate) fn allocation_addresses(
         .collect();
     let names_allocation =
         |arg_allocations: &FxHashMap<FuncRef, Vec<bool>>, func: FuncRef, value: ValueId| {
-            analyses[&func].prov.value[value].names_allocation(|arg| {
+            prov_of(func).value[value].names_allocation(|arg| {
                 arg_allocations
                     .get(&func)
                     .is_some_and(|args| args[arg as usize])
@@ -115,7 +166,7 @@ pub(crate) fn allocation_addresses(
             for (arg, &value) in args.iter().enumerate() {
                 if arg_allocations.get(callee).is_some_and(|args| args[arg])
                     && (!names_allocation(&arg_allocations, *caller, value)
-                        || analyses[caller].prov.value[value].may_be_null())
+                        || prov_of(*caller).value[value].may_be_null())
                 {
                     arg_allocations.get_mut(callee).expect("checked above")[arg] = false;
                     changed = true;

@@ -148,13 +148,6 @@ pub(crate) fn immediate_materialization_cost_i256_for_runs(
     immediate_materialization_plan_i256_for_runs(value, runs).cost()
 }
 
-pub(crate) fn immediate_materialization_code_len_for_runs(
-    imm: Immediate,
-    runs: RunsTarget,
-) -> usize {
-    immediate_materialization_plan_for_runs(imm, runs).byte_len()
-}
-
 fn immediate_materialization_plan_i256_for_runs(
     value: I256,
     runs: RunsTarget,
