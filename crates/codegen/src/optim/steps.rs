@@ -172,12 +172,24 @@ impl StepRecorder {
         recorder: Option<&mut Self>,
         module: &Module,
         funcs: &[FuncRef],
-        (kind, step): (MachinePassKind, StepKind),
+        kind: (MachinePassKind, StepKind),
         run: impl Fn(&mut Function),
+    ) {
+        Self::run_pass_with_ref(recorder, module, funcs, kind, |_, function| run(function));
+    }
+
+    pub(crate) fn run_pass_with_ref(
+        recorder: Option<&mut Self>,
+        module: &Module,
+        funcs: &[FuncRef],
+        (kind, step): (MachinePassKind, StepKind),
+        run: impl Fn(FuncRef, &mut Function),
     ) {
         let Some(recorder) = recorder else {
             for &func in funcs {
-                module.func_store.modify(func, &run);
+                module
+                    .func_store
+                    .modify(func, |function| run(func, function));
             }
             return;
         };
@@ -185,8 +197,9 @@ impl StepRecorder {
             .begin_pass(module, kind)
             .into_iter()
             .map(|mut log| {
-                module.func_store.modify(log.snap.func_ref, |function| {
-                    run(function);
+                let func = log.snap.func_ref;
+                module.func_store.modify(func, |function| {
+                    run(func, function);
                     StepLog::step(&mut Some(&mut log), 0, step, function, None);
                 });
                 log

@@ -1,5 +1,9 @@
+use std::cmp::Ordering;
+
 use smallvec::{SmallVec, smallvec};
 use sonatina_ir::{I256, Immediate, U256};
+
+use super::RunsTarget;
 
 // Shifted materialization saves deploy bytes but pays an extra runtime SHL.
 // Require a clear win so this only fires for large left-aligned constants.
@@ -72,6 +76,85 @@ pub(crate) fn immediate_materialization_cost_i256(value: I256) -> ImmediateMater
 
 pub(crate) fn immediate_materialization_code_len(imm: Immediate) -> usize {
     immediate_materialization_plan(imm).byte_len()
+}
+
+/// Selects the lowest lifecycle-cost EVM immediate materialization plan for
+/// `imm` under `runs`, evaluating `Plain`, `Not`, `SignExtend`, `LowMask`, and
+/// `Shl` candidates directly via [`RunsTarget::compare_cost`].
+pub(crate) fn immediate_materialization_plan_for_runs(
+    imm: Immediate,
+    runs: RunsTarget,
+) -> ImmediateMaterializationPlan {
+    immediate_materialization_plan_i256_for_runs(imm.as_i256(), runs)
+}
+
+pub(crate) fn immediate_materialization_cost_i256_for_runs(
+    value: I256,
+    runs: RunsTarget,
+) -> ImmediateMaterializationCost {
+    immediate_materialization_plan_i256_for_runs(value, runs).cost()
+}
+
+pub(crate) fn immediate_materialization_code_len_for_runs(
+    imm: Immediate,
+    runs: RunsTarget,
+) -> usize {
+    immediate_materialization_plan_for_runs(imm, runs).byte_len()
+}
+
+fn immediate_materialization_plan_i256_for_runs(
+    value: I256,
+    runs: RunsTarget,
+) -> ImmediateMaterializationPlan {
+    let word = value.to_u256();
+    if word.is_zero() {
+        return ImmediateMaterializationPlan::Plain(smallvec![0]);
+    }
+
+    let mut best = ImmediateMaterializationPlan::Plain(u256_to_be(&word));
+    let mut best_cost = best.cost();
+    let mut consider = |candidate: ImmediateMaterializationPlan| {
+        let cand_cost = candidate.cost();
+        if runs.compare_cost(
+            (cand_cost.gas, cand_cost.bytes),
+            (best_cost.gas, best_cost.bytes),
+        ) == Ordering::Less
+        {
+            best = candidate;
+            best_cost = cand_cost;
+        }
+    };
+
+    if value.is_negative() {
+        let not_bytes = u256_to_be(&!word);
+        consider(ImmediateMaterializationPlan::Not(not_bytes));
+
+        let signed_bytes = shrink_bytes(&word.to_big_endian());
+        if signed_bytes.len() < 32 {
+            consider(ImmediateMaterializationPlan::SignExtend(signed_bytes));
+        }
+    }
+
+    if let Some(width) = low_mask_bit_width(word)
+        && width > 0
+        && width < 256
+    {
+        consider(ImmediateMaterializationPlan::LowMask {
+            shift: u32_to_be(256 - width),
+        });
+    }
+
+    let shift_bits = trailing_zero_bits(word);
+    if shift_bits > 0 {
+        let base = word >> shift_bits as usize;
+        debug_assert!(!base.is_zero());
+        consider(ImmediateMaterializationPlan::Shl {
+            value: u256_to_be(&base),
+            shift: u32_to_be(shift_bits),
+        });
+    }
+
+    best
 }
 
 fn immediate_materialization_plan_i256(value: I256) -> ImmediateMaterializationPlan {

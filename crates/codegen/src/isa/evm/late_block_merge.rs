@@ -6,7 +6,7 @@ use sonatina_ir::{BlockId, inst::data::SymbolRef, module::FuncRef};
 use crate::machinst::vcode::{Label, SectionCodeUnitId, VCode, VCodeFixup, VCodeInst};
 
 use super::{
-    LateCleanupProfile, is_plain_inst, is_push_opcode, opcode::OpCode,
+    LateCleanupProfile, RunsTarget, is_plain_inst, is_push_opcode, opcode::OpCode,
     referenced_insn_label_targets,
 };
 
@@ -76,19 +76,37 @@ struct LateBlockMerge {
     next_synth_block: u32,
 }
 
+#[cfg(test)]
 pub(super) fn run_late_block_merge(
     vcode: &mut VCode<OpCode>,
     block_order: &mut Vec<BlockId>,
     entry_block: BlockId,
     profile: LateCleanupProfile,
 ) -> bool {
+    run_late_block_merge_for_runs(vcode, block_order, entry_block, profile, None)
+}
+
+pub(super) fn run_late_block_merge_for_runs(
+    vcode: &mut VCode<OpCode>,
+    block_order: &mut Vec<BlockId>,
+    entry_block: BlockId,
+    profile: LateCleanupProfile,
+    runs_target: Option<RunsTarget>,
+) -> bool {
     if profile == LateCleanupProfile::Off {
         return false;
     }
 
     let mut changed = run_exact_block_dedup(vcode, block_order, entry_block);
-    if profile == LateCleanupProfile::Size {
-        changed |= run_common_tail_merge(vcode, block_order, entry_block);
+    match runs_target {
+        None => {
+            if profile == LateCleanupProfile::Size {
+                changed |= run_common_tail_merge(vcode, block_order, entry_block, None);
+            }
+        }
+        Some(target) => {
+            changed |= run_common_tail_merge(vcode, block_order, entry_block, Some(target));
+        }
     }
     changed
 }
@@ -105,8 +123,14 @@ fn run_common_tail_merge(
     vcode: &mut VCode<OpCode>,
     block_order: &mut Vec<BlockId>,
     entry_block: BlockId,
+    runs_target: Option<RunsTarget>,
 ) -> bool {
-    LateBlockMerge::new(vcode, block_order).run_common_tail_merge(vcode, block_order, entry_block)
+    LateBlockMerge::new(vcode, block_order).run_common_tail_merge(
+        vcode,
+        block_order,
+        entry_block,
+        runs_target,
+    )
 }
 
 fn compose(a: StackSummary, b: StackSummary) -> StackSummary {
@@ -770,9 +794,10 @@ impl LateBlockMerge {
         vcode: &mut VCode<OpCode>,
         block_order: &mut Vec<BlockId>,
         entry_block: BlockId,
+        runs_target: Option<RunsTarget>,
     ) -> bool {
         let mut changed = false;
-        while let Some(group) = self.select_best_tail_group(vcode, block_order) {
+        while let Some(group) = self.select_best_tail_group(vcode, block_order, runs_target) {
             self.apply_tail_group(vcode, block_order, &group);
             changed = true;
             self.run_exact_block_dedup(vcode, block_order, entry_block);
@@ -784,6 +809,7 @@ impl LateBlockMerge {
         &self,
         vcode: &VCode<OpCode>,
         block_order: &[BlockId],
+        runs_target: Option<RunsTarget>,
     ) -> Option<TailGroup> {
         let order_index: FxHashMap<BlockId, usize> = block_order
             .iter()
@@ -791,18 +817,43 @@ impl LateBlockMerge {
             .enumerate()
             .map(|(idx, block)| (block, idx))
             .collect();
-        let mut groups: FxHashMap<Vec<InstKey>, TailGroup> = FxHashMap::default();
-
+        let mut terminal_blocks: Vec<(BlockId, usize)> = Vec::new();
         for &block in block_order {
             let insts = block_insts(vcode, block);
             let Some(&last) = insts.last() else {
                 continue;
             };
-            if !is_non_fallthrough_terminal(vcode.insts[last]) || insts.len() < 2 {
-                continue;
+            if is_non_fallthrough_terminal(vcode.insts[last]) && insts.len() >= 2 {
+                terminal_blocks.push((block, insts.len()));
             }
+        }
+        // Common tail merging needs at least two distinct terminal blocks, and
+        // no shared suffix can be longer than the second-longest terminal block
+        // (minus 1 for the mandatory fallthrough prefix instruction).
+        if terminal_blocks.len() < 2 {
+            return None;
+        }
+        let mut max1 = 0usize;
+        let mut max2 = 0usize;
+        for &(_, len) in &terminal_blocks {
+            if len >= max1 {
+                max2 = max1;
+                max1 = len;
+            } else if len > max2 {
+                max2 = len;
+            }
+        }
+        let max_shared_suffix_len = max2.saturating_sub(1);
+        if max_shared_suffix_len == 0 {
+            return None;
+        }
 
-            for start in 1..insts.len() {
+        let mut groups: FxHashMap<Vec<InstKey>, TailGroup> = FxHashMap::default();
+
+        for (block, _) in terminal_blocks {
+            let insts = block_insts(vcode, block);
+            let min_start = insts.len().saturating_sub(max_shared_suffix_len).max(1);
+            for start in min_start..insts.len() {
                 let prefix = &insts[..start];
                 let suffix = &insts[start..];
                 let Some(&prefix_last) = prefix.last() else {
@@ -842,7 +893,21 @@ impl LateBlockMerge {
                 let suffix_size =
                     isize::try_from(group.suffix_size).expect("tail suffix size overflow");
                 group.savings = (k - 1) * suffix_size - k * 6 - 1;
-                (group.savings >= 2).then_some(group)
+                if group.savings < 2 {
+                    return None;
+                }
+                if let Some(target) = runs_target {
+                    let donor_insts = block_insts(vcode, group.donors[0].block);
+                    let is_trap_tail = donor_insts.last().is_some_and(|&inst| {
+                        matches!(vcode.insts[inst], OpCode::REVERT | OpCode::INVALID)
+                    });
+                    // Trap tails have zero happy-path gas cost; normal tails pay
+                    // PUSH2 + JUMP + JUMPDEST = 12 gas per execution.
+                    if !is_trap_tail && !target.pays(-12, -(group.savings as i64)) {
+                        return None;
+                    }
+                }
+                Some(group)
             })
             .collect();
 
@@ -1314,7 +1379,7 @@ mod tests {
         assert_eq!(block1_region.key, block2_region.key);
         assert!(
             LateBlockMerge::new(&vcode, &block_order)
-                .select_best_tail_group(&vcode, &block_order)
+                .select_best_tail_group(&vcode, &block_order, None)
                 .is_some()
         );
         assert!(run_late_block_merge(
@@ -1369,7 +1434,8 @@ mod tests {
             !LateBlockMerge::new(&vcode, &block_order).run_common_tail_merge(
                 &mut vcode,
                 &mut block_order,
-                block1
+                block1,
+                None,
             )
         );
         assert_eq!(before, block_order_snapshot(&vcode, &block_order));
@@ -1395,7 +1461,8 @@ mod tests {
             !LateBlockMerge::new(&vcode, &block_order).run_common_tail_merge(
                 &mut vcode,
                 &mut block_order,
-                block1
+                block1,
+                None,
             )
         );
         assert_eq!(before, block_order_snapshot(&vcode, &block_order));

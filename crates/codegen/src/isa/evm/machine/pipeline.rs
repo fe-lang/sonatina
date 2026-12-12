@@ -10,10 +10,10 @@ use crate::{
 };
 
 use super::{
-    super::{LateCleanupProfile, SwitchLoweringStrategy},
+    super::{EvmCostPolicy, LateCleanupProfile, SwitchLoweringStrategy},
     branch::canonicalize_machine_branch_conditions,
     copy::coalesce_machine_copies,
-    switch::lower_switches,
+    switch::{lower_switches, lower_switches_for_runs},
     verify::verify_machine_module,
 };
 
@@ -28,11 +28,32 @@ const MACHINE_PASSES: &[Pass] = &[
     Pass::CfgCleanup,
 ];
 
+#[cfg(test)]
 pub(crate) fn run_machine_opt_pipeline(
     module: &Module,
     funcs: &[FuncRef],
     profile: LateCleanupProfile,
     switch_strategy: SwitchLoweringStrategy,
+    reach_depth: u8,
+    recorder: Option<&mut StepRecorder>,
+) -> Result<(), String> {
+    run_machine_opt_pipeline_with_policy(
+        module,
+        funcs,
+        profile,
+        switch_strategy,
+        None,
+        reach_depth,
+        recorder,
+    )
+}
+
+pub(crate) fn run_machine_opt_pipeline_with_policy(
+    module: &Module,
+    funcs: &[FuncRef],
+    profile: LateCleanupProfile,
+    switch_strategy: SwitchLoweringStrategy,
+    cost_policy: Option<EvmCostPolicy>,
     reach_depth: u8,
     mut recorder: Option<&mut StepRecorder>,
 ) -> Result<(), String> {
@@ -50,18 +71,32 @@ pub(crate) fn run_machine_opt_pipeline(
         Some(funcs),
         recorder.as_deref_mut(),
     );
-    let use_tree = match switch_strategy {
-        SwitchLoweringStrategy::Auto => profile == LateCleanupProfile::Speed,
-        SwitchLoweringStrategy::Linear => false,
-        SwitchLoweringStrategy::Tree => true,
-    };
-    if use_tree {
-        let kind = (MachinePassKind::LowerSwitches, StepKind::LowerSwitches);
-        StepRecorder::run_pass(recorder.as_deref_mut(), module, funcs, kind, |function| {
-            lower_switches(function, reach_depth)
-        });
+    match (switch_strategy, cost_policy) {
+        (SwitchLoweringStrategy::Auto, Some(policy)) if !policy.is_min_size() => {
+            let kind = (MachinePassKind::LowerSwitches, StepKind::LowerSwitches);
+            StepRecorder::run_pass_with_ref(
+                recorder.as_deref_mut(),
+                module,
+                funcs,
+                kind,
+                |func, function| {
+                    let eff_runs = policy.effective_runs_for_hints(module.ctx.func_hints(func));
+                    lower_switches_for_runs(function, reach_depth, Some(eff_runs));
+                },
+            );
+        }
+        (SwitchLoweringStrategy::Auto, Some(_)) | (SwitchLoweringStrategy::Linear, _) => {}
+        (SwitchLoweringStrategy::Auto, None) if profile != LateCleanupProfile::Speed => {}
+        (SwitchLoweringStrategy::Auto, None) | (SwitchLoweringStrategy::Tree, _) => {
+            let kind = (MachinePassKind::LowerSwitches, StepKind::LowerSwitches);
+            StepRecorder::run_pass(recorder.as_deref_mut(), module, funcs, kind, |function| {
+                lower_switches(function, reach_depth)
+            });
+        }
     }
-    if profile == LateCleanupProfile::Size {
+    let run_branch_conds =
+        profile == LateCleanupProfile::Size || cost_policy.is_some_and(|p| p.is_min_size());
+    if run_branch_conds {
         let kind = (
             MachinePassKind::BranchConditions,
             StepKind::BranchConditions,

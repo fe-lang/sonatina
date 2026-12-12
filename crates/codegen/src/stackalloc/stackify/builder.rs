@@ -4,7 +4,8 @@ use crate::{
     cfg_scc::CfgSccAnalysis,
     domtree::DomTree,
     isa::evm::{
-        immediate_materialization_code_len, immediate_materialization_plan,
+        RunsTarget, immediate_materialization_code_len,
+        immediate_materialization_code_len_for_runs, immediate_materialization_plan,
         static_arena_alloc::StackObjId,
     },
     liveness::Liveness,
@@ -170,6 +171,7 @@ pub struct StackifyBuilder<'a> {
     cache_hot_immediates: bool,
     hot_immediate_min_block_uses: u32,
     hot_immediate_min_materialization_bytes: usize,
+    runs_target: Option<RunsTarget>,
     record_entry_stacks: bool,
 }
 
@@ -196,6 +198,7 @@ pub(super) struct StackifyContext<'a> {
     pub(super) value_aliases: SecondaryMap<ValueId, Option<ValueId>>,
     pub(super) remat_actions: SecondaryMap<ValueId, Option<Action>>,
     pub(super) stack_cached_immediates: FxHashSet<I256>,
+    pub(super) runs_target: Option<RunsTarget>,
     pub(super) record_entry_stacks: bool,
 }
 
@@ -248,6 +251,7 @@ impl<'a> StackifyBuilder<'a> {
             hot_immediate_min_block_uses: HOT_IMMEDIATE_DEFAULT_MIN_BLOCK_USES,
             hot_immediate_min_materialization_bytes:
                 HOT_IMMEDIATE_DEFAULT_MIN_MATERIALIZATION_BYTES,
+            runs_target: None,
             record_entry_stacks: false,
         }
     }
@@ -285,6 +289,11 @@ impl<'a> StackifyBuilder<'a> {
 
     pub(crate) fn with_hot_immediate_min_materialization_bytes(mut self, bytes: usize) -> Self {
         self.hot_immediate_min_materialization_bytes = bytes;
+        self
+    }
+
+    pub(crate) fn with_runs_target(mut self, runs_target: Option<RunsTarget>) -> Self {
+        self.runs_target = runs_target;
         self
     }
 
@@ -370,6 +379,7 @@ impl<'a> StackifyBuilder<'a> {
                 &value_aliases,
                 self.hot_immediate_min_block_uses,
                 self.hot_immediate_min_materialization_bytes,
+                self.runs_target,
             ));
         }
 
@@ -414,6 +424,7 @@ impl<'a> StackifyBuilder<'a> {
             value_aliases,
             remat_actions,
             stack_cached_immediates,
+            runs_target: self.runs_target,
             record_entry_stacks: self.record_entry_stacks,
         };
 
@@ -606,6 +617,7 @@ fn compute_hot_stack_cached_immediates(
     value_aliases: &SecondaryMap<ValueId, Option<ValueId>>,
     min_block_uses: u32,
     min_materialization_bytes: usize,
+    runs_target: Option<RunsTarget>,
 ) -> FxHashSet<I256> {
     let mut hot = FxHashSet::default();
 
@@ -623,7 +635,11 @@ fn compute_hot_stack_cached_immediates(
 
                 let entry = counts.entry(imm.as_i256()).or_insert((0, 0));
                 entry.0 += 1;
-                entry.1 = entry.1.max(immediate_materialization_code_len(imm));
+                let code_len = match runs_target {
+                    Some(runs) => immediate_materialization_code_len_for_runs(imm, runs),
+                    None => immediate_materialization_code_len(imm),
+                };
+                entry.1 = entry.1.max(code_len);
             }
         }
 
