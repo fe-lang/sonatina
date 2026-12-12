@@ -1,11 +1,23 @@
 use std::{io, sync::Arc};
 
 use cranelift_entity::SecondaryMap;
+use rustc_hash::FxHashMap;
 
 use smallvec::SmallVec;
 
 use super::{BlockId, DataFlowGraph, InstId, Layout, Type, ValueId};
 use crate::{InstSetBase, Linkage, ir_writer::IrWrite, module::ModuleCtx};
+
+/// Optimization hint attached to a loop header block.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum LoopUnrollHint {
+    #[default]
+    Auto,
+    /// Request full unrolling up to the generalized unroller's hard caps.
+    Always,
+    /// Prevent automatic loop unrolling.
+    Never,
+}
 
 #[derive(Clone, Debug, Default)]
 pub struct InstAttribution {
@@ -21,6 +33,8 @@ pub struct Function {
     inst_attribution: SecondaryMap<InstId, InstAttribution>,
     /// Object reference arguments marked `noalias`; see [`Self::is_noalias_arg`].
     noalias_args: SmallVec<[ValueId; 4]>,
+    /// Per-block loop unroll hints keyed by loop header block.
+    loop_unroll_hints: FxHashMap<BlockId, LoopUnrollHint>,
 }
 
 impl Function {
@@ -42,6 +56,68 @@ impl Function {
             layout: Layout::default(),
             inst_attribution: SecondaryMap::new(),
             noalias_args: SmallVec::new(),
+            loop_unroll_hints: FxHashMap::default(),
+        }
+    }
+
+    pub fn loop_unroll_hint(&self, block: BlockId) -> LoopUnrollHint {
+        self.loop_unroll_hints
+            .get(&block)
+            .copied()
+            .unwrap_or(LoopUnrollHint::Auto)
+    }
+
+    pub fn set_loop_unroll_hint(&mut self, block: BlockId, hint: LoopUnrollHint) {
+        if hint == LoopUnrollHint::Auto {
+            self.loop_unroll_hints.remove(&block);
+        } else {
+            self.loop_unroll_hints.insert(block, hint);
+        }
+    }
+
+    pub fn clear_loop_unroll_hint(&mut self, block: BlockId) {
+        self.loop_unroll_hints.remove(&block);
+    }
+
+    pub fn has_loop_unroll_hints(&self) -> bool {
+        !self.loop_unroll_hints.is_empty()
+    }
+
+    /// Moves any loop unroll hint from `from` to `to`, overwriting any stale
+    /// hint on `to` (e.g. when `LoopRotate` promotes `body` to become the loop's
+    /// new header).
+    pub fn move_loop_unroll_hint(&mut self, from: BlockId, to: BlockId) {
+        match self.loop_unroll_hints.remove(&from) {
+            Some(hint) => {
+                self.loop_unroll_hints.insert(to, hint);
+            }
+            None => {
+                self.loop_unroll_hints.remove(&to);
+            }
+        }
+    }
+
+    /// Merges any non-`Auto` loop unroll hint from a multi-predecessor bridge
+    /// header `from` into `to`. If both blocks carry conflicting hints, `Never`
+    /// wins so a conservative suppression is never overridden.
+    pub fn merge_loop_unroll_hint(&mut self, from: BlockId, to: BlockId) {
+        if let Some(hint) = self.loop_unroll_hints.remove(&from) {
+            match self.loop_unroll_hints.get(&to).copied() {
+                None => {
+                    self.loop_unroll_hints.insert(to, hint);
+                }
+                Some(existing) if existing != hint => {
+                    self.loop_unroll_hints.insert(to, LoopUnrollHint::Never);
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    pub fn import_loop_unroll_hint_from(&mut self, source: &Function, from: BlockId, to: BlockId) {
+        let hint = source.loop_unroll_hint(from);
+        if hint != LoopUnrollHint::Auto {
+            self.set_loop_unroll_hint(to, hint);
         }
     }
 
@@ -174,6 +250,7 @@ impl Function {
             self.layout.try_first_inst_of(block) == Some(None),
             "block {block:?} must be empty before erase"
         );
+        self.loop_unroll_hints.remove(&block);
         self.dfg.delete_block(block);
     }
 

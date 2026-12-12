@@ -1,13 +1,14 @@
 ---
 source: crates/codegen/tests/evm.rs
+assertion_line: 2835
 expression: "String::from_utf8(out).unwrap()"
 input_file: test_files/evm/chz_castling_rights_gvn_regression_noopt.sntn
 ---
 evm.config: stack_reach=16 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false
 
 object: Contract
-  section runtime: 3399 bytes
-  total: 3399 bytes
+  section runtime: 3303 bytes
+  total: 3303 bytes
 
 functions:
   mem: global_dyn_base=0xc40 arena_base=0xa0 scratch_peak_words=7 stable_chain_peak_words=86
@@ -93,7 +94,7 @@ functions:
     mem: scratch_words=1 stable_words=0 stable_mode=None entry_abs_words=79 abs_words_end=1
 
 evm:
-  case captured_rook_clears_castling_rights: calldata_len=0 success reason=Return gas_used=30975 gas_refunded=0 logs=0 output=call len=32 tx_gas=21000 runtime_gas=9975
+  case captured_rook_clears_castling_rights: calldata_len=0 success reason=Return gas_used=30754 gas_refunded=0 logs=0 output=call len=32 tx_gas=21000 runtime_gas=9754
 
 
 --------------- DEBUG ---------------
@@ -168,16 +169,16 @@ apply_rook:
   block0:
     JUMPDEST
     SWAP1  // evm_mstore v10 v1;
-    PUSH2 0xa80 (2688)
-    MSTORE
-    SWAP1  // evm_mstore v11 v2;
-    PUSH2 0xaa0 (2720)
-    MSTORE
-    SWAP1  // evm_mstore v12 v3;
     PUSH2 0xac0 (2752)
     MSTORE
-    SWAP1  // evm_mstore v13 v4;
+    SWAP1  // evm_mstore v11 v2;
     PUSH2 0xae0 (2784)
+    MSTORE
+    SWAP1  // evm_mstore v12 v3;
+    PUSH2 0xa80 (2688)
+    MSTORE
+    SWAP1  // evm_mstore v13 v4;
+    PUSH2 0xaa0 (2720)
     MSTORE
     SWAP1  // evm_mstore v14 v5;
     PUSH1 0xa0 (160)
@@ -209,28 +210,28 @@ apply_rook:
     JUMP  // return;
   block2:
     JUMPDEST
-    PUSH2 0xac0 (2752)  // v28.i256 = evm_mload v12;
+    PUSH2 0xa80 (2688)  // v28.i256 = evm_mload v12;
     MLOAD
     PUSH1 `pc + (4)`  // v29.i256 = call %sq_file v28;
     SWAP1
     PUSH1 FuncRef(34)
     JUMP
     JUMPDEST
-    PUSH2 0xac0 (2752)  // v30.i256 = evm_mload v12;
+    PUSH2 0xa80 (2688)  // v30.i256 = evm_mload v12;
     MLOAD
     PUSH1 `pc + (4)`  // v31.i256 = call %sq_rank v30;
     SWAP1
     PUSH1 FuncRef(35)
     JUMP
     JUMPDEST
-    PUSH2 0xae0 (2784)  // v32.i256 = evm_mload v13;
+    PUSH2 0xaa0 (2720)  // v32.i256 = evm_mload v13;
     MLOAD
     PUSH1 `pc + (4)`  // v33.i256 = call %sq_file v32;
     SWAP1
     PUSH1 FuncRef(34)
     JUMP
     JUMPDEST
-    PUSH2 0xae0 (2784)  // v34.i256 = evm_mload v13;
+    PUSH2 0xaa0 (2720)  // v34.i256 = evm_mload v13;
     MLOAD
     PUSH1 `pc + (4)`  // v35.i256 = call %sq_rank v34;
     SWAP1
@@ -275,7 +276,7 @@ apply_rook:
     JUMP  // return;
   block4:
     JUMPDEST
-    PUSH2 0xa80 (2688)  // v47.i256 = evm_mload v10;
+    PUSH2 0xac0 (2752)  // v47.i256 = evm_mload v10;
     MLOAD
     SWAP2  // v48.i256 = call %path_clear_file v47 v29 v31 v35;
     DUP4
@@ -307,13 +308,13 @@ apply_rook:
     PUSH1 block8
     JUMPI
   block7:
-    PUSH2 0xac0 (2752)  // v53.i256 = evm_mload v12;
+    PUSH2 0xa80 (2688)  // v53.i256 = evm_mload v12;
     MLOAD
     ISZERO  // v106.i256 = is_zero v53;
     PUSH1 block18  // br v106 block18 block14;
     JUMPI
   block14:
-    PUSH2 0xac0 (2752)  // v55.i256 = evm_mload v12;
+    PUSH2 0xa80 (2688)  // v55.i256 = evm_mload v12;
     MLOAD
     PUSH1 0x7 (7)  // v82.i256 = eq v55 v57;
     EQ
@@ -335,14 +336,14 @@ apply_rook:
     JUMP
   block8:
     JUMPDEST
-    PUSH2 0xac0 (2752)  // v58.i256 = evm_mload v12;
+    PUSH2 0xa80 (2688)  // v58.i256 = evm_mload v12;
     MLOAD
     PUSH1 0x38 (56)  // v60.i256 = eq v58 v59;
     EQ
     PUSH1 block19  // br v60 block19 block16;
     JUMPI
   block16:
-    PUSH2 0xac0 (2752)  // v61.i256 = evm_mload v12;
+    PUSH2 0xa80 (2688)  // v61.i256 = evm_mload v12;
     MLOAD
     PUSH1 0x3f (63)  // v63.i256 = eq v61 v62;
     EQ
@@ -362,13 +363,13 @@ apply_rook:
     PUSH1 0x8 (8)  // jump block13;
   block13:
     JUMPDEST
-    PUSH2 0xa80 (2688)  // v64.i256 = evm_mload v10;
+    PUSH2 0xac0 (2752)  // v64.i256 = evm_mload v10;
     MLOAD
     PUSH2 0xb20 (2848)  // v65.i256 = evm_mload v16;
     MLOAD
     ISZERO  // v66.i256 = is_zero v65;
     ISZERO  // v67.i256 = is_zero v66;
-    PUSH2 0xac0 (2752)  // v68.i256 = evm_mload v12;
+    PUSH2 0xa80 (2688)  // v68.i256 = evm_mload v12;
     MLOAD
     SWAP1  // v69.i256 = call %clear_piece v64 v68;
     SWAP2
@@ -382,7 +383,7 @@ apply_rook:
     MSTORE
     PUSH2 0xb60 (2912)  // v71.i256 = evm_mload v18;
     MLOAD
-    PUSH2 0xae0 (2784)  // v73.i256 = evm_mload v13;
+    PUSH2 0xaa0 (2720)  // v73.i256 = evm_mload v13;
     MLOAD
     PUSH2 0xb00 (2816)  // v75.i256 = evm_mload v15;
     MLOAD
@@ -396,7 +397,7 @@ apply_rook:
     MSTORE
     PUSH2 0xb80 (2944)  // v79.i256 = evm_mload v20;
     MLOAD
-    PUSH2 0xaa0 (2720)  // v81.i256 = evm_mload v11;
+    PUSH2 0xae0 (2784)  // v81.i256 = evm_mload v11;
     MLOAD
     SWAP1  // evm_mstore v14 v79;
     PUSH1 0xa0 (160)
@@ -490,17 +491,17 @@ set_piece:
 path_clear_file:
   block0:
     JUMPDEST
-    PUSH2 0xba0 (2976)  // evm_mstore v4 v0;
+    PUSH2 0xbe0 (3040)  // evm_mstore v4 v0;
     MSTORE
-    PUSH2 0xbc0 (3008)  // evm_mstore v5 v1;
+    PUSH2 0xc00 (3072)  // evm_mstore v5 v1;
     MSTORE
     PUSH1 0xa0 (160)  // evm_mstore v6 v2;
     MSTORE
-    PUSH2 0xbe0 (3040)  // evm_mstore v7 v3;
+    PUSH2 0xbc0 (3008)  // evm_mstore v7 v3;
     MSTORE
     PUSH1 0xa0 (160)  // v10.i256 = evm_mload v6;
     MLOAD
-    PUSH2 0xbe0 (3040)  // v11.i256 = evm_mload v7;
+    PUSH2 0xbc0 (3008)  // v11.i256 = evm_mload v7;
     MLOAD
     EQ  // v12.i256 = eq v10 v11;
     ISZERO  // br v12 block1 block2;
@@ -514,9 +515,9 @@ path_clear_file:
     JUMPDEST
     PUSH1 0xa0 (160)  // v15.i256 = evm_mload v6;
     MLOAD
-    PUSH2 0xc00 (3072)  // evm_mstore v8 v15;
+    PUSH2 0xba0 (2976)  // evm_mstore v8 v15;
     MSTORE
-    PUSH2 0xbe0 (3040)  // v16.i256 = evm_mload v7;
+    PUSH2 0xbc0 (3008)  // v16.i256 = evm_mload v7;
     MLOAD
     PUSH1 0xa0 (160)  // v17.i256 = evm_mload v6;
     MLOAD
@@ -526,7 +527,7 @@ path_clear_file:
     JUMPI
   block13:
     JUMPDEST
-    PUSH2 0xbe0 (3040)  // v62.i256 = evm_mload v7;
+    PUSH2 0xbc0 (3008)  // v62.i256 = evm_mload v7;
     MLOAD
     PUSH1 0x1 (1)  // v63.i256 = add v62 v14;
     ADD
@@ -542,7 +543,7 @@ path_clear_file:
   block29:
     PUSH2 0xc20 (3104)  // evm_mstore v9 v64;
     MSTORE
-    PUSH2 0xc00 (3072)  // v67.i256 = evm_mload v8;
+    PUSH2 0xba0 (2976)  // v67.i256 = evm_mload v8;
     MLOAD
     PUSH2 0xc20 (3104)  // v69.i256 = evm_mload v9;
     MLOAD
@@ -552,7 +553,7 @@ path_clear_file:
     PUSH1 block5
     JUMPI
   block14:
-    PUSH2 0xc00 (3072)  // v72.i256 = evm_mload v8;
+    PUSH2 0xba0 (2976)  // v72.i256 = evm_mload v8;
     MLOAD
     PUSH1 0xff (255)  // v73.i256 = and v72 v29;
     AND
@@ -568,13 +569,13 @@ path_clear_file:
     PUSH1 block24  // br v61 block38 block30;
     JUMPI
   block30:
-    PUSH2 0xc00 (3072)  // evm_mstore v8 v82;
+    PUSH2 0xba0 (2976)  // evm_mstore v8 v82;
     MSTORE
-    PUSH2 0xba0 (2976)  // v83.i256 = evm_mload v4;
+    PUSH2 0xbe0 (3040)  // v83.i256 = evm_mload v4;
     MLOAD
-    PUSH2 0xbc0 (3008)  // v84.i256 = evm_mload v5;
+    PUSH2 0xc00 (3072)  // v84.i256 = evm_mload v5;
     MLOAD
-    PUSH2 0xc00 (3072)  // v85.i256 = evm_mload v8;
+    PUSH2 0xba0 (2976)  // v85.i256 = evm_mload v8;
     MLOAD
     PUSH1 0x3 (3)  // v66.i256 = shl 3.i256 v85;
     SHL
@@ -617,7 +618,7 @@ path_clear_file:
     JUMP
   block8:
     JUMPDEST
-    PUSH2 0xc00 (3072)  // v20.i256 = evm_mload v8;
+    PUSH2 0xba0 (2976)  // v20.i256 = evm_mload v8;
     MLOAD
     PUSH1 0x1 (1)  // v21.i256 = add v20 v14;
     ADD
@@ -631,7 +632,7 @@ path_clear_file:
     PUSH1 block24
     JUMPI
   block25:
-    PUSH2 0xbe0 (3040)  // v33.i256 = evm_mload v7;
+    PUSH2 0xbc0 (3008)  // v33.i256 = evm_mload v7;
     MLOAD
     SWAP1  // v50.i256 = lt v30 v33;
     LT
@@ -639,7 +640,7 @@ path_clear_file:
     PUSH1 block5
     JUMPI
   block9:
-    PUSH2 0xc00 (3072)  // v51.i256 = evm_mload v8;
+    PUSH2 0xba0 (2976)  // v51.i256 = evm_mload v8;
     MLOAD
     PUSH1 0xff (255)  // v52.i256 = and v51 v29;
     AND
@@ -655,13 +656,13 @@ path_clear_file:
     PUSH1 block24
     JUMPI
   block26:
-    PUSH2 0xc00 (3072)  // evm_mstore v8 v57;
+    PUSH2 0xba0 (2976)  // evm_mstore v8 v57;
     MSTORE
-    PUSH2 0xba0 (2976)  // v28.i256 = evm_mload v4;
+    PUSH2 0xbe0 (3040)  // v28.i256 = evm_mload v4;
     MLOAD
-    PUSH2 0xbc0 (3008)  // v35.i256 = evm_mload v5;
+    PUSH2 0xc00 (3072)  // v35.i256 = evm_mload v5;
     MLOAD
-    PUSH2 0xc00 (3072)  // v36.i256 = evm_mload v8;
+    PUSH2 0xba0 (2976)  // v36.i256 = evm_mload v8;
     MLOAD
     PUSH1 0x3 (3)  // v39.i256 = shl 3.i256 v36;
     SHL
@@ -798,15 +799,15 @@ core__lib__num__impl_trait_u8_5028__from_word_2024:
 // func private %core__lib__num__sign_extend_4891(v0.i256, v1.i256, v2.i256) -> i256
 core__lib__num__sign_extend_4891:
   block0:
-    PUSH1 0xa0 (160)  // evm_mstore v4 v0;
+    PUSH1 0xc0 (192)  // evm_mstore v4 v0;
     MSTORE
-    PUSH1 0xc0 (192)  // evm_mstore v5 v1;
+    PUSH1 0xa0 (160)  // evm_mstore v5 v1;
     MSTORE
     PUSH1 0xe0 (224)  // evm_mstore v6 v2;
     MSTORE
-    PUSH1 0xa0 (160)  // v7.i256 = evm_mload v4;
+    PUSH1 0xc0 (192)  // v7.i256 = evm_mload v4;
     MLOAD
-    PUSH1 0xc0 (192)  // v8.i256 = evm_mload v5;
+    PUSH1 0xa0 (160)  // v8.i256 = evm_mload v5;
     MLOAD
     AND  // v9.i256 = and v7 v8;
     PUSH1 0xe0 (224)  // v10.i256 = evm_mload v6;
@@ -817,7 +818,7 @@ core__lib__num__sign_extend_4891:
     PUSH1 block3  // br v19 block4 block1;
     JUMPI
   block1:
-    PUSH1 0xc0 (192)  // v18.i256 = evm_mload v5;
+    PUSH1 0xa0 (160)  // v18.i256 = evm_mload v5;
     MLOAD
     PUSH0  // v17.i256 = xor v20 v18;
     NOT
@@ -960,15 +961,15 @@ core__lib__num__impl_trait_u8_5028__from_word_1a32:
 // func private %core__lib__num__sign_extend_f418(v0.i256, v1.i256, v2.i256) -> i256
 core__lib__num__sign_extend_f418:
   block0:
-    PUSH1 0xa0 (160)  // evm_mstore v4 v0;
+    PUSH1 0xc0 (192)  // evm_mstore v4 v0;
     MSTORE
-    PUSH1 0xc0 (192)  // evm_mstore v5 v1;
+    PUSH1 0xa0 (160)  // evm_mstore v5 v1;
     MSTORE
     PUSH1 0xe0 (224)  // evm_mstore v6 v2;
     MSTORE
-    PUSH1 0xa0 (160)  // v7.i256 = evm_mload v4;
+    PUSH1 0xc0 (192)  // v7.i256 = evm_mload v4;
     MLOAD
-    PUSH1 0xc0 (192)  // v8.i256 = evm_mload v5;
+    PUSH1 0xa0 (160)  // v8.i256 = evm_mload v5;
     MLOAD
     AND  // v9.i256 = and v7 v8;
     PUSH1 0xe0 (224)  // v10.i256 = evm_mload v6;
@@ -979,7 +980,7 @@ core__lib__num__sign_extend_f418:
     PUSH1 block3  // br v19 block4 block1;
     JUMPI
   block1:
-    PUSH1 0xc0 (192)  // v18.i256 = evm_mload v5;
+    PUSH1 0xa0 (160)  // v18.i256 = evm_mload v5;
     MLOAD
     PUSH0  // v17.i256 = xor v20 v18;
     NOT
@@ -1040,15 +1041,15 @@ impl_trait_u16__from_word:
 // func private %core__lib__num__sign_extend_9550(v0.i256, v1.i256, v2.i256) -> i256
 core__lib__num__sign_extend_9550:
   block0:
-    PUSH1 0xa0 (160)  // evm_mstore v4 v0;
+    PUSH1 0xc0 (192)  // evm_mstore v4 v0;
     MSTORE
-    PUSH1 0xc0 (192)  // evm_mstore v5 v1;
+    PUSH1 0xa0 (160)  // evm_mstore v5 v1;
     MSTORE
     PUSH1 0xe0 (224)  // evm_mstore v6 v2;
     MSTORE
-    PUSH1 0xa0 (160)  // v7.i256 = evm_mload v4;
+    PUSH1 0xc0 (192)  // v7.i256 = evm_mload v4;
     MLOAD
-    PUSH1 0xc0 (192)  // v8.i256 = evm_mload v5;
+    PUSH1 0xa0 (160)  // v8.i256 = evm_mload v5;
     MLOAD
     AND  // v9.i256 = and v7 v8;
     PUSH1 0xe0 (224)  // v10.i256 = evm_mload v6;
@@ -1059,7 +1060,7 @@ core__lib__num__sign_extend_9550:
     PUSH1 block3  // br v19 block4 block1;
     JUMPI
   block1:
-    PUSH1 0xc0 (192)  // v18.i256 = evm_mload v5;
+    PUSH1 0xa0 (160)  // v18.i256 = evm_mload v5;
     MLOAD
     PUSH0  // v17.i256 = xor v20 v18;
     NOT
@@ -1151,17 +1152,17 @@ main_root:
     PUSH1 FuncRef(39)
     JUMP
     JUMPDEST
-    PUSH2 0x1c0 (448)  // evm_mstore v1 v2;
+    PUSH2 0x180 (384)  // evm_mstore v1 v2;
     MSTORE
-    PUSH2 0x1e0 (480)  // evm_mstore 480.i256 v3;
+    PUSH2 0x1a0 (416)  // evm_mstore 416.i256 v3;
     MSTORE
-    PUSH2 0x200 (512)  // evm_mstore 512.i256 v4;
+    PUSH2 0x1c0 (448)  // evm_mstore 448.i256 v4;
     MSTORE
-    PUSH1 0x40 (64)  // evm_mcopy v0 480.i256 64.i256;
+    PUSH1 0x40 (64)  // evm_mcopy v0 416.i256 64.i256;
+    PUSH2 0x1a0 (416)
     PUSH2 0x1e0 (480)
-    PUSH2 0x180 (384)
     MCOPY
-    PUSH2 0x1a0 (416)  // v15.i256 = evm_mload 416.i256;
+    PUSH2 0x200 (512)  // v15.i256 = evm_mload 512.i256;
     MLOAD
     PUSH1 `pc + (4)`  // v16.i256 = call %meta_castling_rights v15;
     SWAP1

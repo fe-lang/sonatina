@@ -2633,13 +2633,15 @@ block0:
         },
     )]);
     let schedule = crate::module_analysis::CallGraphSchedule::compute(&parsed.module, &funcs);
+    let allocation_addrs =
+        fixed_slots::allocation_addresses(&parsed.module, &funcs, names["main"], &[], &analyses);
     let fixed_reservations = prepare::scan_fixed_reservations(
         &parsed.module,
         &funcs,
         names["main"],
         &[],
         &backend,
-        &analyses,
+        &allocation_addrs,
     )
     .expect("fixed reservations");
     let placement = machine::placement::compute_semantic_memory_placement(
@@ -2714,9 +2716,17 @@ fn compute_test_memory_placement(
         });
     }
     let schedule = CallGraphSchedule::compute(module, &funcs);
-    let fixed_reservations =
-        prepare::scan_fixed_reservations(module, &funcs, entry, includes, backend, &analyses)
-            .expect("fixed reservations");
+    let allocation_addrs =
+        fixed_slots::allocation_addresses(module, &funcs, entry, includes, &analyses);
+    let fixed_reservations = prepare::scan_fixed_reservations(
+        module,
+        &funcs,
+        entry,
+        includes,
+        backend,
+        &allocation_addrs,
+    )
+    .expect("fixed reservations");
     compute_semantic_memory_placement(
         module,
         MemoryPlacementSection {
@@ -2785,9 +2795,10 @@ block0:
             })
             .expect("clobber_then_read has a malloc")
     });
+    assert_eq!(placement.global_dyn_base, 0x60);
     assert_eq!(
         placement.funcs[&clobber].free_ptr_floor_before_malloc[&malloc],
-        Some(0xa0)
+        Some(placement.global_dyn_base)
     );
 }
 
@@ -5476,8 +5487,203 @@ block2:
             });
         }
         let read = named("read");
-        let addrs = fixed_slots::allocation_addresses(module, &funcs, named("entry"), &analyses);
+        let addrs =
+            fixed_slots::allocation_addresses(module, &funcs, named("entry"), &[], &analyses);
         let addr = parsed.debug.value(read, "v1").expect("v1");
         assert_eq!(addrs[&read].contains(addr), names, "{arg}");
     }
+}
+
+#[test]
+fn private_callee_i256_allocation_arg_keeps_arena_base_zero_and_places_hot_buffer_at_zero() {
+    let parsed = parse_module(
+        r#"
+target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
+
+func private %hash_both(v0.i256, v1.i256) -> i256 {
+block0:
+    v2.i256 = add v1 32.i256;
+    mstore v2 1.i256 i256;
+    v3.i256 = evm_keccak256 v1 64.i256;
+    v4.i256 = evm_keccak256 v0 64.i256;
+    v5.i256 = xor v3 v4;
+    return v5;
+}
+
+func public %entry() {
+block0:
+    v0.*i8 = evm_malloc 64.i256;
+    v1.i256 = ptr_to_int v0 i256;
+    v2.*i8 = evm_malloc 64.i256;
+    v3.i256 = ptr_to_int v2 i256;
+    mstore v1 10.i256 i256;
+    mstore v3 20.i256 i256;
+    mstore v3 21.i256 i256;
+    mstore v3 22.i256 i256;
+    v4.i256 = evm_keccak256 v3 64.i256;
+    mstore v3 v4 i256;
+    v5.i256 = call %hash_both v1 v3;
+    v6.*i8 = evm_malloc 32.i256;
+    v7.i256 = ptr_to_int v6 i256;
+    mstore v7 v5 i256;
+    evm_return v7 32.i256;
+}
+"#,
+    )
+    .expect("module parses");
+    let backend = osaka_backend();
+    let entry = find_func(&parsed.module, "entry");
+    let prepared =
+        super::test_util::prepare_root(&parsed.module, &backend, entry).expect("prepare succeeds");
+    assert_eq!(prepared.section_plan().arena_base, 0);
+    assert_eq!(prepared.section_plan().scratch_peak_words, 0);
+    // The hotter second buffer (`v3`) should land at address 0 despite being
+    // declared after `v1`.
+    let dumped = prepared
+        .module()
+        .func_store
+        .view(entry, |func| FuncWriter::new(entry, func).dump_string());
+    assert!(
+        dumped.contains("evm_keccak256 0.i256 64.i256"),
+        "expected hotter buffer at address 0:\n{dumped}"
+    );
+}
+
+#[test]
+fn hot_zero_word_alloca_keeps_arena_base_zero_under_spill_pressure() {
+    let parsed = parse_module(
+        r#"
+target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
+
+func public %entry() {
+block0:
+    v0.*i8 = evm_malloc 64.i256;
+    v1.i256 = ptr_to_int v0 i256;
+    v2.i256 = evm_calldata_load 0.i256;
+    v3.i256 = evm_calldata_load 32.i256;
+    v4.i256 = evm_calldata_load 64.i256;
+    v5.i256 = evm_calldata_load 96.i256;
+    v6.i256 = evm_calldata_load 128.i256;
+    v7.i256 = evm_calldata_load 160.i256;
+    v8.i256 = evm_calldata_load 192.i256;
+    v9.i256 = evm_calldata_load 224.i256;
+    v10.i256 = evm_calldata_load 256.i256;
+    v11.i256 = evm_calldata_load 288.i256;
+    v12.i256 = evm_calldata_load 320.i256;
+    v13.i256 = evm_calldata_load 352.i256;
+    v14.i256 = evm_calldata_load 384.i256;
+    v15.i256 = evm_calldata_load 416.i256;
+    v16.i256 = evm_calldata_load 448.i256;
+    v17.i256 = evm_calldata_load 480.i256;
+    v18.i256 = evm_calldata_load 512.i256;
+    v19.i256 = evm_calldata_load 544.i256;
+    mstore v1 v2 i256;
+    v20.i256 = evm_keccak256 v1 64.i256;
+    mstore v1 v20 i256;
+    v21.i256 = evm_keccak256 v1 64.i256;
+    mstore v1 v21 i256;
+    v22.i256 = evm_keccak256 v1 64.i256;
+    mstore v1 v22 i256;
+    v23.i256 = evm_keccak256 v1 64.i256;
+    mstore v1 v23 i256;
+    v24.i256 = evm_keccak256 v1 64.i256;
+    mstore v1 v24 i256;
+    v25.i256 = evm_keccak256 v1 64.i256;
+    mstore v1 v25 i256;
+    v26.i256 = evm_keccak256 v1 64.i256;
+    mstore v1 v26 i256;
+    v27.i256 = evm_keccak256 v1 64.i256;
+    mstore v1 v27 i256;
+    v28.i256 = evm_keccak256 v1 64.i256;
+    mstore v1 v28 i256;
+    v29.i256 = evm_keccak256 v1 64.i256;
+    mstore v1 v29 i256;
+    v30.i256 = evm_keccak256 v1 64.i256;
+    mstore v1 v30 i256;
+    v31.i256 = evm_keccak256 v1 64.i256;
+    v32.i256 = add v31 v2;
+    v33.i256 = add v32 v3;
+    v34.i256 = add v33 v4;
+    v35.i256 = add v34 v5;
+    v36.i256 = add v35 v6;
+    v37.i256 = add v36 v7;
+    v38.i256 = add v37 v8;
+    v39.i256 = add v38 v9;
+    v40.i256 = add v39 v10;
+    v41.i256 = add v40 v11;
+    v42.i256 = add v41 v12;
+    v43.i256 = add v42 v13;
+    v44.i256 = add v43 v14;
+    v45.i256 = add v44 v15;
+    v46.i256 = add v45 v16;
+    v47.i256 = add v46 v17;
+    v48.i256 = add v47 v18;
+    v49.i256 = add v48 v19;
+    mstore v1 v49 i256;
+    evm_return v1 32.i256;
+}
+"#,
+    )
+    .expect("module parses");
+    let backend = osaka_backend();
+    let entry = find_func(&parsed.module, "entry");
+    let prepared =
+        super::test_util::prepare_root(&parsed.module, &backend, entry).expect("prepare succeeds");
+    assert_eq!(prepared.section_plan().arena_base, 0);
+    let dumped = prepared
+        .module()
+        .func_store
+        .view(entry, |func| FuncWriter::new(entry, func).dump_string());
+    assert!(
+        dumped.contains("evm_keccak256 0.i256 64.i256"),
+        "expected hot buffer to stay at address 0 despite spill pressure:\n{dumped}"
+    );
+}
+
+#[test]
+fn pointer_difference_does_not_count_as_allocation_address() {
+    let parsed = parse_module(
+        r#"
+target = "evm-ethereum-osaka"
+
+func private %read_word(v0.i256) -> i256 {
+block0:
+    v1.i256 = evm_mload v0;
+    return v1;
+}
+
+func public %entry() -> i256 {
+block0:
+    v0.*i256 = alloca i256;
+    v1.i256 = ptr_to_int v0 i256;
+    v2.i256 = sub v1 v1;
+    v3.i256 = call %read_word v2;
+    return v3;
+}
+"#,
+    )
+    .expect("module parses");
+    let backend = osaka_backend();
+    let module = &parsed.module;
+    let funcs = module.funcs();
+    let ptr_escape = compute_ptr_escape_summaries(module, &funcs, &backend.isa);
+    let mut analyses = FxHashMap::default();
+    for &func in &funcs {
+        module.func_store.modify(func, |function| {
+            analyses.insert(
+                func,
+                compute_test_pre_analysis(function, &module.ctx, &backend, &ptr_escape),
+            );
+        });
+    }
+    let entry = find_func(module, "entry");
+    let read_word = find_func(module, "read_word");
+    let addrs = fixed_slots::allocation_addresses(module, &funcs, entry, &[], &analyses);
+    let arg = parsed.debug.value(read_word, "v0").expect("v0");
+    assert!(
+        !addrs[&read_word].contains(arg),
+        "pointer difference `p - p` (= 0) must not count as an allocation address"
+    );
 }

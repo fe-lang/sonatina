@@ -1057,6 +1057,10 @@ pub fn unroll_general(func: &mut Function, plan: &GeneralPlan) {
             if sim.exec_blocks.contains(&orig) {
                 let copy = func.dfg.make_block();
                 func.layout.insert_block_before(copy, header);
+                if orig != header {
+                    let hint = func.loop_unroll_hint(orig);
+                    func.set_loop_unroll_hint(copy, hint);
+                }
                 bmap.insert(orig, copy);
             }
         }

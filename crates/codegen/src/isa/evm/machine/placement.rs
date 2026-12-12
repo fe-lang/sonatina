@@ -46,6 +46,11 @@ use super::{
     heap_state::compute_exact_heap_base_before_malloc,
 };
 
+/// Minimum access weight for a static object at absolute word 0 to keep
+/// `arena_base == 0` (`PUSH0`) instead of yielding `[0x00, 0x40)` to fixed-slot
+/// stackify spills.
+const HOT_ZERO_WORD_OBJECT_MIN_WEIGHT: u64 = 32;
+
 #[derive(Clone, Debug)]
 pub(crate) struct EvmMemoryPlacementPlan {
     pub(crate) arena_base: u32,
@@ -53,6 +58,10 @@ pub(crate) struct EvmMemoryPlacementPlan {
     pub(crate) scratch_peak_words: u32,
     pub(crate) stable_chain_peak_words: u32,
     pub(crate) has_heap_mallocs: bool,
+    /// Keeps `arena_base == 0` when a hot static object occupies word 0 so
+    /// stackify spills go to arena spill words instead of pushing the arena to
+    /// `0x40`.
+    pub(crate) preserve_hot_zero_word: bool,
     /// The free pointer the section entry initializes, above every heap
     /// malloc's minimum base, so no heap malloc needs to clamp it.
     pub(crate) section_entry_free_ptr: Option<u32>,
@@ -531,12 +540,19 @@ pub(crate) fn compute_semantic_memory_placement(
         })
         .collect();
 
+    let preserve_hot_zero_word = semantic_plan.arena_base == 0
+        && semantic_plan
+            .funcs
+            .values()
+            .any(|plan| plan.zero_word_object_weight() >= HOT_ZERO_WORD_OBJECT_MIN_WEIGHT);
+
     EvmMemoryPlacementPlan {
         arena_base: semantic_plan.arena_base,
         global_dyn_base: semantic_plan.global_dyn_base,
         scratch_peak_words: semantic_plan.scratch_peak_words,
         stable_chain_peak_words: semantic_plan.stable_chain_peak_words,
         has_heap_mallocs,
+        preserve_hot_zero_word,
         section_entry_free_ptr,
         section_entry_reentered: entry_reentered,
         shares_free_ptr,
@@ -906,14 +922,14 @@ fn private_static_malloc_live_region(
         let mut inst_idx = 0u32;
         for inst in function.layout.iter_inst(block) {
             let uses_candidate =
-                inst != malloc_uses.malloc && malloc_uses.inst_uses_derived_value(inst);
+                !malloc_uses.is_origin_inst(inst) && malloc_uses.inst_uses_derived_value(inst);
             has_use |= uses_candidate;
             let live_after = analysis
                 .inst_liveness
                 .live_out(inst)
                 .iter()
                 .any(|value| malloc_uses.is_derived_value(value));
-            if inst == malloc_uses.malloc || uses_candidate || live_after {
+            if malloc_uses.is_origin_inst(inst) || uses_candidate || live_after {
                 segment_start.get_or_insert(inst_idx);
                 segment_end = inst_idx.checked_add(1)?;
             }
@@ -1231,6 +1247,8 @@ mod tests {
             transient_mallocs: FxHashSet::default(),
             malloc_escape_kinds,
             return_escape_caller_abs_words: 10,
+            scratch_zero_word_weight: 0,
+            stable_zero_word_weight: 0,
         }
     }
 

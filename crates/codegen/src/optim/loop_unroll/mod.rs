@@ -54,16 +54,21 @@ mod tests;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use sonatina_ir::{
-    BlockId, ControlFlowGraph, Function, Immediate, InstId, ValueId,
+    BlockId, ControlFlowGraph, Function, Immediate, InstId, LoopUnrollHint, ValueId,
     func_cursor::{CursorLocation, FuncCursor, InstInserter},
     inst::control_flow::{Br, Jump},
 };
 
 use super::{
     inst_size,
+    licm::LicmSolver,
     simplify_expr::{ConstantFacts, ExprFactProvider, SimplifiedResult, simplify_inst_with_facts},
 };
-use crate::cfg_edit::{clone_inst_before, iter_phis_in_block};
+use crate::{
+    cfg_edit::{clone_inst_before, iter_phis_in_block},
+    domtree::DomTree,
+    loop_analysis::LoopTree,
+};
 
 pub use general::{
     GeneralPlan, GeneralUnrollError, MAX_GENERAL_FUNC_INSTS, MAX_GENERAL_TRIPS,
@@ -97,10 +102,16 @@ impl LoopUnroll {
     pub fn run(&mut self, func: &mut Function) -> bool {
         let mut cfg = ControlFlowGraph::new();
         cfg.compute(func);
-        let blocks: Vec<_> = func.layout.iter_block().collect();
         let mut changed = false;
+
+        if func.has_loop_unroll_hints() {
+            changed |= run_hinted_general_unroll(func, &mut cfg);
+        }
+
+        let blocks: Vec<_> = func.layout.iter_block().collect();
         for block in blocks {
             if func.layout.is_block_inserted(block)
+                && func.loop_unroll_hint(block) != LoopUnrollHint::Never
                 && let Some(plan) = plan(func, &cfg, block, self.small)
             {
                 unroll(func, &plan);
@@ -110,6 +121,71 @@ impl LoopUnroll {
         }
         changed
     }
+}
+
+fn run_hinted_general_unroll(func: &mut Function, cfg: &mut ControlFlowGraph) -> bool {
+    let mut changed = false;
+    let mut domtree = DomTree::new();
+    let mut lpt = LoopTree::new();
+    domtree.compute(cfg);
+    lpt.compute(cfg, &domtree);
+
+    let has_always_loop = lpt
+        .loops()
+        .any(|lp| func.loop_unroll_hint(lpt.loop_header(lp)) == LoopUnrollHint::Always);
+    if !has_always_loop {
+        return false;
+    }
+
+    // Hoist loop-invariant address arithmetic (e.g. `buf + const_off`) into
+    // preheaders before cloning loop bodies so unrolled iterations share the
+    // hoisted values instead of duplicating them inside per-iteration branches.
+    if LicmSolver::new().run(func, cfg, &mut lpt) {
+        changed = true;
+        cfg.compute(func);
+        domtree.compute(cfg);
+        lpt.compute(cfg, &domtree);
+    }
+
+    let mut declined: FxHashSet<BlockId> = FxHashSet::default();
+    loop {
+        // Visit loops innermost-first so inner hinted loops unroll before outer
+        // ones; if an inner loop's trip count depends on an outer IV, its
+        // `plan_general` declines and the outer loop still gets a chance.
+        let mut unrolled_any = false;
+        for lp in lpt.loops().rev() {
+            let header = lpt.loop_header(lp);
+            if func.loop_unroll_hint(header) != LoopUnrollHint::Always || declined.contains(&header)
+            {
+                continue;
+            }
+            if let Ok(general_plan) = plan_general(
+                func,
+                cfg,
+                &domtree,
+                &lpt,
+                lp,
+                MAX_GENERAL_TRIPS,
+                MAX_GENERAL_UNROLLED_INSTS,
+                MAX_GENERAL_FUNC_INSTS,
+            ) {
+                unroll_general(func, &general_plan);
+                cfg.compute(func);
+                domtree.compute(cfg);
+                lpt.compute(cfg, &domtree);
+                declined.clear();
+                changed = true;
+                unrolled_any = true;
+                break;
+            } else {
+                declined.insert(header);
+            }
+        }
+        if !unrolled_any {
+            break;
+        }
+    }
+    changed
 }
 
 /// A loop to unroll.

@@ -505,6 +505,9 @@ fn rotate(editor: &mut CfgEditor<'_>, plan: &Plan) {
         func.dfg.replace_inst(term, Box::new(br));
     }
 
+    editor
+        .func_mut()
+        .move_loop_unroll_hint(plan.header, plan.body);
     editor.recompute_cfg();
     editor.delete_blocks_unreachable(&[plan.header]);
 }

@@ -605,7 +605,13 @@ fn evaluate_func_placement(
         &problem.must_stable,
         promoted_optional,
     );
-    let (scratch_offsets, scratch_words) = pack_objects_presorted(&workspace.scratch_pack);
+    let (mut scratch_offsets, scratch_words) = pack_objects_presorted(&workspace.scratch_pack);
+    prefer_hot_scratch_at_zero(
+        problem,
+        &workspace.scratch_pack,
+        &mut scratch_offsets,
+        scratch_words,
+    );
 
     workspace.shadow_objs.clear();
     let mut call_preserve =
@@ -650,8 +656,18 @@ fn evaluate_func_placement(
         |lhs, rhs| stable_pack_entries_conflict(stable_ctx, &workspace.stable_entries, lhs, rhs),
         &mut workspace.stable_pack,
     );
-    let stable_offsets = stable_pack.offsets;
+    let mut stable_offsets = stable_pack.offsets;
     let stable_words = stable_pack.max_used;
+    if !problem.is_recursive {
+        prefer_hot_stable_at_zero(
+            stable_ctx,
+            &workspace.stable_entries,
+            &workspace.stable_items,
+            &mut workspace.stable_pack,
+            &mut stable_offsets,
+            stable_words,
+        );
+    }
 
     let shadow_copy_words = shadow_copy_words(&call_preserve);
     debug_assert_eq!(shadow_copy_words, state.shadow_copy_words);
@@ -1058,6 +1074,120 @@ fn build_scratch_pack(
             region: obj.region.clone(),
             min_offset_words: 0,
         });
+    }
+}
+
+/// Re-packs scratch objects hottest-first when the hottest object did not land
+/// at word 0 and the re-pack preserves the exact peak word count. Placing the
+/// hottest buffer at offset 0 lets `PUSH0` / `PUSH1` address its base and low
+/// offsets when `arena_base == 0`.
+fn prefer_hot_scratch_at_zero(
+    problem: &PlacementProblem<'_>,
+    scratch_pack: &[PackedObject],
+    scratch_offsets: &mut FxHashMap<StackObjId, u32>,
+    scratch_words: u32,
+) {
+    if scratch_pack.len() < 2 {
+        return;
+    }
+    let weight_of = |id: StackObjId| {
+        problem
+            .stack
+            .obj_facts
+            .get(&id)
+            .map_or(0, |fact| fact.access_weight)
+    };
+    let Some(hottest) = scratch_pack
+        .iter()
+        .filter(|obj| obj.size_words != 0 && weight_of(obj.id) != 0)
+        .max_by(|lhs, rhs| {
+            weight_of(lhs.id)
+                .cmp(&weight_of(rhs.id))
+                .then_with(|| rhs.size_words.cmp(&lhs.size_words))
+                .then_with(|| rhs.id.as_u32().cmp(&lhs.id.as_u32()))
+        })
+    else {
+        return;
+    };
+    if scratch_offsets.get(&hottest.id).copied() == Some(0) {
+        return;
+    }
+    let mut hot_pack = scratch_pack.to_vec();
+    hot_pack.sort_unstable_by(|lhs, rhs| {
+        weight_of(rhs.id)
+            .cmp(&weight_of(lhs.id))
+            .then_with(|| lhs.size_words.cmp(&rhs.size_words))
+            .then_with(|| {
+                lhs.region
+                    .sort_key(lhs.id)
+                    .cmp(&rhs.region.sort_key(rhs.id))
+            })
+    });
+    let (hot_offsets, hot_words) = pack_objects_presorted(&hot_pack);
+    if hot_words == scratch_words && hot_offsets.get(&hottest.id).copied() == Some(0) {
+        *scratch_offsets = hot_offsets;
+    }
+}
+
+/// Re-packs static stable objects hottest-first when the hottest real object
+/// did not land at offset 0 and the re-pack preserves the exact peak word
+/// count.
+fn prefer_hot_stable_at_zero(
+    stable_ctx: StablePackCtx<'_>,
+    stable_entries: &[StablePackEntry],
+    stable_items: &[ExactPackItem<StableItemIdx>],
+    pack_workspace: &mut ExactPackWorkspace<StableItemIdx>,
+    stable_offsets: &mut FxHashMap<StackObjId, u32>,
+    stable_words: u32,
+) {
+    if stable_items.len() < 2 {
+        return;
+    }
+    let entry_rank = |entry: &StablePackEntry| match entry.member {
+        StablePackMember::Real(local_idx) => {
+            let obj = stable_ctx.sorted_objects[local_idx.index()];
+            (
+                0u8,
+                std::cmp::Reverse(obj.access_weight),
+                obj.size_words,
+                entry.sort_key,
+            )
+        }
+        StablePackMember::Shadow(_) => {
+            (1u8, std::cmp::Reverse(0), entry.size_words, entry.sort_key)
+        }
+    };
+    let Some(hottest) = stable_entries
+        .iter()
+        .filter_map(|entry| match entry.member {
+            StablePackMember::Real(local_idx) => {
+                let obj = stable_ctx.sorted_objects[local_idx.index()];
+                (obj.size_words != 0 && obj.access_weight != 0).then_some((entry.id, obj))
+            }
+            StablePackMember::Shadow(_) => None,
+        })
+        .max_by(|(lhs_id, lhs), (rhs_id, rhs)| {
+            lhs.access_weight
+                .cmp(&rhs.access_weight)
+                .then_with(|| rhs.size_words.cmp(&lhs.size_words))
+                .then_with(|| rhs_id.as_u32().cmp(&lhs_id.as_u32()))
+        })
+        .map(|(id, _)| id)
+    else {
+        return;
+    };
+    if stable_offsets.get(&hottest).copied() == Some(0) {
+        return;
+    }
+    let mut hot_items = stable_items.to_vec();
+    hot_items.sort_unstable_by_key(|item| entry_rank(&stable_entries[item.idx.index()]));
+    let hot_pack = pack_exact_with_offsets_by(
+        &hot_items,
+        |lhs, rhs| stable_pack_entries_conflict(stable_ctx, stable_entries, lhs, rhs),
+        pack_workspace,
+    );
+    if hot_pack.max_used == stable_words && hot_pack.offsets.get(&hottest).copied() == Some(0) {
+        *stable_offsets = hot_pack.offsets;
     }
 }
 
