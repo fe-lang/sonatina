@@ -697,21 +697,23 @@ pub(crate) fn estimate_loop_unroll_costs(
 }
 
 /// Compares two profitable unrolling candidates; `Ordering::Greater` means `a`
-/// should be selected before `b` (higher gas saved per added byte).
+/// should be selected before `b` (higher total gas saved per total deployed
+/// byte added across all sections/copies).
 fn compare_candidate_priority(
     a_est: UnrollCostEstimate,
+    a_total_bytes_added: i64,
     a_key: (u32, u32),
     b_est: UnrollCostEstimate,
+    b_total_bytes_added: i64,
     b_key: (u32, u32),
 ) -> Ordering {
-    let a_non_growing = a_est.bytes_added <= 0;
-    let b_non_growing = b_est.bytes_added <= 0;
+    let a_non_growing = a_total_bytes_added <= 0;
+    let b_non_growing = b_total_bytes_added <= 0;
     match (a_non_growing, b_non_growing) {
         (true, false) => Ordering::Greater,
         (false, true) => Ordering::Less,
-        (true, true) => b_est
-            .bytes_added
-            .cmp(&a_est.bytes_added)
+        (true, true) => b_total_bytes_added
+            .cmp(&a_total_bytes_added)
             .then_with(|| {
                 a_est
                     .gas_saved_total_x1024
@@ -719,10 +721,12 @@ fn compare_candidate_priority(
             })
             .then_with(|| b_key.cmp(&a_key)),
         (false, false) => {
-            let lhs = (a_est.gas_saved_total_x1024.max(0) as u128) * (b_est.bytes_added as u128);
-            let rhs = (b_est.gas_saved_total_x1024.max(0) as u128) * (a_est.bytes_added as u128);
+            let lhs = (a_est.gas_saved_total_x1024.max(0) as u128)
+                .saturating_mul(b_total_bytes_added as u128);
+            let rhs = (b_est.gas_saved_total_x1024.max(0) as u128)
+                .saturating_mul(a_total_bytes_added as u128);
             lhs.cmp(&rhs)
-                .then_with(|| b_est.bytes_added.cmp(&a_est.bytes_added))
+                .then_with(|| b_total_bytes_added.cmp(&a_total_bytes_added))
                 .then_with(|| b_key.cmp(&a_key))
         }
     }
@@ -811,7 +815,7 @@ pub fn run_loop_unroll_for_policy(
     }
 
     for _step in 0..MAX_RUNS_UNROLL_STEPS {
-        let mut best: Option<(FuncRef, usize, UnrollCostEstimate)> = None;
+        let mut best: Option<(FuncRef, usize, UnrollCostEstimate, i64, usize)> = None;
 
         for &func_ref in &runtime_funcs {
             let Some(cands) = candidates_by_func.get(&func_ref) else {
@@ -860,23 +864,31 @@ pub fn run_loop_unroll_for_policy(
                 }
                 let replace = match best {
                     None => true,
-                    Some((best_func, best_cand_idx, best_est)) => {
+                    Some((best_func, best_cand_idx, best_est, best_total_bytes_added, _)) => {
                         let best_header = candidates_by_func[&best_func][best_cand_idx].header;
                         compare_candidate_priority(
                             est,
+                            total_bytes_added,
                             (func_ref.as_u32(), cand.header.0),
                             best_est,
+                            best_total_bytes_added,
                             (best_func.as_u32(), best_header.0),
                         ) == Ordering::Greater
                     }
                 };
                 if replace {
-                    best = Some((func_ref, cand_idx, est));
+                    best = Some((
+                        func_ref,
+                        cand_idx,
+                        est,
+                        total_bytes_added,
+                        total_deployed_copies,
+                    ));
                 }
             }
         }
 
-        let Some((func_ref, cand_idx, est)) = best else {
+        let Some((func_ref, cand_idx, est, total_bytes_added, deployed_copies)) = best else {
             break;
         };
 
@@ -905,7 +917,7 @@ pub fn run_loop_unroll_for_policy(
             section_unrolled_loops[sec_idx] += 1;
         }
 
-        let break_even = breakeven_runs(est.gas_saved_total, est.bytes_added);
+        let break_even = breakeven_runs(est.gas_saved_total, total_bytes_added);
         debug!(
             target: "sonatina.optim.cost_policy",
             func = %func_name,
@@ -914,6 +926,8 @@ pub fn run_loop_unroll_for_policy(
             freq_x1024 = est.freq_x1024,
             raw_bytes_added = est.raw_bytes_added,
             bytes_added = est.bytes_added,
+            deployed_copies,
+            total_bytes_added,
             gas_saved_per_entry = est.gas_saved_per_entry,
             gas_saved_total = est.gas_saved_total,
             breakeven_runs = ?break_even,
