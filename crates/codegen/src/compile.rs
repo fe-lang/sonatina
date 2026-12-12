@@ -159,6 +159,7 @@ pub struct EvmCompiler {
     emit_symbol_table: bool,
     emit_observability: bool,
     emit_lowering: bool,
+    emit_geas: bool,
 }
 
 impl EvmCompiler {
@@ -174,6 +175,11 @@ impl EvmCompiler {
 
     pub fn with_lowering_record(mut self, on: bool) -> Self {
         self.emit_lowering = on;
+        self
+    }
+
+    pub fn with_geas(mut self, on: bool) -> Self {
+        self.emit_geas = on;
         self
     }
 }
@@ -201,6 +207,7 @@ impl Backend for EvmCompiler {
             emit_symtab: self.emit_symbol_table,
             emit_observability: self.emit_observability,
             emit_lowering: self.emit_lowering,
+            emit_geas: self.emit_geas,
             ..CompileOptions::default()
         };
         compile_all_objects(module, &backend, &opts)
@@ -243,6 +250,12 @@ impl EvmCompile {
     /// emitted from, and how it is laid out. It does not affect the bytes.
     pub fn with_lowering_record(mut self, on: bool) -> Self {
         self.inner.backend = self.inner.backend.with_lowering_record(on);
+        self
+    }
+
+    /// Include geas source in each compiled section without changing its bytes.
+    pub fn with_geas(mut self, on: bool) -> Self {
+        self.inner.backend = self.inner.backend.with_geas(on);
         self
     }
 

@@ -40,6 +40,34 @@ jobs:
       - run: rustfmt --edition 2024 crates/sp1/runtime/src/lib.rs --check
       - run: cargo fmt --manifest-path tests/sp1/Cargo.toml -- --check
 
+  geas:
+    name: Geas round trips
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: actions/checkout@v4
+        with:
+          repository: fjl/geas
+          ref: b2e2b0003c01765e5a9bd68d992dddfc2067d0b0
+          path: .geas
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: .geas/go.mod
+          cache-dependency-path: .geas/go.sum
+      - name: Build pinned geas
+        working-directory: .geas
+        run: go build -o "$RUNNER_TEMP/geas" ./cmd/geas
+      - name: Check EVM and lowering-record round trips
+        run: cargo test --locked -p sonatina-codegen --test evm --test lowering_record
+        env:
+          SONATINA_GEAS: ${{ runner.temp }}/geas
+
   clippy:
     name: Clippy
     runs-on: ubuntu-latest

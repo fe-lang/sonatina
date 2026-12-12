@@ -92,7 +92,20 @@ cargo run -p sonatina-cli -- optimize -p input.sntn
 cargo run -p sonatina-cli -- build -O s -p input.sntn
 ```
 
+`cargo run -p sonatina-cli -- build --emit-geas input.sntn` also writes
+`input.evm.geas`, a self-contained listing of the selected bytecode section.
+Reassemble it with `geas -a -bin input.evm.geas`. The library exposes the
+same listing as `SectionArtifact::geas` when enabled with
+`EvmCompile::with_geas(true)` or `CompileOptions::emit_geas`.
+Use `GeasSource::display_with_header(Some(text))` to supply your own comment.
+The CLI includes the Sonatina checkout revision when available. Set
+`SONATINA_BUILD_REV` during the build to override it, or set it to an empty
+string for a listing without a revision.
+
 ## Tests
+
+Set `SONATINA_GEAS` to the path of the geas executable to enable assembly
+in the EVM round-trip tests.
 
 ```sh
 ./test_all.sh

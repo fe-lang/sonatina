@@ -516,6 +516,7 @@ pub struct SectionArtifact {
     pub symtab: FxHashMap<SymbolId, SymbolDef>,
     pub observability: Option<SectionObservability>,
     pub lowering: Option<SectionLowering>,
+    pub geas: Option<super::GeasSource>,
 }
 
 #[derive(Debug, Clone)]
