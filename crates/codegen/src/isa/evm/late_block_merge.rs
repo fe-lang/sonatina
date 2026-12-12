@@ -48,7 +48,6 @@ struct TailDonor {
 struct TailGroup {
     donors: Vec<TailDonor>,
     suffix_len: usize,
-    suffix_size: usize,
     first_order_idx: usize,
     savings: isize,
 }
@@ -133,7 +132,7 @@ fn run_common_tail_merge(
     )
 }
 
-fn compose(a: StackSummary, b: StackSummary) -> StackSummary {
+pub(crate) fn compose(a: StackSummary, b: StackSummary) -> StackSummary {
     let req_from_a_for_b = (i32::from(b.min_before) - i32::from(a.delta)).max(0) as u16;
     let delta = i32::from(a.delta) + i32::from(b.delta);
     StackSummary {
@@ -142,7 +141,7 @@ fn compose(a: StackSummary, b: StackSummary) -> StackSummary {
     }
 }
 
-fn opcode_stack_summary(op: OpCode) -> StackSummary {
+pub(crate) fn opcode_stack_summary(op: OpCode) -> StackSummary {
     let byte = op as u8;
     if (OpCode::PUSH0 as u8..=OpCode::PUSH32 as u8).contains(&byte) {
         return StackSummary {
@@ -811,114 +810,158 @@ impl LateBlockMerge {
         block_order: &[BlockId],
         runs_target: Option<RunsTarget>,
     ) -> Option<TailGroup> {
-        let order_index: FxHashMap<BlockId, usize> = block_order
-            .iter()
-            .copied()
-            .enumerate()
-            .map(|(idx, block)| (block, idx))
-            .collect();
-        let mut terminal_blocks: Vec<(BlockId, usize)> = Vec::new();
-        for &block in block_order {
+        struct TerminalBlockInfo {
+            block: BlockId,
+            order_idx: usize,
+            insts: Vec<VCodeInst>,
+            is_trap: bool,
+        }
+
+        struct SuffixPartition {
+            members: Vec<usize>,
+            depth: usize,
+            summary: StackSummary,
+            suffix_size: usize,
+        }
+
+        let skip_non_trap = matches!(runs_target, Some(RunsTarget::MaxRuntime));
+        let mut blocks: Vec<TerminalBlockInfo> = Vec::new();
+        for (order_idx, &block) in block_order.iter().enumerate() {
             let insts = block_insts(vcode, block);
             let Some(&last) = insts.last() else {
                 continue;
             };
-            if is_non_fallthrough_terminal(vcode.insts[last]) && insts.len() >= 2 {
-                terminal_blocks.push((block, insts.len()));
+            let last_op = vcode.insts[last];
+            if !is_non_fallthrough_terminal(last_op) || insts.len() < 2 {
+                continue;
             }
-        }
-        // Common tail merging needs at least two distinct terminal blocks, and
-        // no shared suffix can be longer than the second-longest terminal block
-        // (minus 1 for the mandatory fallthrough prefix instruction).
-        if terminal_blocks.len() < 2 {
-            return None;
-        }
-        let mut max1 = 0usize;
-        let mut max2 = 0usize;
-        for &(_, len) in &terminal_blocks {
-            if len >= max1 {
-                max2 = max1;
-                max1 = len;
-            } else if len > max2 {
-                max2 = len;
+            let is_trap = matches!(last_op, OpCode::REVERT | OpCode::INVALID);
+            if skip_non_trap && !is_trap {
+                continue;
             }
+            blocks.push(TerminalBlockInfo {
+                block,
+                order_idx,
+                insts,
+                is_trap,
+            });
         }
-        let max_shared_suffix_len = max2.saturating_sub(1);
-        if max_shared_suffix_len == 0 {
+        if blocks.len() < 2 {
             return None;
         }
 
-        let mut groups: FxHashMap<Vec<InstKey>, TailGroup> = FxHashMap::default();
+        // Partition terminal blocks backwards one instruction at a time (lazy
+        // reverse suffix trie), dropping singleton branches immediately and
+        // maintaining the suffix's StackSummary via associative backward
+        // `compose`. Each instruction is visited at most once in O(total_insts)
+        // time and O(blocks) working memory rather than materializing O(L^2)
+        // suffix vectors.
+        let mut worklist = vec![SuffixPartition {
+            members: (0..blocks.len()).collect(),
+            depth: 0,
+            summary: StackSummary::default(),
+            suffix_size: 0,
+        }];
+        let mut best: Option<TailGroup> = None;
 
-        for (block, _) in terminal_blocks {
-            let insts = block_insts(vcode, block);
-            let min_start = insts.len().saturating_sub(max_shared_suffix_len).max(1);
-            for start in min_start..insts.len() {
-                let prefix = &insts[..start];
-                let suffix = &insts[start..];
-                let Some(&prefix_last) = prefix.last() else {
-                    continue;
-                };
-                if !may_fall_through(vcode.insts[prefix_last]) {
+        while let Some(part) = worklist.pop() {
+            let next_suffix_len = part.depth + 1;
+            let mut buckets: FxHashMap<InstKey, (OpCode, usize, Vec<usize>)> = FxHashMap::default();
+            for blk_idx in part.members {
+                let blk = &blocks[blk_idx];
+                let inst = blk.insts[blk.insts.len() - next_suffix_len];
+                let op = vcode.insts[inst];
+                if (op as u8) == (OpCode::JUMPDEST as u8) {
                     continue;
                 }
-
-                let Some(region) = analyze_region(vcode, suffix) else {
+                let Some(key) = inst_key(vcode, inst) else {
                     continue;
                 };
-                if region.summary.min_before != 0 {
-                    continue;
-                }
-
-                let entry = groups.entry(region.key).or_insert_with(|| TailGroup {
-                    donors: Vec::new(),
-                    suffix_len: suffix.len(),
-                    suffix_size: region.estimated_size,
-                    first_order_idx: order_index[&block],
-                    savings: 0,
-                });
-                entry.donors.push(TailDonor { block, start });
-                entry.first_order_idx = entry.first_order_idx.min(order_index[&block]);
+                let size = inst_estimated_size(vcode, inst);
+                buckets
+                    .entry(key)
+                    .or_insert_with(|| (op, size, Vec::new()))
+                    .2
+                    .push(blk_idx);
             }
-        }
 
-        let mut candidates: Vec<_> = groups
-            .into_values()
-            .filter_map(|mut group| {
-                if group.donors.len() < 2 {
-                    return None;
+            for (_key, (op, inst_size, mut sub_members)) in buckets {
+                if sub_members.len() < 2 {
+                    continue;
                 }
+                let new_summary = compose(opcode_stack_summary(op), part.summary);
+                let new_suffix_size = part.suffix_size + inst_size;
 
-                let k = isize::try_from(group.donors.len()).expect("tail donor count overflow");
-                let suffix_size =
-                    isize::try_from(group.suffix_size).expect("tail suffix size overflow");
-                group.savings = (k - 1) * suffix_size - k * 6 - 1;
-                if group.savings < 2 {
-                    return None;
-                }
-                if let Some(target) = runs_target {
-                    let donor_insts = block_insts(vcode, group.donors[0].block);
-                    let is_trap_tail = donor_insts.last().is_some_and(|&inst| {
-                        matches!(vcode.insts[inst], OpCode::REVERT | OpCode::INVALID)
-                    });
-                    // Trap tails have zero happy-path gas cost; normal tails pay
-                    // PUSH2 + JUMP + JUMPDEST = 12 gas per execution.
-                    if !is_trap_tail && !target.pays(-12, -(group.savings as i64)) {
-                        return None;
+                if new_summary.min_before == 0 {
+                    let mut donors = Vec::new();
+                    let mut first_order_idx = usize::MAX;
+                    for &blk_idx in &sub_members {
+                        let blk = &blocks[blk_idx];
+                        let start = blk.insts.len() - next_suffix_len;
+                        debug_assert!(start >= 1);
+                        if may_fall_through(vcode.insts[blk.insts[start - 1]]) {
+                            donors.push(TailDonor {
+                                block: blk.block,
+                                start,
+                            });
+                            first_order_idx = first_order_idx.min(blk.order_idx);
+                        }
+                    }
+
+                    if donors.len() >= 2 {
+                        let k = isize::try_from(donors.len()).expect("tail donor count overflow");
+                        let suffix_size =
+                            isize::try_from(new_suffix_size).expect("tail suffix size overflow");
+                        let savings = (k - 1) * suffix_size - k * 6 - 1;
+                        let eligible = savings >= 2
+                            && match runs_target {
+                                None => true,
+                                Some(target) => {
+                                    // All members in `sub_members` matched at depth 0,
+                                    // so they share the exact same terminal opcode.
+                                    let is_trap_tail = blocks[sub_members[0]].is_trap;
+                                    // Trap tails have zero happy-path gas cost; normal
+                                    // tails pay PUSH2 + JUMP + JUMPDEST = 12 gas.
+                                    is_trap_tail || target.pays(-12, -(savings as i64))
+                                }
+                            };
+                        if eligible {
+                            let candidate = TailGroup {
+                                donors,
+                                suffix_len: next_suffix_len,
+                                first_order_idx,
+                                savings,
+                            };
+                            let replace = best.as_ref().is_none_or(|cur| {
+                                candidate
+                                    .savings
+                                    .cmp(&cur.savings)
+                                    .then_with(|| candidate.suffix_len.cmp(&cur.suffix_len))
+                                    .then_with(|| {
+                                        cur.first_order_idx.cmp(&candidate.first_order_idx)
+                                    })
+                                    == std::cmp::Ordering::Greater
+                            });
+                            if replace {
+                                best = Some(candidate);
+                            }
+                        }
                     }
                 }
-                Some(group)
-            })
-            .collect();
 
-        candidates.sort_by(|a, b| {
-            b.savings
-                .cmp(&a.savings)
-                .then_with(|| b.suffix_len.cmp(&a.suffix_len))
-                .then_with(|| a.first_order_idx.cmp(&b.first_order_idx))
-        });
+                sub_members.retain(|&blk_idx| blocks[blk_idx].insts.len() >= next_suffix_len + 2);
+                if sub_members.len() >= 2 {
+                    worklist.push(SuffixPartition {
+                        members: sub_members,
+                        depth: next_suffix_len,
+                        summary: new_summary,
+                        suffix_size: new_suffix_size,
+                    });
+                }
+            }
+        }
 
-        candidates.into_iter().next()
+        best
     }
 
     fn apply_tail_group(
@@ -1595,5 +1638,68 @@ mod tests {
                 fixup: FixupKey::None,
             })
         );
+    }
+
+    #[test]
+    fn common_tail_merge_scales_linearly_on_two_long_return_blocks() {
+        let build_two_long_return_blocks = || {
+            let mut vcode = VCode::<OpCode>::default();
+            let entry = BlockId(0);
+            let b1 = BlockId(1);
+            let b2 = BlockId(2);
+            push_block(&mut vcode, entry, b1);
+            vcode.add_inst_to_block(OpCode::JUMPI, None, entry);
+            push_block(&mut vcode, entry, b2);
+            vcode.add_inst_to_block(OpCode::JUMP, None, entry);
+
+            // Two distinct 2,000-inst blocks sharing a 1,500-inst stack-closed
+            // logging tail followed by RETURN. With O(L^2) suffix Vecs this
+            // would allocate millions of InstKeys; reverse partition refinement
+            // handles both MaxRuntime (skipping RETURN) and Size (merging) in
+            // linear time.
+            push_imm(&mut vcode, b1, &[0x01]);
+            vcode.add_inst_to_block(OpCode::POP, None, b1);
+            push_imm(&mut vcode, b2, &[0x02]);
+            vcode.add_inst_to_block(OpCode::POP, None, b2);
+            for (b, seed) in [(b1, 0x10u8), (b2, 0x20u8)] {
+                for i in 0..250u16 {
+                    push_imm(&mut vcode, b, &[seed, (i & 0xff) as u8]);
+                    vcode.add_inst_to_block(OpCode::POP, None, b);
+                }
+            }
+            for b in [b1, b2] {
+                for _ in 0..500 {
+                    vcode.add_inst_to_block(OpCode::PUSH0, None, b);
+                    vcode.add_inst_to_block(OpCode::PUSH0, None, b);
+                    vcode.add_inst_to_block(OpCode::LOG0, None, b);
+                }
+                vcode.add_inst_to_block(OpCode::PUSH0, None, b);
+                vcode.add_inst_to_block(OpCode::PUSH0, None, b);
+                vcode.add_inst_to_block(OpCode::RETURN, None, b);
+            }
+            (vcode, vec![entry, b1, b2], entry)
+        };
+
+        // MaxRuntime skips non-trap RETURN tails upfront without merging.
+        let (mut vcode_max, mut order_max, entry) = build_two_long_return_blocks();
+        assert!(!run_late_block_merge_for_runs(
+            &mut vcode_max,
+            &mut order_max,
+            entry,
+            LateCleanupProfile::Speed,
+            Some(RunsTarget::MaxRuntime),
+        ));
+        assert_eq!(order_max.len(), 3);
+
+        // Min-size mode merges the 1,503-inst shared tail in linear time.
+        let (mut vcode_size, mut order_size, entry) = build_two_long_return_blocks();
+        assert!(run_late_block_merge_for_runs(
+            &mut vcode_size,
+            &mut order_size,
+            entry,
+            LateCleanupProfile::Size,
+            Some(RunsTarget::Finite(0)),
+        ));
+        assert_eq!(order_size.len(), 4);
     }
 }

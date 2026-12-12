@@ -1371,3 +1371,181 @@ object @Contract {
         "COLD must scale unroll breakeven by ~16x, got normal={normal_be}, cold={cold_be} ({ratio:.1}x)"
     );
 }
+
+#[test]
+fn shared_helper_ranking_accounts_for_all_deployed_copies() {
+    use crate::{
+        isa::evm::{EvmCostPolicy, RunsTarget},
+        optim::evm_cost::{collect_runtime_sections, estimate_function_bytes},
+    };
+
+    // Two runtime sections (ContractA and ContractB) each have:
+    // - a section-local hot loop (%local_a, %local_b) executed at freq 1.0
+    // - a shared helper (%shared) emitted in BOTH sections (2 deployed copies),
+    //   called under a 3-way br_table in ContractA (freq 1/3) and ContractB
+    //   (freq 1/3) -> total freq = 2/3, so gas_saved_total = (2/3) * G across
+    //   2 * B total deployed bytes -> gas/total_byte = (1/3) * G / B.
+    //   Wait: even stronger, put %shared in 2-arm br_table in each section ->
+    //   total freq = 0.5 + 0.5 = 1.0 across 2 * B deployed bytes -> (0.5) * G / B,
+    //   whereas %local_a and %local_b each have freq 0.75? Or simply:
+    //   %local_a and %local_b run at freq 1.0 (G / B each), while %shared runs
+    //   under a 3-arm br_table in each section (total freq = 2/3, or 2-arm ->
+    //   total freq = 1.0 -> with 1-copy bytes it tied/beat local, with 2-copy
+    //   bytes it has half the gas/byte of local!).
+    //   With 3-way dispatch for %local (Wait: make %shared called in BOTH
+    //   sections under a 2-arm switch + extra call, say freq 0.75 in each ->
+    //   total freq = 1.5 > 1.0!).
+    //   - Old bug (dividing by 1-copy B): %shared scored 1.5 * G / B > 1.0 * G / B
+    //     for %local_a and %local_b, so %shared unrolled FIRST and consumed both
+    //     sections' tight budgets!
+    //   - Fixed (dividing by 2-copy 2*B): %shared scores 1.5 * G / (2 * B) =
+    //     0.75 * G / B < 1.0 * G / B, so %local_a and %local_b unroll FIRST!
+    let src = r#"
+target = "evm-ethereum-osaka"
+
+func private %shared(v0.i256) -> i256 {
+block0:
+    jump block1;
+block1:
+    v1.i256 = phi (0.i256 block0) (v4 block1);
+    v2.i256 = phi (v0 block0) (v3 block1);
+    mstore 0.i256 v2 i256;
+    v3.i256 = evm_keccak256 0.i256 32.i256;
+    v4.i256 = add v1 1.i256;
+    v5.i1 = lt v4 8.i256;
+    br v5 block1 block2;
+block2:
+    return v3;
+}
+
+func private %local_a(v0.i256) -> i256 {
+block0:
+    jump block1;
+block1:
+    v1.i256 = phi (0.i256 block0) (v4 block1);
+    v2.i256 = phi (v0 block0) (v3 block1);
+    mstore 0.i256 v2 i256;
+    v3.i256 = evm_keccak256 0.i256 32.i256;
+    v4.i256 = add v1 1.i256;
+    v5.i1 = lt v4 8.i256;
+    br v5 block1 block2;
+block2:
+    return v3;
+}
+
+func private %local_b(v0.i256) -> i256 {
+block0:
+    jump block1;
+block1:
+    v1.i256 = phi (0.i256 block0) (v4 block1);
+    v2.i256 = phi (v0 block0) (v3 block1);
+    mstore 0.i256 v2 i256;
+    v3.i256 = evm_keccak256 0.i256 32.i256;
+    v4.i256 = add v1 1.i256;
+    v5.i1 = lt v4 8.i256;
+    br v5 block1 block2;
+block2:
+    return v3;
+}
+
+func public %rt_a() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = call %local_a v0;
+    br_table v0 block4 (0.i256 block1) (1.i256 block2) (2.i256 block3);
+block1:
+    v2.i256 = call %shared v1;
+    mstore 0.i256 v2 i256;
+    evm_return 0.i256 32.i256;
+block2:
+    v3.i256 = call %shared v1;
+    mstore 0.i256 v3 i256;
+    evm_return 0.i256 32.i256;
+block3:
+    mstore 0.i256 v1 i256;
+    evm_return 0.i256 32.i256;
+block4:
+    evm_revert 0.i256 0.i256;
+}
+
+func public %rt_b() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = call %local_b v0;
+    br_table v0 block4 (0.i256 block1) (1.i256 block2) (2.i256 block3);
+block1:
+    v2.i256 = call %shared v1;
+    mstore 0.i256 v2 i256;
+    evm_return 0.i256 32.i256;
+block2:
+    v3.i256 = call %shared v1;
+    mstore 0.i256 v3 i256;
+    evm_return 0.i256 32.i256;
+block3:
+    mstore 0.i256 v1 i256;
+    evm_return 0.i256 32.i256;
+block4:
+    evm_revert 0.i256 0.i256;
+}
+
+object @ContractA {
+  section runtime {
+    entry %rt_a;
+  }
+}
+
+object @ContractB {
+  section runtime {
+    entry %rt_b;
+  }
+}
+"#;
+    // Each contract calls %shared in 2 of 3 switch arms -> freq = 2/3 per
+    // contract -> total freq = 4/3 (> 1.0 for %local_a / %local_b!), across
+    // 2 deployed copies -> effective gas/byte = (4/3)/2 = 2/3 < 1.0.
+    // Give each section just enough headroom for ONE unrolled loop (not two).
+    let module = parse(src);
+    let shared = find_func(&module, "shared");
+    let local_a = find_func(&module, "local_a");
+    let local_b = find_func(&module, "local_b");
+
+    let one_unroll_bytes = module.func_store.view(local_a, |f| {
+        super::estimate_loop_unroll_costs(f, sonatina_ir::module::FuncHints::empty())[0]
+            .1
+            .bytes_added as usize
+    });
+    let sections = collect_runtime_sections(&module, RunsTarget::MaxRuntime);
+    let base_sec_bytes: usize = sections[0]
+        .funcs
+        .iter()
+        .map(|&f| {
+            module.func_store.view(f, |func| {
+                estimate_function_bytes(func, RunsTarget::MaxRuntime)
+            })
+        })
+        .sum();
+    // Budget allows 1 unroll per section, not 2.
+    let tight_budget = base_sec_bytes + one_unroll_bytes + one_unroll_bytes / 2;
+
+    run_loop_unroll_for_policy(
+        &module,
+        EvmCostPolicy::max_runtime(),
+        &RuntimeSizeBudget::uniform(tight_budget),
+    );
+
+    assert_eq!(
+        count_loops(&module, local_a),
+        0,
+        "section-local hot loop %local_a (1.0 gas/byte) must unroll before 2-copy %shared (0.67 gas/byte)"
+    );
+    assert_eq!(
+        count_loops(&module, local_b),
+        0,
+        "section-local hot loop %local_b (1.0 gas/byte) must unroll before 2-copy %shared (0.67 gas/byte)"
+    );
+    assert_eq!(
+        count_loops(&module, shared),
+        1,
+        "2-copy %shared must remain rolled when tight per-section budgets are better spent on local loops"
+    );
+}

@@ -11,9 +11,9 @@ use super::{
     emit::{dup_op, push_immediate_u256, push_op},
     is_plain_inst, is_push_opcode,
     late_block_merge::{
-        FixupKey, InstKey, StackSummary, block_insts, inst_estimated_size, inst_key,
-        is_non_fallthrough_terminal, layout_fallthrough_targets, replace_block_insts,
-        sequence_summary,
+        FixupKey, InstKey, StackSummary, block_insts, compose, inst_estimated_size, inst_key,
+        is_non_fallthrough_terminal, layout_fallthrough_targets, opcode_stack_summary,
+        replace_block_insts, sequence_summary,
     },
     opcode::OpCode,
     referenced_insn_label_targets, u256_to_be,
@@ -425,6 +425,19 @@ fn select_best_parameterized_payload_group(
             )
         }));
     for (source, vcode, block_order) in sources {
+        let allow_return_for_source = allow_return
+            && match (cost_policy, source) {
+                (Some(policy), PayloadSource::Function(idx)) => {
+                    let func_ref = lowered[idx].0;
+                    !policy
+                        .effective_runs_for_hints(module.ctx.func_hints(func_ref))
+                        .is_max_runtime()
+                }
+                (Some(policy), PayloadSource::SectionUnit(_)) => {
+                    !policy.target_runs.is_max_runtime()
+                }
+                (None, _) => true,
+            };
         let label_targets = referenced_insn_label_targets(vcode);
         for (order_idx, &block) in block_order.iter().enumerate() {
             if let Some(occurrence) = analyze_payload_occurrence(
@@ -433,7 +446,7 @@ fn select_best_parameterized_payload_group(
                 block,
                 order_idx,
                 &label_targets,
-                allow_return,
+                allow_return_for_source,
             ) {
                 if let Some(addresses) = relative_payload_addresses(&occurrence, vcode) {
                     occurrences_by_layout
@@ -724,14 +737,27 @@ fn parse_literal_segment(
     insts: &[VCodeInst],
     end: usize,
 ) -> Option<LiteralSegment> {
+    // Walk backwards maintaining the stack summary in O(1) per instruction;
+    // any non-pure instruction invalidates all longer suffixes immediately.
+    let mut summary = StackSummary::default();
     for start in (0..end).rev() {
-        let segment = &insts[start..end];
-        if is_pure_literal_segment(vcode, label_targets, segment) {
+        let inst = insts[start];
+        if !is_pure_literal_inst(vcode, label_targets, inst) {
+            return None;
+        }
+        summary = compose(opcode_stack_summary(vcode.insts[inst]), summary);
+        if summary
+            == (StackSummary {
+                min_before: 0,
+                delta: 1,
+            })
+        {
+            let segment = &insts[start..end];
             let mut key = Vec::with_capacity(segment.len());
             let mut estimated_size = 0;
-            for &inst in segment {
-                key.push(inst_key(vcode, inst)?);
-                estimated_size += inst_estimated_size(vcode, inst);
+            for &seg_inst in segment {
+                key.push(inst_key(vcode, seg_inst)?);
+                estimated_size += inst_estimated_size(vcode, seg_inst);
             }
             return Some(LiteralSegment {
                 start,
@@ -743,23 +769,6 @@ fn parse_literal_segment(
     }
 
     None
-}
-
-fn is_pure_literal_segment(
-    vcode: &VCode<OpCode>,
-    label_targets: &FxHashSet<VCodeInst>,
-    insts: &[VCodeInst],
-) -> bool {
-    !insts.is_empty()
-        && insts
-            .iter()
-            .copied()
-            .all(|inst| is_pure_literal_inst(vcode, label_targets, inst))
-        && sequence_summary(vcode, insts)
-            == StackSummary {
-                min_before: 0,
-                delta: 1,
-            }
 }
 
 fn is_pure_literal_inst(
