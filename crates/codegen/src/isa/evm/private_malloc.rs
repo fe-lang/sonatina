@@ -8,6 +8,9 @@ use sonatina_ir::{
 
 use super::{memory_plan::WORD_BYTES, prepare::value_imm_u32};
 
+const MAX_OFFSET_QUERY_DEPTH: usize = 128;
+const MAX_OFFSET_QUERY_VISITS: usize = 1024;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PrivateMallocUseInfo {
     requires_exact_heap_base: bool,
@@ -537,8 +540,8 @@ impl<'a> PrivateMallocUseAnalysis<'a> {
             return Some(0);
         }
 
-        let offset = u32::try_from(self.derived_const_offset(addr)?).ok()?;
-        let end = offset.checked_add(len)?;
+        let (_, max_offset) = self.derived_offset_range(addr)?;
+        let end = max_offset.checked_add(len)?;
         (end <= alloc_size.bytes(self.function)?).then_some(end)
     }
 
@@ -564,81 +567,540 @@ impl<'a> PrivateMallocUseAnalysis<'a> {
         (alloc_size.matches_value(len) && self.derived_const_offset(addr) == Some(0)).then_some(0)
     }
 
+    fn derived_offset_range(&self, value: ValueId) -> Option<(u32, u32)> {
+        if let Some(offset) = self.derived_const_offset(value) {
+            let offset = u32::try_from(offset).ok()?;
+            return Some((offset, offset));
+        }
+        let mut derived_cache = FxHashMap::default();
+        let mut range_cache = FxHashMap::default();
+        self.derived_offset_range_impl(
+            value,
+            &mut FxHashSet::default(),
+            &mut derived_cache,
+            &mut range_cache,
+        )
+        .0
+    }
+
+    fn derived_offset_range_impl(
+        &self,
+        value: ValueId,
+        visiting: &mut FxHashSet<ValueId>,
+        derived_cache: &mut FxHashMap<ValueId, Option<(u32, u32)>>,
+        range_cache: &mut FxHashMap<ValueId, Option<(u32, u32)>>,
+    ) -> (Option<(u32, u32)>, bool) {
+        if !self.derived_values.contains(&value) {
+            return (None, false);
+        }
+        if let Some(&cached) = derived_cache.get(&value) {
+            return (cached, false);
+        }
+        if visiting.len() >= MAX_OFFSET_QUERY_DEPTH || !visiting.insert(value) {
+            return (None, true);
+        }
+
+        let (range, hit_cycle) = if matches!(self.origin, PrivateOrigin::Arg(arg) if arg == value) {
+            (Some((0, 0)), false)
+        } else {
+            match self.function.dfg.get_value(value) {
+                Some(Value::Inst {
+                    inst, result_idx, ..
+                }) if self.is_origin_inst(*inst) && *result_idx == 0 => (Some((0, 0)), false),
+                Some(Value::Inst {
+                    inst, result_idx, ..
+                }) => match self.resolve(*inst) {
+                    EvmInstKind::Bitcast(cast) => self.derived_offset_range_impl(
+                        *cast.from(),
+                        visiting,
+                        derived_cache,
+                        range_cache,
+                    ),
+                    EvmInstKind::IntToPtr(cast) => self.derived_offset_range_impl(
+                        *cast.from(),
+                        visiting,
+                        derived_cache,
+                        range_cache,
+                    ),
+                    EvmInstKind::PtrToInt(cast) => self.derived_offset_range_impl(
+                        *cast.from(),
+                        visiting,
+                        derived_cache,
+                        range_cache,
+                    ),
+                    EvmInstKind::Add(add) => self.add_offset_range(
+                        *add.lhs(),
+                        *add.rhs(),
+                        visiting,
+                        derived_cache,
+                        range_cache,
+                    ),
+                    EvmInstKind::Uaddo(add) if *result_idx == 0 => self.add_offset_range(
+                        *add.lhs(),
+                        *add.rhs(),
+                        visiting,
+                        derived_cache,
+                        range_cache,
+                    ),
+                    EvmInstKind::Saddo(add) if *result_idx == 0 => self.add_offset_range(
+                        *add.lhs(),
+                        *add.rhs(),
+                        visiting,
+                        derived_cache,
+                        range_cache,
+                    ),
+                    EvmInstKind::Sub(sub) => self.sub_offset_range(
+                        *sub.lhs(),
+                        *sub.rhs(),
+                        visiting,
+                        derived_cache,
+                        range_cache,
+                    ),
+                    EvmInstKind::Usubo(sub) if *result_idx == 0 => self.sub_offset_range(
+                        *sub.lhs(),
+                        *sub.rhs(),
+                        visiting,
+                        derived_cache,
+                        range_cache,
+                    ),
+                    EvmInstKind::Ssubo(sub) if *result_idx == 0 => self.sub_offset_range(
+                        *sub.lhs(),
+                        *sub.rhs(),
+                        visiting,
+                        derived_cache,
+                        range_cache,
+                    ),
+                    EvmInstKind::Phi(phi) => {
+                        let mut args = phi.args().iter();
+                        if let Some((first, _)) = args.next() {
+                            let (first_range, mut any_cycle) = self.derived_offset_range_impl(
+                                *first,
+                                visiting,
+                                derived_cache,
+                                range_cache,
+                            );
+                            if let Some((mut lo, mut hi)) = first_range {
+                                let mut ok = true;
+                                for (arg, _) in args {
+                                    let (arg_range, cyc) = self.derived_offset_range_impl(
+                                        *arg,
+                                        visiting,
+                                        derived_cache,
+                                        range_cache,
+                                    );
+                                    any_cycle |= cyc;
+                                    if let Some((a_lo, a_hi)) = arg_range {
+                                        lo = lo.min(a_lo);
+                                        hi = hi.max(a_hi);
+                                    } else {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                (ok.then_some((lo, hi)), any_cycle)
+                            } else {
+                                (None, any_cycle)
+                            }
+                        } else {
+                            (None, false)
+                        }
+                    }
+                    _ => (None, false),
+                },
+                _ => (None, false),
+            }
+        };
+        visiting.remove(&value);
+        if range.is_some() || !hit_cycle {
+            derived_cache.insert(value, range);
+        }
+        (range, hit_cycle)
+    }
+
+    fn add_offset_range(
+        &self,
+        lhs: ValueId,
+        rhs: ValueId,
+        visiting: &mut FxHashSet<ValueId>,
+        derived_cache: &mut FxHashMap<ValueId, Option<(u32, u32)>>,
+        range_cache: &mut FxHashMap<ValueId, Option<(u32, u32)>>,
+    ) -> (Option<(u32, u32)>, bool) {
+        let ((base_opt, hit_cycle), delta_val) =
+            if self.derived_values.contains(&lhs) && !self.derived_values.contains(&rhs) {
+                (
+                    self.derived_offset_range_impl(lhs, visiting, derived_cache, range_cache),
+                    rhs,
+                )
+            } else if !self.derived_values.contains(&lhs) && self.derived_values.contains(&rhs) {
+                (
+                    self.derived_offset_range_impl(rhs, visiting, derived_cache, range_cache),
+                    lhs,
+                )
+            } else {
+                return (None, false);
+            };
+        let Some(base) = base_opt else {
+            return (None, hit_cycle);
+        };
+        let Some(delta) = self.value_u32_range(delta_val, range_cache) else {
+            return (None, hit_cycle);
+        };
+        (
+            base.0.checked_add(delta.0).zip(base.1.checked_add(delta.1)),
+            hit_cycle,
+        )
+    }
+
+    fn sub_offset_range(
+        &self,
+        lhs: ValueId,
+        rhs: ValueId,
+        visiting: &mut FxHashSet<ValueId>,
+        derived_cache: &mut FxHashMap<ValueId, Option<(u32, u32)>>,
+        range_cache: &mut FxHashMap<ValueId, Option<(u32, u32)>>,
+    ) -> (Option<(u32, u32)>, bool) {
+        if !self.derived_values.contains(&lhs) || self.derived_values.contains(&rhs) {
+            return (None, false);
+        }
+        let (base_opt, hit_cycle) =
+            self.derived_offset_range_impl(lhs, visiting, derived_cache, range_cache);
+        let Some(base) = base_opt else {
+            return (None, hit_cycle);
+        };
+        let Some(delta) = self.value_u32_range(rhs, range_cache) else {
+            return (None, hit_cycle);
+        };
+        if delta.1 > base.0 {
+            return (None, hit_cycle);
+        }
+        (Some((base.0 - delta.1, base.1 - delta.0)), hit_cycle)
+    }
+
+    fn value_u32_range(
+        &self,
+        value: ValueId,
+        cache: &mut FxHashMap<ValueId, Option<(u32, u32)>>,
+    ) -> Option<(u32, u32)> {
+        let mut budget = MAX_OFFSET_QUERY_VISITS;
+        self.value_u32_range_impl(value, cache, 0, &mut budget).0
+    }
+
+    fn value_u32_range_impl(
+        &self,
+        value: ValueId,
+        cache: &mut FxHashMap<ValueId, Option<(u32, u32)>>,
+        depth: usize,
+        budget: &mut usize,
+    ) -> (Option<(u32, u32)>, bool) {
+        if let Some(&cached) = cache.get(&value) {
+            return (cached, false);
+        }
+        if depth >= MAX_OFFSET_QUERY_DEPTH || *budget == 0 {
+            return (None, true);
+        }
+        *budget -= 1;
+        let mut truncated = false;
+        let result = self.compute_value_u32_range(value, cache, depth + 1, budget, &mut truncated);
+        if result.is_some() || !truncated {
+            cache.insert(value, result);
+        }
+        (result, truncated)
+    }
+
+    fn compute_value_u32_range(
+        &self,
+        value: ValueId,
+        cache: &mut FxHashMap<ValueId, Option<(u32, u32)>>,
+        depth: usize,
+        budget: &mut usize,
+        truncated: &mut bool,
+    ) -> Option<(u32, u32)> {
+        if let Some(c) = value_imm_u32(self.function, value) {
+            return Some((c, c));
+        }
+        if self.derived_values.contains(&value) {
+            return None;
+        }
+        let is_i256 = self.function.dfg.value_ty(value) == Type::I256;
+        let range = match self.function.dfg.get_value(value)? {
+            Value::Inst {
+                inst, result_idx, ..
+            } => match self.resolve(*inst) {
+                EvmInstKind::Zext(cast) => {
+                    let (inner, child_trunc) =
+                        self.value_u32_range_impl(*cast.from(), cache, depth, budget);
+                    *truncated |= child_trunc;
+                    if let Some(inner) = inner {
+                        inner
+                    } else {
+                        match self.function.dfg.value_ty(*cast.from()) {
+                            Type::I1 => (0, 1),
+                            Type::I8 => (0, u32::from(u8::MAX)),
+                            Type::I16 => (0, u32::from(u16::MAX)),
+                            _ => return None,
+                        }
+                    }
+                }
+                EvmInstKind::And(and) => {
+                    let lhs_imm = value_imm_u32(self.function, *and.lhs());
+                    let rhs_imm = value_imm_u32(self.function, *and.rhs());
+                    match (lhs_imm, rhs_imm) {
+                        (Some(mask), _) => {
+                            let (inner, child_trunc) =
+                                self.value_u32_range_impl(*and.rhs(), cache, depth, budget);
+                            *truncated |= child_trunc;
+                            let hi = inner.map_or(mask, |(_, r_hi)| mask.min(r_hi));
+                            (0, hi)
+                        }
+                        (_, Some(mask)) => {
+                            let (inner, child_trunc) =
+                                self.value_u32_range_impl(*and.lhs(), cache, depth, budget);
+                            *truncated |= child_trunc;
+                            let hi = inner.map_or(mask, |(_, l_hi)| mask.min(l_hi));
+                            (0, hi)
+                        }
+                        _ => return None,
+                    }
+                }
+                EvmInstKind::EvmByte(byte) => {
+                    if let Some(table) = self.function.dfg.value_imm(*byte.value()) {
+                        let bytes = table.as_i256().to_u256().to_big_endian();
+                        let (pos_range, child_trunc) =
+                            self.value_u32_range_impl(*byte.pos(), cache, depth, budget);
+                        *truncated |= child_trunc;
+                        if let Some((pos_lo, pos_hi)) = pos_range {
+                            if pos_lo >= 32 {
+                                (0, 0)
+                            } else {
+                                let hi_idx = pos_hi.min(31) as usize;
+                                let mut lo = u32::from(u8::MAX);
+                                let mut hi = 0u32;
+                                for &b in &bytes[pos_lo as usize..=hi_idx] {
+                                    lo = lo.min(u32::from(b));
+                                    hi = hi.max(u32::from(b));
+                                }
+                                if pos_hi >= 32 {
+                                    lo = 0;
+                                }
+                                (lo, hi)
+                            }
+                        } else {
+                            let max_byte = bytes.into_iter().max().unwrap_or(0);
+                            (0, u32::from(max_byte))
+                        }
+                    } else {
+                        (0, u32::from(u8::MAX))
+                    }
+                }
+                EvmInstKind::Shl(shl) if is_i256 => {
+                    let shift = value_imm_u32(self.function, *shl.bits())?;
+                    if shift >= 32 {
+                        return None;
+                    }
+                    let (inner, child_trunc) =
+                        self.value_u32_range_impl(*shl.value(), cache, depth, budget);
+                    *truncated |= child_trunc;
+                    let (lo, hi) = inner?;
+                    if hi > (u32::MAX >> shift) {
+                        return None;
+                    }
+                    (lo << shift, hi << shift)
+                }
+                EvmInstKind::Shr(shr) => {
+                    let shift = value_imm_u32(self.function, *shr.bits())?;
+                    if shift >= 256 {
+                        (0, 0)
+                    } else if shift >= 224 && is_i256 {
+                        let (inner, child_trunc) =
+                            self.value_u32_range_impl(*shr.value(), cache, depth, budget);
+                        *truncated |= child_trunc;
+                        if inner.is_some() {
+                            (0, 0)
+                        } else {
+                            (0, u32::MAX >> (shift - 224))
+                        }
+                    } else {
+                        let (inner, child_trunc) =
+                            self.value_u32_range_impl(*shr.value(), cache, depth, budget);
+                        *truncated |= child_trunc;
+                        let (lo, hi) = inner?;
+                        if shift >= 32 {
+                            (0, 0)
+                        } else {
+                            (lo >> shift, hi >> shift)
+                        }
+                    }
+                }
+                EvmInstKind::Mul(mul) if is_i256 => {
+                    let (a, trunc_a) = self.value_u32_range_impl(*mul.lhs(), cache, depth, budget);
+                    *truncated |= trunc_a;
+                    let (a_lo, a_hi) = a?;
+                    let (b, trunc_b) = self.value_u32_range_impl(*mul.rhs(), cache, depth, budget);
+                    *truncated |= trunc_b;
+                    let (b_lo, b_hi) = b?;
+                    (a_lo.checked_mul(b_lo)?, a_hi.checked_mul(b_hi)?)
+                }
+                EvmInstKind::Add(add) if is_i256 => {
+                    self.add_u32_range(*add.lhs(), *add.rhs(), cache, depth, budget, truncated)?
+                }
+                EvmInstKind::Uaddo(add) if *result_idx == 0 && is_i256 => {
+                    self.add_u32_range(*add.lhs(), *add.rhs(), cache, depth, budget, truncated)?
+                }
+                EvmInstKind::Sub(sub) => {
+                    self.sub_u32_range(*sub.lhs(), *sub.rhs(), cache, depth, budget, truncated)?
+                }
+                EvmInstKind::Usubo(sub) if *result_idx == 0 => {
+                    self.sub_u32_range(*sub.lhs(), *sub.rhs(), cache, depth, budget, truncated)?
+                }
+                EvmInstKind::Or(or) => {
+                    let (a, trunc_a) = self.value_u32_range_impl(*or.lhs(), cache, depth, budget);
+                    *truncated |= trunc_a;
+                    let (a_lo, a_hi) = a?;
+                    let (b, trunc_b) = self.value_u32_range_impl(*or.rhs(), cache, depth, budget);
+                    *truncated |= trunc_b;
+                    let (b_lo, b_hi) = b?;
+                    (a_lo.max(b_lo), a_hi.checked_add(b_hi)?)
+                }
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(range)
+    }
+
+    fn add_u32_range(
+        &self,
+        lhs: ValueId,
+        rhs: ValueId,
+        cache: &mut FxHashMap<ValueId, Option<(u32, u32)>>,
+        depth: usize,
+        budget: &mut usize,
+        truncated: &mut bool,
+    ) -> Option<(u32, u32)> {
+        let (a, trunc_a) = self.value_u32_range_impl(lhs, cache, depth, budget);
+        *truncated |= trunc_a;
+        let (a_lo, a_hi) = a?;
+        let (b, trunc_b) = self.value_u32_range_impl(rhs, cache, depth, budget);
+        *truncated |= trunc_b;
+        let (b_lo, b_hi) = b?;
+        Some((a_lo.checked_add(b_lo)?, a_hi.checked_add(b_hi)?))
+    }
+
+    fn sub_u32_range(
+        &self,
+        lhs: ValueId,
+        rhs: ValueId,
+        cache: &mut FxHashMap<ValueId, Option<(u32, u32)>>,
+        depth: usize,
+        budget: &mut usize,
+        truncated: &mut bool,
+    ) -> Option<(u32, u32)> {
+        let (a, trunc_a) = self.value_u32_range_impl(lhs, cache, depth, budget);
+        *truncated |= trunc_a;
+        let (a_lo, a_hi) = a?;
+        let (b, trunc_b) = self.value_u32_range_impl(rhs, cache, depth, budget);
+        *truncated |= trunc_b;
+        let (b_lo, b_hi) = b?;
+        if b_hi > a_lo {
+            return None;
+        }
+        Some((a_lo - b_hi, a_hi - b_lo))
+    }
+
     fn derived_const_offset(&self, value: ValueId) -> Option<i64> {
-        self.derived_const_offset_impl(value, &mut FxHashSet::default())
+        let mut cache = FxHashMap::default();
+        self.derived_const_offset_impl(value, &mut FxHashSet::default(), &mut cache)
+            .0
     }
 
     fn derived_const_offset_impl(
         &self,
         value: ValueId,
         visiting: &mut FxHashSet<ValueId>,
-    ) -> Option<i64> {
-        if !self.derived_values.contains(&value) || !visiting.insert(value) {
-            return None;
+        cache: &mut FxHashMap<ValueId, Option<i64>>,
+    ) -> (Option<i64>, bool) {
+        if !self.derived_values.contains(&value) {
+            return (None, false);
+        }
+        if let Some(&cached) = cache.get(&value) {
+            return (cached, false);
+        }
+        if visiting.len() >= MAX_OFFSET_QUERY_DEPTH || !visiting.insert(value) {
+            return (None, true);
         }
 
-        let offset = if matches!(self.origin, PrivateOrigin::Arg(arg) if arg == value) {
-            0
+        let (offset, hit_cycle) = if matches!(self.origin, PrivateOrigin::Arg(arg) if arg == value)
+        {
+            (Some(0), false)
         } else {
-            match self.function.dfg.get_value(value)? {
-                Value::Inst {
+            match self.function.dfg.get_value(value) {
+                Some(Value::Inst {
                     inst, result_idx, ..
-                } if self.is_origin_inst(*inst) && *result_idx == 0 => 0,
-                Value::Inst {
+                }) if self.is_origin_inst(*inst) && *result_idx == 0 => (Some(0), false),
+                Some(Value::Inst {
                     inst, result_idx, ..
-                } => match self.resolve(*inst) {
+                }) => match self.resolve(*inst) {
                     EvmInstKind::Bitcast(cast) => {
-                        self.derived_const_offset_impl(*cast.from(), visiting)?
+                        self.derived_const_offset_impl(*cast.from(), visiting, cache)
                     }
                     EvmInstKind::IntToPtr(cast) => {
-                        self.derived_const_offset_impl(*cast.from(), visiting)?
+                        self.derived_const_offset_impl(*cast.from(), visiting, cache)
                     }
                     EvmInstKind::PtrToInt(cast) => {
-                        self.derived_const_offset_impl(*cast.from(), visiting)?
+                        self.derived_const_offset_impl(*cast.from(), visiting, cache)
                     }
                     EvmInstKind::Add(add) => {
-                        self.add_const_offset(*add.lhs(), *add.rhs(), visiting)?
+                        self.add_const_offset(*add.lhs(), *add.rhs(), visiting, cache)
                     }
                     EvmInstKind::Sub(sub) => {
-                        let lhs = self.derived_const_offset_impl(*sub.lhs(), visiting)?;
-                        let rhs = i64::from(value_imm_u32(self.function, *sub.rhs())?);
-                        lhs.checked_sub(rhs)?
+                        self.sub_const_offset(*sub.lhs(), *sub.rhs(), visiting, cache)
                     }
                     EvmInstKind::Uaddo(add) if *result_idx == 0 => {
-                        self.add_const_offset(*add.lhs(), *add.rhs(), visiting)?
+                        self.add_const_offset(*add.lhs(), *add.rhs(), visiting, cache)
                     }
                     EvmInstKind::Saddo(add) if *result_idx == 0 => {
-                        self.add_const_offset(*add.lhs(), *add.rhs(), visiting)?
+                        self.add_const_offset(*add.lhs(), *add.rhs(), visiting, cache)
                     }
                     EvmInstKind::Usubo(sub) if *result_idx == 0 => {
-                        let lhs = self.derived_const_offset_impl(*sub.lhs(), visiting)?;
-                        let rhs = i64::from(value_imm_u32(self.function, *sub.rhs())?);
-                        lhs.checked_sub(rhs)?
+                        self.sub_const_offset(*sub.lhs(), *sub.rhs(), visiting, cache)
                     }
                     EvmInstKind::Ssubo(sub) if *result_idx == 0 => {
-                        let lhs = self.derived_const_offset_impl(*sub.lhs(), visiting)?;
-                        let rhs = i64::from(value_imm_u32(self.function, *sub.rhs())?);
-                        lhs.checked_sub(rhs)?
+                        self.sub_const_offset(*sub.lhs(), *sub.rhs(), visiting, cache)
                     }
                     EvmInstKind::Phi(phi) => {
                         let mut args = phi.args().iter();
-                        let (first, _) = args.next()?;
-                        let first_offset = self.derived_const_offset_impl(*first, visiting)?;
-                        if args.all(|(arg, _)| {
-                            self.derived_const_offset_impl(*arg, visiting) == Some(first_offset)
-                        }) {
-                            first_offset
+                        if let Some((first, _)) = args.next() {
+                            let (first_off, mut any_cycle) =
+                                self.derived_const_offset_impl(*first, visiting, cache);
+                            if let Some(first_offset) = first_off {
+                                let mut ok = true;
+                                for (arg, _) in args {
+                                    let (arg_off, cyc) =
+                                        self.derived_const_offset_impl(*arg, visiting, cache);
+                                    any_cycle |= cyc;
+                                    if arg_off != Some(first_offset) {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                (ok.then_some(first_offset), any_cycle)
+                            } else {
+                                (None, any_cycle)
+                            }
                         } else {
-                            return None;
+                            (None, false)
                         }
                     }
-                    _ => return None,
+                    _ => (None, false),
                 },
-                _ => return None,
+                _ => (None, false),
             }
         };
         visiting.remove(&value);
-        Some(offset)
+        if offset.is_some() || !hit_cycle {
+            cache.insert(value, offset);
+        }
+        (offset, hit_cycle)
     }
 
     fn add_const_offset(
@@ -646,18 +1108,40 @@ impl<'a> PrivateMallocUseAnalysis<'a> {
         lhs: ValueId,
         rhs: ValueId,
         visiting: &mut FxHashSet<ValueId>,
-    ) -> Option<i64> {
+        cache: &mut FxHashMap<ValueId, Option<i64>>,
+    ) -> (Option<i64>, bool) {
         if self.derived_values.contains(&lhs) {
-            let lhs = self.derived_const_offset_impl(lhs, visiting)?;
-            let rhs = i64::from(value_imm_u32(self.function, rhs)?);
-            lhs.checked_add(rhs)
+            let (lhs_off, hit_cycle) = self.derived_const_offset_impl(lhs, visiting, cache);
+            let rhs_off = value_imm_u32(self.function, rhs).map(i64::from);
+            (
+                lhs_off.zip(rhs_off).and_then(|(l, r)| l.checked_add(r)),
+                hit_cycle,
+            )
         } else if self.derived_values.contains(&rhs) {
-            let lhs = i64::from(value_imm_u32(self.function, lhs)?);
-            let rhs = self.derived_const_offset_impl(rhs, visiting)?;
-            lhs.checked_add(rhs)
+            let lhs_off = value_imm_u32(self.function, lhs).map(i64::from);
+            let (rhs_off, hit_cycle) = self.derived_const_offset_impl(rhs, visiting, cache);
+            (
+                lhs_off.zip(rhs_off).and_then(|(l, r)| l.checked_add(r)),
+                hit_cycle,
+            )
         } else {
-            None
+            (None, false)
         }
+    }
+
+    fn sub_const_offset(
+        &self,
+        lhs: ValueId,
+        rhs: ValueId,
+        visiting: &mut FxHashSet<ValueId>,
+        cache: &mut FxHashMap<ValueId, Option<i64>>,
+    ) -> (Option<i64>, bool) {
+        let (lhs_off, hit_cycle) = self.derived_const_offset_impl(lhs, visiting, cache);
+        let rhs_off = value_imm_u32(self.function, rhs).map(i64::from);
+        (
+            lhs_off.zip(rhs_off).and_then(|(l, r)| l.checked_sub(r)),
+            hit_cycle,
+        )
     }
 
     fn values_are_not_derived<const N: usize>(&self, values: [ValueId; N]) -> bool {

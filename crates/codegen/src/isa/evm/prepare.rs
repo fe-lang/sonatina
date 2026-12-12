@@ -944,6 +944,8 @@ fn prepare_machine_section_after_pipeline(
         work.entry(),
         work.includes(),
         &pre_analyses,
+        &backend.isa,
+        &ptr_escape,
     );
     let fixed_reservations = scan_fixed_reservations(
         source_module,

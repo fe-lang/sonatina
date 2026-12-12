@@ -5,7 +5,7 @@ use crate::{
     domtree::DomTree,
     isa::evm::{
         ImmediateMaterializationMode, RunsTarget, immediate_materialization_code_len_for_mode,
-        immediate_materialization_code_len_for_runs, immediate_materialization_plan_for_mode,
+        immediate_materialization_plan_for_mode, immediate_materialization_plan_for_runs,
         static_arena_alloc::StackObjId,
     },
     liveness::Liveness,
@@ -634,6 +634,7 @@ const HOT_IMMEDIATE_DEFAULT_MIN_BLOCK_USES: u32 = 4;
 pub(crate) const HOT_IMMEDIATE_SIZE_MIN_BLOCK_USES: u32 = 3;
 const HOT_IMMEDIATE_DEFAULT_MIN_MATERIALIZATION_BYTES: usize = 17;
 pub(crate) const HOT_IMMEDIATE_SIZE_MIN_MATERIALIZATION_BYTES: usize = 3;
+const HOT_IMMEDIATE_HIGH_GAS_THRESHOLD: u32 = 6;
 
 fn compute_hot_stack_cached_immediates(
     func: &Function,
@@ -646,7 +647,7 @@ fn compute_hot_stack_cached_immediates(
     let mut hot = FxHashSet::default();
 
     for block in func.layout.iter_block() {
-        let mut counts: BTreeMap<I256, (u32, usize)> = BTreeMap::new();
+        let mut counts: BTreeMap<I256, (u32, usize, u32)> = BTreeMap::new();
         for inst in func.layout.iter_inst(block) {
             if func.dfg.is_phi(inst) {
                 continue;
@@ -657,21 +658,26 @@ fn compute_hot_stack_cached_immediates(
                     continue;
                 };
 
-                let entry = counts.entry(imm.as_i256()).or_insert((0, 0));
-                entry.0 += 1;
-                let code_len = match runs_target {
-                    Some(runs) => immediate_materialization_code_len_for_runs(imm, runs),
-                    None => immediate_materialization_code_len_for_mode(imm, imm_mode),
+                let cost = match runs_target {
+                    Some(runs) => immediate_materialization_plan_for_runs(imm, runs).cost(),
+                    None => immediate_materialization_plan_for_mode(imm, imm_mode).cost(),
                 };
-                entry.1 = entry.1.max(code_len);
+                let entry = counts.entry(imm.as_i256()).or_insert((0, 0, 0));
+                entry.0 += 1;
+                entry.1 = entry.1.max(cost.bytes as usize);
+                entry.2 = entry.2.max(cost.gas);
             }
         }
 
         hot.extend(
             counts
                 .into_iter()
-                .filter(|(_, (uses, materialization_bytes))| {
-                    *uses >= min_block_uses && *materialization_bytes >= min_materialization_bytes
+                .filter(|(_, (uses, materialization_bytes, materialization_gas))| {
+                    let cache_for_gas = min_materialization_bytes
+                        > HOT_IMMEDIATE_SIZE_MIN_MATERIALIZATION_BYTES
+                        && *materialization_gas > HOT_IMMEDIATE_HIGH_GAS_THRESHOLD;
+                    *uses >= min_block_uses
+                        && (*materialization_bytes >= min_materialization_bytes || cache_for_gas)
                 })
                 .map(|(imm, _)| imm),
         );
@@ -1121,6 +1127,65 @@ block0:
 
             assert_eq!(large_pushes, 1);
             assert!(dup_count >= 2);
+        });
+    }
+
+    #[test]
+    fn hot_immediate_caching_preserves_repeated_shifted_immediate() {
+        // `(0x28 << 248) | (0x3a << 240)` materializes as `PUSH2 0x141d; PUSH1 0xf1; SHL`
+        // (6 bytes, 9 gas). Even though its byte length is below 17, caching it on stack
+        // saves 6 gas and 5 bytes per additional use in the block.
+        const SHIFTED: &str =
+            "18194991073087801826048797662650574875991429170025124030736300660911398453248";
+        let src = format!(
+            r#"
+target = "evm-ethereum-osaka"
+
+func public %f(v0.i256) -> i256 {{
+block0:
+    v1.i256 = evm_byte v0 {SHIFTED}.i256;
+    v2.i256 = evm_byte v1 {SHIFTED}.i256;
+    v3.i256 = evm_byte v2 {SHIFTED}.i256;
+    v4.i256 = evm_byte v3 {SHIFTED}.i256;
+    return v4;
+}}
+"#
+        );
+
+        let parsed = parse_module(&src).expect("module parses");
+        let func_ref = parsed.debug.func_order[0];
+
+        parsed.module.func_store.view(func_ref, |func| {
+            let mut cfg = ControlFlowGraph::new();
+            cfg.compute(func);
+            let mut liveness = Liveness::new();
+            liveness.compute(func, &cfg);
+            let mut dom = DomTree::new();
+            dom.compute(&cfg);
+
+            let alloc = StackifyBuilder::new(func, &cfg, &dom, &liveness, 16)
+                .with_hot_immediate_caching()
+                .compute();
+
+            let mut shifted_pushes = 0;
+            let mut dup_count = 0;
+            alloc.for_each_action(|action| match action {
+                Action::Push(imm)
+                    if super::immediate_materialization_plan_for_mode(
+                        *imm,
+                        super::ImmediateMaterializationMode::Balanced,
+                    )
+                    .cost()
+                    .gas > super::HOT_IMMEDIATE_HIGH_GAS_THRESHOLD =>
+                {
+                    shifted_pushes += 1;
+                }
+                Action::StackDup(_) => dup_count += 1,
+                _ => {}
+            });
+
+            assert_eq!(shifted_pushes, 1);
+            assert!(dup_count >= 3);
         });
     }
 }

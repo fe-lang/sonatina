@@ -6,8 +6,8 @@ input_file: test_files/evm/br_table_without_default.sntn
 evm.config: stack_reach=16 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false
 
 object: Contract
-  section runtime: 359 bytes
-  total: 359 bytes
+  section runtime: 358 bytes
+  total: 358 bytes
 
 functions:
   mem: global_dyn_base=0x20 arena_base=0x0 scratch_peak_words=1 stable_chain_peak_words=0
@@ -21,10 +21,10 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=1 abs_words_end=0
 
 evm:
-  case inputs_3_0: calldata_len=64 success reason=Return gas_used=21673 gas_refunded=0 logs=0 output=call len=96 tx_gas=21268 runtime_gas=405
-  case inputs_10_4: calldata_len=64 success reason=Return gas_used=21906 gas_refunded=0 logs=0 output=call len=96 tx_gas=21280 runtime_gas=626
-  case inputs_2_5: calldata_len=64 success reason=Return gas_used=21927 gas_refunded=0 logs=0 output=call len=96 tx_gas=21280 runtime_gas=647
-  case inputs_7_9: calldata_len=64 success reason=Return gas_used=21818 gas_refunded=0 logs=0 output=call len=96 tx_gas=21280 runtime_gas=538
+  case inputs_3_0: calldata_len=64 success reason=Return gas_used=21670 gas_refunded=0 logs=0 output=call len=96 tx_gas=21268 runtime_gas=402
+  case inputs_10_4: calldata_len=64 success reason=Return gas_used=21903 gas_refunded=0 logs=0 output=call len=96 tx_gas=21280 runtime_gas=623
+  case inputs_2_5: calldata_len=64 success reason=Return gas_used=21924 gas_refunded=0 logs=0 output=call len=96 tx_gas=21280 runtime_gas=644
+  case inputs_7_9: calldata_len=64 success reason=Return gas_used=21815 gas_refunded=0 logs=0 output=call len=96 tx_gas=21280 runtime_gas=535
 
 
 --------------- DEBUG ---------------
@@ -313,9 +313,8 @@ entry:
     PUSH1 FuncRef(0)
     JUMP
     JUMPDEST
-    DUP2  // v5.i256 = call %by_three v3;
-    PUSH1 `pc + (4)`
-    SWAP1
+    PUSH1 `pc + (4)`  // v5.i256 = call %by_three v3;
+    DUP3
     PUSH1 FuncRef(1)
     JUMP
     JUMPDEST

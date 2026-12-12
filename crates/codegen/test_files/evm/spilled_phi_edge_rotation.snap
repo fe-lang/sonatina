@@ -6,8 +6,8 @@ input_file: test_files/evm/spilled_phi_edge_rotation.sntn
 evm.config: stack_reach=16 vcode=false bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false
 
 object: Contract
-  section runtime: 318 bytes
-  total: 318 bytes
+  section runtime: 317 bytes
+  total: 317 bytes
 
 functions:
   mem: global_dyn_base=0x2c0 arena_base=0x40 scratch_peak_words=0 stable_chain_peak_words=20
@@ -17,6 +17,6 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
 
 evm:
-  case zero: calldata_len=32 success reason=Return gas_used=21475 gas_refunded=0 logs=0 output=call len=32 tx_gas=21128 runtime_gas=347
-  case one: calldata_len=32 success reason=Return gas_used=21787 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=647
-  case three: calldata_len=32 success reason=Return gas_used=22387 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=1247
+  case zero: calldata_len=32 success reason=Return gas_used=21472 gas_refunded=0 logs=0 output=call len=32 tx_gas=21128 runtime_gas=344
+  case one: calldata_len=32 success reason=Return gas_used=21784 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=644
+  case three: calldata_len=32 success reason=Return gas_used=22384 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=1244

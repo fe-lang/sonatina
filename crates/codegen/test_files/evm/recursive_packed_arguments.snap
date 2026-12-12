@@ -1,14 +1,13 @@
 ---
 source: crates/codegen/tests/evm.rs
-assertion_line: 2461
 expression: "String::from_utf8(out).unwrap()"
 input_file: test_files/evm/recursive_packed_arguments.sntn
 ---
 evm.config: stack_reach=16 vcode=false bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false
 
 object: Contract
-  section runtime: 1574 bytes
-  total: 1574 bytes
+  section runtime: 1573 bytes
+  total: 1573 bytes
 
 functions:
   mem: global_dyn_base=0x2c0 arena_base=0xa0 scratch_peak_words=0 stable_chain_peak_words=17
@@ -20,6 +19,6 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=17 abs_words_end=0
 
 evm:
-  case depth0: calldata_len=32 success reason=Return gas_used=23194 gas_refunded=0 logs=0 output=call len=32 tx_gas=21128 runtime_gas=2066
-  case depth1: calldata_len=32 success reason=Return gas_used=26661 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=5521
-  case depth2: calldata_len=32 success reason=Return gas_used=30123 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=8983
+  case depth0: calldata_len=32 success reason=Return gas_used=23191 gas_refunded=0 logs=0 output=call len=32 tx_gas=21128 runtime_gas=2063
+  case depth1: calldata_len=32 success reason=Return gas_used=26658 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=5518
+  case depth2: calldata_len=32 success reason=Return gas_used=30120 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=8980

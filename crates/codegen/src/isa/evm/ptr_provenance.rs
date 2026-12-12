@@ -183,6 +183,23 @@ impl Provenance {
         !self.is_empty() || !self.forwarded_args.is_empty()
     }
 
+    /// Whether the value provably carries no linear-memory allocation pointer
+    /// when every formal argument satisfying `arg_is_non_pointer` carries none.
+    pub(crate) fn is_non_pointer(&self, arg_is_non_pointer: impl Fn(u32) -> bool) -> bool {
+        !self.unknown_non_arg
+            && !self.unknown_heap
+            && self.arg_memory.is_empty()
+            && self.bases.iter().all(|base| match *base {
+                PtrBase::Arg(idx) => arg_is_non_pointer(idx),
+                PtrBase::Alloca(_) | PtrBase::Malloc(_) => false,
+            })
+            && self
+                .unknown_arg_indices
+                .iter()
+                .chain(self.forwarded_args.iter())
+                .all(|&idx| arg_is_non_pointer(idx))
+    }
+
     pub(crate) fn has_no_known_bases(&self) -> bool {
         self.bases.is_empty()
     }
@@ -897,7 +914,7 @@ impl ProvenanceInfo {
         // conservative.
         if addr.may_reference_unknown_local() {
             out.mark_unknown_non_arg();
-        } else if addr.unknown_heap
+        } else if (addr.unknown_heap || addr.raw)
             && let Some(pointer) = untracked_pointer(self.untracked_memory)
         {
             out.union_with(&pointer);
@@ -1143,6 +1160,16 @@ pub(crate) fn compute_provenance(
     isa: &Evm,
     summaries: &PtrEscapeSummaries,
 ) -> ProvenanceInfo {
+    compute_provenance_with_non_ptr_args(function, module, isa, summaries, None)
+}
+
+pub(crate) fn compute_provenance_with_non_ptr_args(
+    function: &Function,
+    module: &ModuleCtx,
+    isa: &Evm,
+    summaries: &PtrEscapeSummaries,
+    non_ptr_args: Option<&[bool]>,
+) -> ProvenanceInfo {
     let non_code_uses = non_code_address_uses(function, isa);
     let mut prov: SecondaryMap<ValueId, Provenance> = SecondaryMap::new();
     for value in function.dfg.value_ids() {
@@ -1156,6 +1183,13 @@ pub(crate) fn compute_provenance(
     }
 
     for (idx, &arg) in function.arg_values.iter().enumerate() {
+        if non_ptr_args.is_some_and(|args| args.get(idx).copied().unwrap_or(false)) {
+            prov[arg] = Provenance {
+                raw: true,
+                ..Provenance::default()
+            };
+            continue;
+        }
         let ty = function.dfg.value_ty(arg);
         prov[arg].forwarded_args.push(idx as u32);
         restrict_to_type(&mut prov[arg], module, ty);

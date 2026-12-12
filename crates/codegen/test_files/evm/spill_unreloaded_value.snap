@@ -6,8 +6,8 @@ input_file: test_files/evm/spill_unreloaded_value.sntn
 evm.config: stack_reach=16 vcode=false bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false mem_plan_detail=true
 
 object: Contract
-  section runtime: 144 bytes
-  total: 144 bytes
+  section runtime: 143 bytes
+  total: 143 bytes
 
 functions:
   mem: global_dyn_base=0x60 arena_base=0x40 scratch_peak_words=0 stable_chain_peak_words=1
@@ -26,4 +26,4 @@ evm mem plan: f scratch_words=0 stable_words=1 stable_mode=StableAbs(base=0x40) 
 
 
 evm:
-  case ok: calldata_len=32 success reason=Return gas_used=21529 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=389
+  case ok: calldata_len=32 success reason=Return gas_used=21526 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=386

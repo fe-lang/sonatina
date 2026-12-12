@@ -6,8 +6,8 @@ input_file: test_files/evm/lazy_frame_rooted_branch_exit.sntn
 evm.config: stack_reach=4 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false
 
 object: Contract
-  section runtime: 189 bytes
-  total: 189 bytes
+  section runtime: 187 bytes
+  total: 187 bytes
 
 functions:
   mem: global_dyn_base=0xa0 arena_base=0xa0 scratch_peak_words=0 stable_chain_peak_words=0
@@ -19,7 +19,7 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
 
 evm:
-  case ok: calldata_len=0 success reason=Return gas_used=22131 gas_refunded=0 logs=0 output=call len=32 tx_gas=21000 runtime_gas=1131
+  case ok: calldata_len=0 success reason=Return gas_used=22119 gas_refunded=0 logs=0 output=call len=32 tx_gas=21000 runtime_gas=1119
 
 
 --------------- DEBUG ---------------
@@ -91,10 +91,11 @@ f:
     PUSH1 0x2 (2)  // v11.i256 = add v7 v10;
     DUP3
     ADD
+    PUSH1 0x1 (1)  // v33.i256 = sub v7 v8;
     PUSH1 0x3 (3)  // v16.i256 = add v7 v15;
-    DUP4
+    DUP5
     ADD
-    DUP4  // v18.i256 = add v7 v17;
+    DUP5  // v18.i256 = add v7 v17;
     PUSH1 0x4 (4)
     ADD
     PUSH1 0x40 (64)  // evm_mstore v6 v18;
@@ -103,9 +104,7 @@ f:
     SUB
     MLOAD
     MSTORE
-    PUSH1 0x1 (1)  // v33.i256 = sub v7 v8;
-    SWAP1
-    SWAP2
+    SWAP2  // v33.i256 = sub v7 v8;
     SWAP3
     SWAP4
     SUB
@@ -182,9 +181,8 @@ sink8:
 // func public %entry()
 entry:
   block0:
-    PUSH1 0x3 (3)  // v1.i256 = call %f v0;
-    PUSH1 `pc + (4)`
-    SWAP1
+    PUSH1 `pc + (4)`  // v1.i256 = call %f v0;
+    PUSH1 0x3 (3)
     PUSH1 FuncRef(0)
     JUMP
     JUMPDEST

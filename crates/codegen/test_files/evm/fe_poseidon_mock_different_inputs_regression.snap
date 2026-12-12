@@ -6,8 +6,8 @@ input_file: test_files/evm/fe_poseidon_mock_different_inputs_regression.sntn
 evm.config: stack_reach=16 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false opt=2
 
 object: Contract
-  section runtime: 1925 bytes
-  total: 1925 bytes
+  section runtime: 1915 bytes
+  total: 1915 bytes
 
 functions:
   mem: global_dyn_base=0x160 arena_base=0xa0 scratch_peak_words=0 stable_chain_peak_words=6
@@ -21,7 +21,7 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
 
 evm:
-  case ok: calldata_len=0 success reason=Return gas_used=41726 gas_refunded=0 logs=0 output=call len=32 tx_gas=21000 runtime_gas=20726
+  case ok: calldata_len=0 success reason=Return gas_used=41624 gas_refunded=0 logs=0 output=call len=32 tx_gas=21000 runtime_gas=20624
 
 
 --------------- DEBUG ---------------
@@ -272,7 +272,6 @@ poseidon_mock:
     JUMPDEST
     PUSH32 0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001 (21888242871839275222246405745257275088548364400416034343698204186575808495617)  // v29.i256 = evm_umod v0 v26;
     DUP1
-    SWAP1
     SWAP2
     MOD
     SWAP2  // v30.i256 = evm_umod v1 v26;
@@ -308,13 +307,12 @@ poseidon_mock:
     PUSH2 0x100 (256)  // v70.i256 = evm_mload v73;
     MLOAD
     PUSH32 0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001 (21888242871839275222246405745257275088548364400416034343698204186575808495617)  // v42.i256 = evm_mul_mod v70 v70 v26;
-    DUP1
-    DUP3
+    DUP1  // v44.i256 = evm_mul_mod v42 v42 v26;
+    DUP2  // v42.i256 = evm_mul_mod v70 v70 v26;
+    DUP4
     DUP1
     MULMOD
-    DUP2  // v44.i256 = evm_mul_mod v42 v42 v26;
-    SWAP1
-    DUP1
+    DUP1  // v44.i256 = evm_mul_mod v42 v42 v26;
     MULMOD
     SWAP2  // v46.i256 = evm_mul_mod v44 v70 v26;
     DUP2
@@ -322,13 +320,12 @@ poseidon_mock:
     MULMOD
     PUSH2 0x120 (288)  // v50.i256 = evm_mload 288.i256;
     MLOAD
-    DUP3  // v51.i256 = evm_mul_mod v50 v50 v26;
-    DUP2
+    DUP3  // v52.i256 = evm_mul_mod v51 v51 v26;
+    DUP4  // v51.i256 = evm_mul_mod v50 v50 v26;
+    DUP3
     DUP1
     MULMOD
-    DUP4  // v52.i256 = evm_mul_mod v51 v51 v26;
-    SWAP1
-    DUP1
+    DUP1  // v52.i256 = evm_mul_mod v51 v51 v26;
     MULMOD
     SWAP1  // v53.i256 = evm_mul_mod v52 v50 v26;
     DUP4
@@ -336,13 +333,12 @@ poseidon_mock:
     MULMOD
     PUSH2 0x140 (320)  // v57.i256 = evm_mload 320.i256;
     MLOAD
-    DUP4  // v58.i256 = evm_mul_mod v57 v57 v26;
-    DUP2
+    DUP4  // v7.i256 = evm_mul_mod v58 v58 v26;
+    DUP5  // v58.i256 = evm_mul_mod v57 v57 v26;
+    DUP3
     DUP1
     MULMOD
-    DUP5  // v7.i256 = evm_mul_mod v58 v58 v26;
-    SWAP1
-    DUP1
+    DUP1  // v7.i256 = evm_mul_mod v58 v58 v26;
     MULMOD
     SWAP4  // v8.i256 = evm_mul_mod v7 v57 v26;
     SWAP2
@@ -356,9 +352,8 @@ poseidon_mock:
     MSTORE
     PUSH2 0x140 (320)  // evm_mstore 320.i256 v8;
     MSTORE
-    PUSH2 0x100 (256)  // v13.i256 = call %mix v73;
-    PUSH1 `pc + (4)`
-    SWAP1
+    PUSH1 `pc + (4)`  // v13.i256 = call %mix v73;
+    PUSH2 0x100 (256)
     PUSH1 FuncRef(3)
     JUMP
     JUMPDEST
@@ -399,13 +394,12 @@ poseidon_mock:
     PUSH1 0xa0 (160)  // v40.i256 = evm_mload v31;
     MLOAD
     PUSH32 0x30644e72e131a029b85045b68181585d2833e84879b9709143e1f593f0000001 (21888242871839275222246405745257275088548364400416034343698204186575808495617)  // v41.i256 = evm_mul_mod v40 v40 v26;
-    DUP1
-    DUP3
+    DUP1  // v69.i256 = evm_mul_mod v41 v41 v26;
+    DUP2  // v41.i256 = evm_mul_mod v40 v40 v26;
+    DUP4
     DUP1
     MULMOD
-    DUP2  // v69.i256 = evm_mul_mod v41 v41 v26;
-    SWAP1
-    DUP1
+    DUP1  // v69.i256 = evm_mul_mod v41 v41 v26;
     MULMOD
     SWAP2  // v45.i256 = evm_mul_mod v69 v40 v26;
     DUP2
@@ -413,13 +407,12 @@ poseidon_mock:
     MULMOD
     PUSH1 0xc0 (192)  // v47.i256 = evm_mload 192.i256;
     MLOAD
-    DUP3  // v48.i256 = evm_mul_mod v47 v47 v26;
-    DUP2
+    DUP3  // v49.i256 = evm_mul_mod v48 v48 v26;
+    DUP4  // v48.i256 = evm_mul_mod v47 v47 v26;
+    DUP3
     DUP1
     MULMOD
-    DUP4  // v49.i256 = evm_mul_mod v48 v48 v26;
-    SWAP1
-    DUP1
+    DUP1  // v49.i256 = evm_mul_mod v48 v48 v26;
     MULMOD
     SWAP1  // v71.i256 = evm_mul_mod v49 v47 v26;
     DUP4
@@ -427,13 +420,12 @@ poseidon_mock:
     MULMOD
     PUSH1 0xe0 (224)  // v72.i256 = evm_mload 224.i256;
     MLOAD
-    DUP4  // v74.i256 = evm_mul_mod v72 v72 v26;
-    DUP2
+    DUP4  // v54.i256 = evm_mul_mod v74 v74 v26;
+    DUP5  // v74.i256 = evm_mul_mod v72 v72 v26;
+    DUP3
     DUP1
     MULMOD
-    DUP5  // v54.i256 = evm_mul_mod v74 v74 v26;
-    SWAP1
-    DUP1
+    DUP1  // v54.i256 = evm_mul_mod v74 v74 v26;
     MULMOD
     SWAP4  // v55.i256 = evm_mul_mod v54 v72 v26;
     SWAP2
@@ -447,9 +439,8 @@ poseidon_mock:
     MSTORE
     PUSH1 0xe0 (224)  // evm_mstore 224.i256 v55;
     MSTORE
-    PUSH1 0xa0 (160)  // v75.i256 = call %mix v31;
-    PUSH1 `pc + (4)`
-    SWAP1
+    PUSH1 `pc + (4)`  // v75.i256 = call %mix v31;
+    PUSH1 0xa0 (160)
     PUSH1 FuncRef(3)
     JUMP
     JUMPDEST

@@ -1,15 +1,14 @@
 ---
 source: crates/codegen/tests/evm.rs
-assertion_line: 2835
 expression: "String::from_utf8(out).unwrap()"
 input_file: test_files/evm/fe_deposit_contract_unoptimized.sntn
 ---
 evm.config: stack_reach=16 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false opt=2
 
 object: Contract
-  section init: 2431 bytes
-  section runtime: 2353 bytes
-  total: 4784 bytes
+  section init: 2418 bytes
+  section runtime: 2341 bytes
+  total: 4759 bytes
 
 functions:
   mem: global_dyn_base=0x1c0 arena_base=0x60 scratch_peak_words=5 stable_chain_peak_words=6
@@ -21,13 +20,13 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=11 abs_words_end=0
 
 evm:
-  deploy: success reason=Return gas_used=1261926 gas_refunded=0 logs=0 output=create len=2353 addr=0xbd770416a3345f91e4b34576cb804a576fa48eb1
-  case supports_interface_erc165: calldata_len=36 success reason=Return gas_used=21478 gas_refunded=0 logs=0 output=call len=32 tx_gas=21240 runtime_gas=238
-  case supports_interface_deposit: calldata_len=36 success reason=Return gas_used=21508 gas_refunded=0 logs=0 output=call len=32 tx_gas=21240 runtime_gas=268
-  case supports_interface_unknown: calldata_len=36 success reason=Return gas_used=21497 gas_refunded=0 logs=0 output=call len=32 tx_gas=21240 runtime_gas=257
-  case get_deposit_root_empty: calldata_len=4 success reason=Return gas_used=102322 gas_refunded=0 logs=0 output=call len=32 tx_gas=21064 runtime_gas=81258
-  case get_deposit_count_empty: calldata_len=4 success reason=Return gas_used=23526 gas_refunded=0 logs=0 output=call len=96 tx_gas=21064 runtime_gas=2462
-  case deposit_rejects_zero_value: calldata_len=420 revert gas_used=26734 output_len=132 tx_gas=25296 runtime_gas=1438
+  deploy: success reason=Return gas_used=1259225 gas_refunded=0 logs=0 output=create len=2341 addr=0xbd770416a3345f91e4b34576cb804a576fa48eb1
+  case supports_interface_erc165: calldata_len=36 success reason=Return gas_used=21475 gas_refunded=0 logs=0 output=call len=32 tx_gas=21240 runtime_gas=235
+  case supports_interface_deposit: calldata_len=36 success reason=Return gas_used=21505 gas_refunded=0 logs=0 output=call len=32 tx_gas=21240 runtime_gas=265
+  case supports_interface_unknown: calldata_len=36 success reason=Return gas_used=21494 gas_refunded=0 logs=0 output=call len=32 tx_gas=21240 runtime_gas=254
+  case get_deposit_root_empty: calldata_len=4 success reason=Return gas_used=102220 gas_refunded=0 logs=0 output=call len=32 tx_gas=21064 runtime_gas=81156
+  case get_deposit_count_empty: calldata_len=4 success reason=Return gas_used=23523 gas_refunded=0 logs=0 output=call len=96 tx_gas=21064 runtime_gas=2459
+  case deposit_rejects_zero_value: calldata_len=420 revert gas_used=26731 output_len=132 tx_gas=25296 runtime_gas=1435
 
 
 --------------- DEBUG ---------------
@@ -70,10 +69,9 @@ contract_init_root_DepositContract:
     JUMPI
   block6:
     JUMPDEST
-    RETURNDATASIZE  // v14.i256 = evm_return_data_size;
     PUSH1 0x20 (32)  // v15.i256 = lt v14 32.i256;
-    SWAP1
-    LT
+    RETURNDATASIZE  // v14.i256 = evm_return_data_size;
+    LT  // v15.i256 = lt v14 32.i256;
     PUSH1 __evm_shared_tail_0  // br v15 block7 block8;
     JUMPI
   block8:
@@ -106,10 +104,9 @@ contract_init_root_DepositContract:
 // func private %contract_runtime_root_DepositContract()
 contract_runtime_root_DepositContract:
   block0:
-    CALLDATASIZE  // v10.i256 = evm_calldata_size;
     PUSH1 0x4 (4)  // v12.i256 = lt v10 4.i256;
-    SWAP1
-    LT
+    CALLDATASIZE  // v10.i256 = evm_calldata_size;
+    LT  // v12.i256 = lt v10 4.i256;
     PUSH1 __evm_shared_tail_0  // br v12 block138 block1;
     JUMPI
   block1:
@@ -399,10 +396,9 @@ contract_runtime_root_DepositContract:
     JUMPI
   block42:
     JUMPDEST
-    RETURNDATASIZE  // v212.i256 = evm_return_data_size;
     PUSH1 0x20 (32)  // v213.i256 = lt v212 32.i256;
-    SWAP1
-    LT
+    RETURNDATASIZE  // v212.i256 = evm_return_data_size;
+    LT  // v213.i256 = lt v212 32.i256;
     PUSH1 __evm_shared_tail_0  // br v213 block43 block44;
     JUMPI
   block44:
@@ -460,10 +456,9 @@ contract_runtime_root_DepositContract:
     PUSH1 __evm_shared_tail_0  // br v234 block46 block45;
     JUMPI
   block46:
-    RETURNDATASIZE  // v236.i256 = evm_return_data_size;
     PUSH1 0x20 (32)  // v237.i256 = lt v236 32.i256;
-    SWAP1
-    LT
+    RETURNDATASIZE  // v236.i256 = evm_return_data_size;
+    LT  // v237.i256 = lt v236 32.i256;
     PUSH1 __evm_shared_tail_0  // br v237 block47 block48;
     JUMPI
   block48:
@@ -497,10 +492,9 @@ contract_runtime_root_DepositContract:
     PUSH1 __evm_shared_tail_0  // br v244 block52 block51;
     JUMPI
   block52:
-    RETURNDATASIZE  // v246.i256 = evm_return_data_size;
     PUSH1 0x20 (32)  // v247.i256 = lt v246 32.i256;
-    SWAP1
-    LT
+    RETURNDATASIZE  // v246.i256 = evm_return_data_size;
+    LT  // v247.i256 = lt v246 32.i256;
     PUSH1 __evm_shared_tail_0  // br v247 block53 block54;
     JUMPI
   block54:
@@ -523,10 +517,9 @@ contract_runtime_root_DepositContract:
     PUSH1 __evm_shared_tail_0  // br v250 block56 block55;
     JUMPI
   block56:
-    RETURNDATASIZE  // v252.i256 = evm_return_data_size;
     PUSH1 0x20 (32)  // v253.i256 = lt v252 32.i256;
-    SWAP1
-    LT
+    RETURNDATASIZE  // v252.i256 = evm_return_data_size;
+    LT  // v253.i256 = lt v252 32.i256;
     PUSH1 __evm_shared_tail_0  // br v253 block57 block58;
     JUMPI
   block58:
@@ -550,10 +543,9 @@ contract_runtime_root_DepositContract:
     PUSH1 __evm_shared_tail_0  // br v257 block60 block59;
     JUMPI
   block60:
-    RETURNDATASIZE  // v259.i256 = evm_return_data_size;
     PUSH1 0x20 (32)  // v260.i256 = lt v259 32.i256;
-    SWAP1
-    LT
+    RETURNDATASIZE  // v259.i256 = evm_return_data_size;
+    LT  // v260.i256 = lt v259 32.i256;
     PUSH1 __evm_shared_tail_0  // br v260 block61 block62;
     JUMPI
   block62:
@@ -577,10 +569,9 @@ contract_runtime_root_DepositContract:
     PUSH1 __evm_shared_tail_0  // br v263 block64 block63;
     JUMPI
   block64:
-    RETURNDATASIZE  // v265.i256 = evm_return_data_size;
     PUSH1 0x20 (32)  // v266.i256 = lt v265 32.i256;
-    SWAP1
-    LT
+    RETURNDATASIZE  // v265.i256 = evm_return_data_size;
+    LT  // v266.i256 = lt v265 32.i256;
     PUSH1 __evm_shared_tail_0  // br v266 block65 block66;
     JUMPI
   block66:
@@ -603,10 +594,9 @@ contract_runtime_root_DepositContract:
     PUSH1 __evm_shared_tail_0  // br v269 block68 block67;
     JUMPI
   block68:
-    RETURNDATASIZE  // v271.i256 = evm_return_data_size;
     PUSH1 0x20 (32)  // v272.i256 = lt v271 32.i256;
-    SWAP1
-    LT
+    RETURNDATASIZE  // v271.i256 = evm_return_data_size;
+    LT  // v272.i256 = lt v271 32.i256;
     PUSH1 __evm_shared_tail_0  // br v272 block69 block70;
     JUMPI
   block70:
@@ -1019,10 +1009,9 @@ contract_runtime_root_DepositContract:
     PUSH1 __evm_shared_tail_0  // br v347 block101 block100;
     JUMPI
   block101:
-    RETURNDATASIZE  // v349.i256 = evm_return_data_size;
     PUSH1 0x20 (32)  // v350.i256 = lt v349 32.i256;
-    SWAP1
-    LT
+    RETURNDATASIZE  // v349.i256 = evm_return_data_size;
+    LT  // v350.i256 = lt v349 32.i256;
     PUSH1 __evm_shared_tail_0  // br v350 block102 block103;
     JUMPI
   block103:
@@ -1229,10 +1218,9 @@ contract_runtime_root_DepositContract:
     PUSH1 __evm_shared_tail_0  // br v84 block127 block126;
     JUMPI
   block127:
-    RETURNDATASIZE  // v86.i256 = evm_return_data_size;
     PUSH1 0x20 (32)  // v87.i256 = lt v86 32.i256;
-    SWAP1
-    LT
+    RETURNDATASIZE  // v86.i256 = evm_return_data_size;
+    LT  // v87.i256 = lt v86 32.i256;
     PUSH1 __evm_shared_tail_0  // br v87 block128 block129;
     JUMPI
   block129:
@@ -1263,10 +1251,9 @@ contract_runtime_root_DepositContract:
     PUSH1 __evm_shared_tail_0  // br v94 block131 block130;
     JUMPI
   block131:
-    RETURNDATASIZE  // v96.i256 = evm_return_data_size;
     PUSH1 0x20 (32)  // v97.i256 = lt v96 32.i256;
-    SWAP1
-    LT
+    RETURNDATASIZE  // v96.i256 = evm_return_data_size;
+    LT  // v97.i256 = lt v96 32.i256;
     PUSH1 __evm_shared_tail_0  // br v97 block132 block133;
     JUMPI
   block133:
@@ -1343,10 +1330,9 @@ contract_runtime_root_DepositContract:
     PUSH1 __evm_shared_tail_0  // br v119 block121 block120;
     JUMPI
   block121:
-    RETURNDATASIZE  // v121.i256 = evm_return_data_size;
     PUSH1 0x20 (32)  // v122.i256 = lt v121 32.i256;
-    SWAP1
-    LT
+    RETURNDATASIZE  // v121.i256 = evm_return_data_size;
+    LT  // v122.i256 = lt v121 32.i256;
     PUSH1 __evm_shared_tail_0  // br v122 block122 block123;
     JUMPI
   block123:

@@ -6,8 +6,8 @@ input_file: test_files/evm/gep_immediate_fold.sntn
 evm.config: stack_reach=16 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false
 
 object: Contract
-  section runtime: 63 bytes
-  total: 63 bytes
+  section runtime: 62 bytes
+  total: 62 bytes
 
 functions:
   mem: global_dyn_base=0x60 arena_base=0x0 scratch_peak_words=3 stable_chain_peak_words=0
@@ -21,7 +21,7 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=3 abs_words_end=0
 
 evm:
-  case folded_and_fallback: calldata_len=8 success reason=Return gas_used=21219 gas_refunded=0 logs=0 output=call len=32 tx_gas=21056 runtime_gas=163
+  case folded_and_fallback: calldata_len=8 success reason=Return gas_used=21216 gas_refunded=0 logs=0 output=call len=32 tx_gas=21056 runtime_gas=160
 
 
 --------------- DEBUG ---------------
@@ -74,9 +74,8 @@ entry:
     PUSH1 FuncRef(1)
     JUMP
     JUMPDEST
-    PUSH1 0x1 (1)  // v3.i256 = call %dynamic_index v2;
-    PUSH1 `pc + (4)`
-    SWAP1
+    PUSH1 `pc + (4)`  // v3.i256 = call %dynamic_index v2;
+    PUSH1 0x1 (1)
     PUSH1 FuncRef(2)
     JUMP
     JUMPDEST

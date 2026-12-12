@@ -4945,3 +4945,109 @@ func public %entry() {{
         }
     }
 }
+
+#[test]
+fn evm_byte_table_defers_demanded_bits_across_all_levels() {
+    let body = r#"
+func public %entry() {
+    block0:
+        v0.i256 = evm_calldata_load 0.i256;
+        v1.i256 = and v0 1.i256;
+        v2.i256 = shl 7.i256 v1;
+        v3.i256 = or 1.i256 v2;
+        evm_mstore8 0.i256 v3;
+
+        v10.i256 = evm_calldata_load 32.i256;
+        v11.i256 = and v10 1.i256;
+        v12.i256 = shl 7.i256 v11;
+        v13.i256 = or 1.i256 v12;
+        evm_mstore8 1.i256 v13;
+
+        v20.i256 = evm_calldata_load 64.i256;
+        v21.i256 = and v20 1.i256;
+        v22.i256 = shl 7.i256 v21;
+        v23.i256 = or 1.i256 v22;
+        evm_mstore8 2.i256 v23;
+
+        v30.i256 = evm_calldata_load 96.i256;
+        v31.i256 = and v30 1.i256;
+        v32.i256 = shl 7.i256 v31;
+        v33.i256 = or 1.i256 v32;
+        evm_mstore8 3.i256 v33;
+
+        evm_return 0.i256 32.i256;
+}
+"#;
+    let expected = IrU256::from(0x8101_8101u64) << 224;
+    for (level, result) in word_results_at_all_levels(body, &calldata_words(&[3, 2, 1, 0])) {
+        assert_eq!(result, Ok(expected), "{level:?}");
+    }
+}
+
+#[test]
+fn reloaded_pointer_from_fixed_memory_preserves_spill_slots() {
+    use std::fmt::Write as _;
+
+    let mut diff = String::from(
+        "func inline(never) private %diff(v0.i256, v1.i256) -> i256 {\nblock0:\n\
+         v2.i256 = sub v1 v0;\n\
+         v3.i256 = add v2 32.i256;\n",
+    );
+    let n = 20usize;
+    for i in 0..n {
+        if i == 5 {
+            diff.push_str("evm_mstore v2 7.i256;\nevm_mstore v3 9.i256;\n");
+        }
+        writeln!(
+            diff,
+            "v{c}.i256 = evm_calldata_load {off}.i256;\n\
+             v{x}.i256 = evm_udiv v{c} 1000.i256;",
+            c = 10 + 2 * i,
+            off = 32 * i,
+            x = 11 + 2 * i,
+        )
+        .unwrap();
+    }
+    let mut prev = 11usize;
+    for i in 1..n {
+        let mul = 100 + 2 * i;
+        let acc = 101 + 2 * i;
+        writeln!(
+            diff,
+            "v{mul}.i256 = mul v{prev} 3.i256;\n\
+             v{acc}.i256 = add v{mul} v{x};",
+            x = 11 + 2 * i,
+        )
+        .unwrap();
+        prev = acc;
+    }
+    writeln!(diff, "return v{prev};\n}}").unwrap();
+
+    let body = format!(
+        "{diff}\n\
+func public %entry() {{\n\
+block0:\n\
+    v0.*i8 = evm_malloc 64.i256;\n\
+    v1.i256 = ptr_to_int v0 i256;\n\
+    evm_mstore 0.i256 v1;\n\
+    v2.i256 = evm_mload 0.i256;\n\
+    v3.i256 = call %diff v2 v1;\n\
+    v4.i256 = call %diff v2 v1;\n\
+    v5.i256 = call %diff v2 v1;\n\
+    v6.i256 = add v3 v4;\n\
+    v7.i256 = sub v6 v5;\n\
+    evm_mstore 0.i256 v7;\n\
+    evm_return 0.i256 32.i256;\n\
+}}\n"
+    );
+
+    let words: Vec<u64> = (0..n as u64).map(|i| (i + 1) * 1000).collect();
+    let mut expected = 1u64;
+    for i in 1..n as u64 {
+        expected = expected * 3 + (i + 1);
+    }
+    assert_eq!(expected, 2_615_088_290);
+    for (level, result) in word_results_at_all_levels(&body, &calldata_words(&words)) {
+        assert_eq!(result, Ok(IrU256::from(expected)), "{level:?}");
+    }
+}

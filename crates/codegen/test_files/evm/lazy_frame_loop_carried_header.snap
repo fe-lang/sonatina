@@ -6,8 +6,8 @@ input_file: test_files/evm/lazy_frame_loop_carried_header.sntn
 evm.config: stack_reach=16 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false
 
 object: Contract
-  section runtime: 115 bytes
-  total: 115 bytes
+  section runtime: 113 bytes
+  total: 113 bytes
 
 functions:
   mem: global_dyn_base=0xa0 arena_base=0xa0 scratch_peak_words=0 stable_chain_peak_words=0
@@ -17,7 +17,7 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
 
 evm:
-  case two_iterations: calldata_len=32 success reason=Return gas_used=22011 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=871
+  case two_iterations: calldata_len=32 success reason=Return gas_used=22002 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=862
 
 
 --------------- DEBUG ---------------
@@ -86,9 +86,8 @@ f:
     PUSH1 block3
     JUMPI
   block2:
-    PUSH0  // v16.i256 = call %f v5;
-    PUSH1 `pc + (4)`
-    SWAP1
+    PUSH1 `pc + (4)`  // v16.i256 = call %f v5;
+    PUSH0
     PUSH1 FuncRef(0)
     JUMP
     JUMPDEST
@@ -117,11 +116,10 @@ f:
 // func public %entry()
 entry:
   block0:
+    PUSH1 `pc + (5)`  // v2.i256 = call %f v1;
     PUSH0  // v1.i256 = evm_calldata_load v0;
     CALLDATALOAD
-    PUSH1 `pc + (4)`  // v2.i256 = call %f v1;
-    SWAP1
-    PUSH1 FuncRef(0)
+    PUSH1 FuncRef(0)  // v2.i256 = call %f v1;
     JUMP
     JUMPDEST
     PUSH0  // evm_mstore v0 v2;

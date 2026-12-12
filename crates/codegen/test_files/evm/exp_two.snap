@@ -6,8 +6,8 @@ input_file: test_files/evm/exp_two.sntn
 evm.config: stack_reach=16 vcode=false bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false opt=2
 
 object: Contract
-  section runtime: 20 bytes
-  total: 20 bytes
+  section runtime: 19 bytes
+  total: 19 bytes
 
 functions:
   mem: global_dyn_base=0x0 arena_base=0x0 scratch_peak_words=0 stable_chain_peak_words=0
@@ -15,8 +15,8 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
 
 evm:
-  case zero: calldata_len=32 success reason=Return gas_used=21181 gas_refunded=0 logs=0 output=call len=64 tx_gas=21128 runtime_gas=53
-  case two: calldata_len=32 success reason=Return gas_used=21193 gas_refunded=0 logs=0 output=call len=64 tx_gas=21140 runtime_gas=53
-  case last_bit: calldata_len=32 success reason=Return gas_used=21193 gas_refunded=0 logs=0 output=call len=64 tx_gas=21140 runtime_gas=53
-  case word_width: calldata_len=32 success reason=Return gas_used=21193 gas_refunded=0 logs=0 output=call len=64 tx_gas=21140 runtime_gas=53
-  case max_word: calldata_len=32 success reason=Return gas_used=21565 gas_refunded=0 logs=0 output=call len=64 tx_gas=21512 runtime_gas=53
+  case zero: calldata_len=32 success reason=Return gas_used=21178 gas_refunded=0 logs=0 output=call len=64 tx_gas=21128 runtime_gas=50
+  case two: calldata_len=32 success reason=Return gas_used=21190 gas_refunded=0 logs=0 output=call len=64 tx_gas=21140 runtime_gas=50
+  case last_bit: calldata_len=32 success reason=Return gas_used=21190 gas_refunded=0 logs=0 output=call len=64 tx_gas=21140 runtime_gas=50
+  case word_width: calldata_len=32 success reason=Return gas_used=21190 gas_refunded=0 logs=0 output=call len=64 tx_gas=21140 runtime_gas=50
+  case max_word: calldata_len=32 success reason=Return gas_used=21562 gas_refunded=0 logs=0 output=call len=64 tx_gas=21512 runtime_gas=50

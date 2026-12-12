@@ -2633,8 +2633,15 @@ block0:
         },
     )]);
     let schedule = crate::module_analysis::CallGraphSchedule::compute(&parsed.module, &funcs);
-    let allocation_addrs =
-        fixed_slots::allocation_addresses(&parsed.module, &funcs, names["main"], &[], &analyses);
+    let allocation_addrs = fixed_slots::allocation_addresses(
+        &parsed.module,
+        &funcs,
+        names["main"],
+        &[],
+        &analyses,
+        &backend.isa,
+        &ptr_escape,
+    );
     let fixed_reservations = prepare::scan_fixed_reservations(
         &parsed.module,
         &funcs,
@@ -2716,8 +2723,15 @@ fn compute_test_memory_placement(
         });
     }
     let schedule = CallGraphSchedule::compute(module, &funcs);
-    let allocation_addrs =
-        fixed_slots::allocation_addresses(module, &funcs, entry, includes, &analyses);
+    let allocation_addrs = fixed_slots::allocation_addresses(
+        module,
+        &funcs,
+        entry,
+        includes,
+        &analyses,
+        &backend.isa,
+        &ptr_escape,
+    );
     let fixed_reservations = prepare::scan_fixed_reservations(
         module,
         &funcs,
@@ -5487,8 +5501,15 @@ block2:
             });
         }
         let read = named("read");
-        let addrs =
-            fixed_slots::allocation_addresses(module, &funcs, named("entry"), &[], &analyses);
+        let addrs = fixed_slots::allocation_addresses(
+            module,
+            &funcs,
+            named("entry"),
+            &[],
+            &analyses,
+            &backend.isa,
+            &ptr_escape,
+        );
         let addr = parsed.debug.value(read, "v1").expect("v1");
         assert_eq!(addrs[&read].contains(addr), names, "{arg}");
     }
@@ -5680,10 +5701,373 @@ block0:
     }
     let entry = find_func(module, "entry");
     let read_word = find_func(module, "read_word");
-    let addrs = fixed_slots::allocation_addresses(module, &funcs, entry, &[], &analyses);
+    let addrs = fixed_slots::allocation_addresses(
+        module,
+        &funcs,
+        entry,
+        &[],
+        &analyses,
+        &backend.isa,
+        &ptr_escape,
+    );
     let arg = parsed.debug.value(read_word, "v0").expect("v0");
     assert!(
         !addrs[&read_word].contains(arg),
         "pointer difference `p - p` (= 0) must not count as an allocation address"
     );
+}
+
+#[test]
+fn private_callee_non_pointer_int_arg_preserves_allocation_addrs_and_rejects_phi_mix() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+
+func private %good(v0.*i8, v1.i256) -> i256 {
+block0:
+    v2.i256 = ptr_to_int v0 i256;
+    v3.i256 = and v1 1.i256;
+    v4.i256 = mul v3 18.i256;
+    v5.i256 = add v2 v4;
+    evm_mstore v5 7.i256;
+    v6.i256 = evm_mload v5;
+    return v6;
+}
+
+func private %mixed(v0.*i8, v1.i256, v2.i1) -> i256 {
+block0:
+    v3.i256 = ptr_to_int v0 i256;
+    br v2 block1 block2;
+block1:
+    jump block3;
+block2:
+    jump block3;
+block3:
+    v4.i256 = phi (v3 block1) (v1 block2);
+    evm_mstore v4 9.i256;
+    return v4;
+}
+
+func public %entry() -> i256 {
+block0:
+    v0.*[i256; 4] = alloca [i256; 4];
+    v1.*i8 = bitcast v0 *i8;
+    v2.i256 = evm_calldata_load 0.i256;
+    v3.i1 = is_zero v2;
+    v4.i256 = call %good v1 v2;
+    v5.i256 = call %mixed v1 v2 v3;
+    v6.i256 = add v4 v5;
+    return v6;
+}
+"#;
+    let parsed = parse_module(source).expect("module parses");
+    let module = &parsed.module;
+    let backend = osaka_backend();
+    let funcs = module.funcs();
+    let named = |name: &str| {
+        funcs
+            .iter()
+            .copied()
+            .find(|&func| module.ctx.func_sig(func, |sig| sig.name() == name))
+            .expect("function")
+    };
+    let ptr_escape = compute_ptr_escape_summaries(module, &funcs, &backend.isa);
+    let mut analyses = FxHashMap::default();
+    for &func in &funcs {
+        module.func_store.modify(func, |function| {
+            analyses.insert(
+                func,
+                compute_test_pre_analysis(function, &module.ctx, &backend, &ptr_escape),
+            );
+        });
+    }
+    let addrs = fixed_slots::allocation_addresses(
+        module,
+        &funcs,
+        named("entry"),
+        &[],
+        &analyses,
+        &backend.isa,
+        &ptr_escape,
+    );
+    let good = named("good");
+    let good_addr = parsed.debug.value(good, "v5").expect("v5");
+    assert!(
+        addrs[&good].contains(good_addr),
+        "work + offset(int_arg) should still name the allocation when int_arg never carries a pointer"
+    );
+
+    let mixed = named("mixed");
+    let mixed_phi = parsed.debug.value(mixed, "v4").expect("v4");
+    assert!(
+        !addrs[&mixed].contains(mixed_phi),
+        "phi(work, int_arg) may hold raw int_arg and must NOT be marked as an allocation address"
+    );
+}
+
+#[test]
+fn private_malloc_bounded_dynamic_offset_promotes_in_bounds_and_rejects_oob() {
+    let in_bounds = parse_module(
+        r#"
+target = "evm-ethereum-osaka"
+
+func public %entry() -> i256 {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.*i8 = evm_malloc 112.i256;
+    v2.i256 = ptr_to_int v1 i256;
+    v3.i256 = and v0 1.i256;
+    v4.i256 = mul v3 18.i256;
+    v5.i256 = add 40.i256 v4;
+    v6.i256 = add v2 v5;
+    evm_mstore v6 42.i256;
+    v7.i256 = sub 98.i256 v5;
+    v8.i256 = add v2 v7;
+    evm_calldata_copy v8 32.i256 18.i256;
+    v9.i256 = evm_keccak256 v2 76.i256;
+    return v9;
+}
+"#,
+    )
+    .expect("in_bounds parses");
+
+    let backend = osaka_backend();
+    let entry = find_func(&in_bounds.module, "entry");
+    let funcs = in_bounds.module.funcs();
+    let ptr_escape = compute_ptr_escape_summaries(&in_bounds.module, &funcs, &backend.isa);
+    assert!(
+        super::promote_local_mallocs(&in_bounds.module, &funcs, &backend, &ptr_escape),
+        "bounded dynamic-offset malloc should promote to local alloca"
+    );
+    let dumped = in_bounds
+        .module
+        .func_store
+        .view(entry, |f| FuncWriter::new(entry, f).dump_string());
+    assert!(
+        !dumped.contains("evm_malloc"),
+        "expected in-bounds dynamic-offset malloc to promote:\n{dumped}"
+    );
+
+    // Same pattern with a 72-byte allocation (`max_offset 58 + 32 = 90 > 72`) must NOT promote.
+    let oob = parse_module(
+        r#"
+target = "evm-ethereum-osaka"
+
+func public %entry() -> i256 {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.*i8 = evm_malloc 72.i256;
+    v2.i256 = ptr_to_int v1 i256;
+    v3.i256 = and v0 1.i256;
+    v4.i256 = mul v3 18.i256;
+    v5.i256 = add 40.i256 v4;
+    v6.i256 = add v2 v5;
+    evm_mstore v6 42.i256;
+    v7.i256 = evm_keccak256 v2 72.i256;
+    return v7;
+}
+"#,
+    )
+    .expect("oob parses");
+    let oob_funcs = oob.module.funcs();
+    let oob_escape = compute_ptr_escape_summaries(&oob.module, &oob_funcs, &backend.isa);
+    assert!(
+        !super::promote_local_mallocs(&oob.module, &oob_funcs, &backend, &oob_escape),
+        "out-of-bounds dynamic offset (58 + 32 > 72) must not promote to local alloca"
+    );
+}
+
+#[test]
+fn private_malloc_u32_range_rejects_narrow_wrapping_add() {
+    let parsed = parse_module(
+        r#"
+target = "evm-ethereum-osaka"
+
+func public %entry(v0.i8) -> i256 {
+block0:
+    v1.*i8 = evm_malloc 64.i256;
+    v2.i256 = ptr_to_int v1 i256;
+    v3.i8 = and v0 1.i8;
+    v4.i8 = add v3 252.i8;
+    v5.i8 = add v4 126.i8;
+    v6.i256 = zext v5 i256;
+    v7.i256 = sub v6 378.i256;
+    v8.i256 = add v2 v7;
+    evm_mstore v8 42.i256;
+    v9.i256 = evm_keccak256 v2 64.i256;
+    return v9;
+}
+"#,
+    )
+    .expect("parses");
+
+    let backend = osaka_backend();
+    let funcs = parsed.module.funcs();
+    let ptr_escape = compute_ptr_escape_summaries(&parsed.module, &funcs, &backend.isa);
+    assert!(
+        !super::promote_local_mallocs(&parsed.module, &funcs, &backend, &ptr_escape),
+        "wrapping i8 addition must not be treated as [378, 379] to prove sub underflow-free"
+    );
+}
+
+#[test]
+fn private_malloc_u32_range_memoizes_shared_ssa_dag() {
+    use std::fmt::Write as _;
+
+    let mut ir = String::from(
+        "target = \"evm-ethereum-osaka\"\n\n\
+         func public %entry() -> i256 {\n\
+         block0:\n\
+             v0.i256 = evm_calldata_load 0.i256;\n\
+             v1.*i8 = evm_malloc 256.i256;\n\
+             v2.i256 = ptr_to_int v1 i256;\n\
+             v3.i256 = and v0 255.i256;\n",
+    );
+    let mut cur = 3usize;
+    for step in 0..32usize {
+        let sq = 10 + 2 * step;
+        let masked = 11 + 2 * step;
+        writeln!(ir, "    v{sq}.i256 = mul v{cur} v{cur};").unwrap();
+        writeln!(ir, "    v{masked}.i256 = and v{sq} 255.i256;").unwrap();
+        cur = masked;
+    }
+    writeln!(
+        ir,
+        "    v100.i256 = add v2 v{cur};\n\
+             evm_mstore8 v100 7.i256;\n\
+             v101.i256 = evm_keccak256 v2 256.i256;\n\
+             return v101;\n\
+         }}\n"
+    )
+    .unwrap();
+
+    let parsed = parse_module(&ir).expect("parses");
+    let backend = osaka_backend();
+    let funcs = parsed.module.funcs();
+    let ptr_escape = compute_ptr_escape_summaries(&parsed.module, &funcs, &backend.isa);
+    assert!(
+        super::promote_local_mallocs(&parsed.module, &funcs, &backend, &ptr_escape),
+        "32-level shared SSA DAG offset in [0, 255] should promote in linear time"
+    );
+}
+
+#[test]
+fn private_malloc_derived_offset_range_memoizes_pointer_phi_diamonds() {
+    use std::fmt::Write as _;
+
+    let mut ir = String::from(
+        "target = \"evm-ethereum-osaka\"\n\n\
+         func public %entry() -> i256 {\n\
+         block0:\n\
+             v0.i256 = evm_calldata_load 0.i256;\n\
+             v1.*i8 = evm_malloc 256.i256;\n\
+             v2.i256 = ptr_to_int v1 i256;\n\
+             v3.i256 = and v0 1.i256;\n\
+             v4.i256 = add v2 v3;\n\
+             jump block1;\n",
+    );
+    let mut cur_ptr = 4usize;
+    let mut next_v = 10usize;
+    let diamonds = 28usize;
+    for i in 0..diamonds {
+        let head = 1 + 3 * i;
+        let step_blk = head + 1;
+        let join_blk = head + 2;
+        let next_head = join_blk + 1;
+        let cond = next_v;
+        let bumped = next_v + 1;
+        let merged = next_v + 2;
+        next_v += 3;
+        writeln!(
+            ir,
+            "block{head}:\n\
+                 v{cond}.i1 = is_zero v0;\n\
+                 br v{cond} block{step_blk} block{join_blk};\n\
+             block{step_blk}:\n\
+                 v{bumped}.i256 = add v{cur_ptr} 1.i256;\n\
+                 jump block{join_blk};\n\
+             block{join_blk}:\n\
+                 v{merged}.i256 = phi (v{cur_ptr} block{head}) (v{bumped} block{step_blk});\n\
+                 jump block{next_head};"
+        )
+        .unwrap();
+        cur_ptr = merged;
+    }
+    let final_blk = 1 + 3 * diamonds;
+    writeln!(
+        ir,
+        "block{final_blk}:\n\
+             evm_mstore8 v{cur_ptr} 7.i256;\n\
+             v{next_v}.i256 = evm_keccak256 v2 256.i256;\n\
+             return v{next_v};\n\
+         }}\n"
+    )
+    .unwrap();
+
+    let parsed = parse_module(&ir).expect("parses");
+    let backend = osaka_backend();
+    let funcs = parsed.module.funcs();
+    let ptr_escape = compute_ptr_escape_summaries(&parsed.module, &funcs, &backend.isa);
+    assert!(
+        super::promote_local_mallocs(&parsed.module, &funcs, &backend, &ptr_escape),
+        "28-diamond derived-pointer phi DAG with offset in [0, 29] should promote in linear time"
+    );
+}
+
+#[test]
+fn private_malloc_deep_scalar_range_chain_does_not_overflow_stack() {
+    use std::fmt::Write as _;
+
+    let mut ir = String::from(
+        "target = \"evm-ethereum-osaka\"\n\n\
+         func public %entry() -> i256 {\n\
+         block0:\n\
+             v0.i256 = evm_calldata_load 0.i256;\n\
+             v1.*i8 = evm_malloc 256.i256;\n\
+             v2.i256 = ptr_to_int v1 i256;\n\
+             v3.i256 = and v0 255.i256;\n",
+    );
+    let mut cur = 3usize;
+    let mut next_v = 4usize;
+    // 2,000 chained `(x * x) & 255` steps would overflow a small thread stack
+    // without a recursion-depth cap.
+    for _ in 0..2000 {
+        let sq = next_v;
+        let masked = next_v + 1;
+        next_v += 2;
+        writeln!(
+            ir,
+            "    v{sq}.i256 = mul v{cur} v{cur};\n\
+                 v{masked}.i256 = and v{sq} 255.i256;"
+        )
+        .unwrap();
+        cur = masked;
+    }
+    let addr = next_v;
+    let hash = next_v + 1;
+    writeln!(
+        ir,
+        "    v{addr}.i256 = add v2 v{cur};\n\
+             evm_mstore8 v{addr} 7.i256;\n\
+             v{hash}.i256 = evm_keccak256 v2 256.i256;\n\
+             return v{hash};\n\
+         }}\n"
+    )
+    .unwrap();
+
+    // Run on a 1 MiB stack to prove recursion stays strictly bounded.
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            let parsed = parse_module(&ir).expect("parses");
+            let backend = osaka_backend();
+            let funcs = parsed.module.funcs();
+            let ptr_escape = compute_ptr_escape_summaries(&parsed.module, &funcs, &backend.isa);
+            assert!(
+                super::promote_local_mallocs(&parsed.module, &funcs, &backend, &ptr_escape),
+                "deep masked scalar chain should remain bounded and still promote via outer `& 255`"
+            );
+        })
+        .expect("spawn")
+        .join()
+        .expect("must not overflow stack");
 }

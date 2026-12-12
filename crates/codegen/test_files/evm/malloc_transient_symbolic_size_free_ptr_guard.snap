@@ -6,9 +6,9 @@ input_file: test_files/evm/malloc_transient_symbolic_size_free_ptr_guard.sntn
 evm.config: stack_reach=16 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false
 
 object: Contract
-  section init: 31 bytes
+  section init: 30 bytes
   section runtime: 8 bytes
-  total: 39 bytes
+  total: 38 bytes
 
 functions:
   mem: global_dyn_base=0x80 arena_base=0x80 scratch_peak_words=0 stable_chain_peak_words=0
@@ -18,7 +18,7 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
 
 evm:
-  deploy: success reason=Return gas_used=55160 gas_refunded=0 logs=0 output=create len=8 addr=0xbd770416a3345f91e4b34576cb804a576fa48eb1
+  deploy: success reason=Return gas_used=55141 gas_refunded=0 logs=0 output=create len=8 addr=0xbd770416a3345f91e4b34576cb804a576fa48eb1
   case ok: calldata_len=0 success reason=Return gas_used=21016 gas_refunded=0 logs=0 output=call len=32 tx_gas=21000 runtime_gas=16
 
 
@@ -45,11 +45,10 @@ init:
     MSTORE
     PUSH0 0x0 (0)  // v2.i256 = sym_addr &runtime;
     PUSH0 0x0 (0)  // v3.i256 = sym_size &runtime;
+    DUP1  // evm_code_copy v5 v2 v3;
     PUSH1 0x40 (64)  // v5.i256 = evm_mload 64.i256;
     MLOAD
-    DUP2  // evm_code_copy v5 v2 v3;
-    SWAP1
-    SWAP2
+    SWAP2  // evm_code_copy v5 v2 v3;
     SWAP3
     DUP3
     CODECOPY

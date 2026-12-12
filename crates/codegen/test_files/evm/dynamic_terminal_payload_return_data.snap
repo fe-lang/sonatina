@@ -6,8 +6,8 @@ input_file: test_files/evm/dynamic_terminal_payload_return_data.sntn
 evm.config: stack_reach=16 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false
 
 object: Contract
-  section runtime: 25 bytes
-  total: 25 bytes
+  section runtime: 24 bytes
+  total: 24 bytes
 
 functions:
   mem: global_dyn_base=0x0 arena_base=0x0 scratch_peak_words=0 stable_chain_peak_words=0
@@ -15,7 +15,7 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
 
 evm:
-  case echo: calldata_len=64 success reason=Return gas_used=22196 gas_refunded=0 logs=0 output=call len=64 tx_gas=22000 runtime_gas=196
+  case echo: calldata_len=64 success reason=Return gas_used=22193 gas_refunded=0 logs=0 output=call len=64 tx_gas=22000 runtime_gas=193
 
 
 --------------- DEBUG ---------------
@@ -31,7 +31,6 @@ entry:
     GAS  // v2.i256 = evm_gas;
     PUSH0  // v4.i256 = evm_static_call v2 v3 v1 v0 v1 v1;
     DUP1
-    SWAP1
     SWAP2
     SWAP3
     DUP2

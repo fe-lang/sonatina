@@ -6,8 +6,8 @@ input_file: test_files/evm/calldata_rematerialization.sntn
 evm.config: stack_reach=4 vcode=false bytecode_hex=false stackify_trace=true evm_trace=false emit_observability=false mem_plan_detail=true
 
 object: Contract
-  section runtime: 169 bytes
-  total: 169 bytes
+  section runtime: 168 bytes
+  total: 168 bytes
 
 functions:
   mem: global_dyn_base=0x80 arena_base=0x40 scratch_peak_words=0 stable_chain_peak_words=2
@@ -26,12 +26,12 @@ evm mem plan: clobber scratch_words=0 stable_words=0 stable_mode=None entry_abs_
 
 evm:
   case empty: calldata_len=0 success reason=Return gas_used=21128 gas_refunded=0 logs=0 output=call len=32 tx_gas=21000 runtime_gas=128
-  case one: calldata_len=192 success reason=Return gas_used=22201 gas_refunded=0 logs=0 output=call len=32 tx_gas=21840 runtime_gas=361
-  case two: calldata_len=192 success reason=Return gas_used=22410 gas_refunded=0 logs=0 output=call len=32 tx_gas=21840 runtime_gas=570
-  case three: calldata_len=192 success reason=Return gas_used=22629 gas_refunded=0 logs=0 output=call len=32 tx_gas=21840 runtime_gas=789
-  case overflow: calldata_len=192 success reason=Return gas_used=22782 gas_refunded=0 logs=0 output=call len=32 tx_gas=22212 runtime_gas=570
-  case short: calldata_len=32 success reason=Return gas_used=21501 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=361
-  case partial_word: calldata_len=33 success reason=Return gas_used=21517 gas_refunded=0 logs=0 output=call len=32 tx_gas=21156 runtime_gas=361
+  case one: calldata_len=192 success reason=Return gas_used=22198 gas_refunded=0 logs=0 output=call len=32 tx_gas=21840 runtime_gas=358
+  case two: calldata_len=192 success reason=Return gas_used=22404 gas_refunded=0 logs=0 output=call len=32 tx_gas=21840 runtime_gas=564
+  case three: calldata_len=192 success reason=Return gas_used=22620 gas_refunded=0 logs=0 output=call len=32 tx_gas=21840 runtime_gas=780
+  case overflow: calldata_len=192 success reason=Return gas_used=22776 gas_refunded=0 logs=0 output=call len=32 tx_gas=22212 runtime_gas=564
+  case short: calldata_len=32 success reason=Return gas_used=21498 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=358
+  case partial_word: calldata_len=33 success reason=Return gas_used=21514 gas_refunded=0 logs=0 output=call len=32 tx_gas=21156 runtime_gas=358
 
 
 --------------- DEBUG ---------------
