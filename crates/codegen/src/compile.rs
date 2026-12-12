@@ -292,8 +292,7 @@ impl OptLevel {
     fn immediate_materialization_mode(self) -> ImmediateMaterializationMode {
         match self {
             OptLevel::Os => ImmediateMaterializationMode::Size,
-            OptLevel::O2 => ImmediateMaterializationMode::Balanced,
-            OptLevel::O0 | OptLevel::O1 => ImmediateMaterializationMode::Gas,
+            OptLevel::O0 | OptLevel::O1 | OptLevel::O2 => ImmediateMaterializationMode::Balanced,
         }
     }
 }

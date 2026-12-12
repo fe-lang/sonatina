@@ -1,18 +1,19 @@
 ---
 source: crates/codegen/tests/evm.rs
+assertion_line: 2810
 expression: "String::from_utf8(out).unwrap()"
 input_file: test_files/evm/vault.sntn
 ---
 evm.config: stack_reach=16 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false opt=2
 
 object: Contract
-  section runtime: 3449 bytes
-  total: 3449 bytes
+  section runtime: 3433 bytes
+  total: 3433 bytes
 
 object: Vault
-  section init: 782 bytes
-  section runtime: 635 bytes
-  total: 1417 bytes
+  section init: 766 bytes
+  section runtime: 619 bytes
+  total: 1385 bytes
 
 object: VaultUser
   section init: 932 bytes
@@ -47,7 +48,7 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=2 abs_words_end=0
   __Vault_init: ir_blocks=6 ir_insts=26 vcode_ops=68 fixups=6 imm_bytes=12
     mem: scratch_words=0 stable_words=2 stable_mode=StableAbs(base=0xa0) entry_abs_words=0 abs_words_end=2
-  __Vault_runtime: ir_blocks=28 ir_insts=108 vcode_ops=293 fixups=30 imm_bytes=28
+  __Vault_runtime: ir_blocks=28 ir_insts=108 vcode_ops=293 fixups=28 imm_bytes=28
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
   runtime_decoder__Evm_hef0af3106e109414_Sol_hfd482bb803ad8c5f__e4e3f8d20b3805a2: ir_blocks=10 ir_insts=32 vcode_ops=69 fixups=3 imm_bytes=18
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
@@ -75,7 +76,7 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
 
 evm:
-  case ok: calldata_len=0 success reason=Return gas_used=446432 gas_refunded=79600 logs=0 output=call len=0 tx_gas=21000 runtime_gas=425432
+  case ok: calldata_len=0 success reason=Return gas_used=443208 gas_refunded=79600 logs=0 output=call len=0 tx_gas=21000 runtime_gas=422208
 
 
 --------------- DEBUG ---------------
@@ -1769,18 +1770,9 @@ __Vault_runtime:
     JUMPDEST
     POP  // jump block18;
     POP
-    POP
-    POP
-    PUSH0
-    PUSH1 block18
-    JUMP
   block31:
     JUMPDEST
     POP  // jump block18;
-    POP
-    PUSH0
-    PUSH1 block18
-    JUMP
   block30:
     JUMPDEST
     POP  // jump block18;

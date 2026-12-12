@@ -4,8 +4,8 @@ use crate::{
     cfg_scc::CfgSccAnalysis,
     domtree::DomTree,
     isa::evm::{
-        immediate_materialization_code_len, immediate_materialization_plan,
-        static_arena_alloc::StackObjId,
+        ImmediateMaterializationMode, immediate_materialization_code_len_for_mode,
+        immediate_materialization_plan_for_mode, static_arena_alloc::StackObjId,
     },
     liveness::Liveness,
     stackalloc::{Action, normalize_value_alias_map},
@@ -171,6 +171,8 @@ pub struct StackifyBuilder<'a> {
     hot_immediate_min_block_uses: u32,
     hot_immediate_min_materialization_bytes: usize,
     record_entry_stacks: bool,
+    use_jump_tables: bool,
+    imm_mode: ImmediateMaterializationMode,
 }
 
 pub(super) struct StackifyContext<'a> {
@@ -197,6 +199,8 @@ pub(super) struct StackifyContext<'a> {
     pub(super) remat_actions: SecondaryMap<ValueId, Option<Action>>,
     pub(super) stack_cached_immediates: FxHashSet<I256>,
     pub(super) record_entry_stacks: bool,
+    pub(super) use_jump_tables: bool,
+    pub(super) imm_mode: ImmediateMaterializationMode,
 }
 
 impl StackifyContext<'_> {
@@ -249,7 +253,22 @@ impl<'a> StackifyBuilder<'a> {
             hot_immediate_min_materialization_bytes:
                 HOT_IMMEDIATE_DEFAULT_MIN_MATERIALIZATION_BYTES,
             record_entry_stacks: false,
+            use_jump_tables: false,
+            imm_mode: ImmediateMaterializationMode::Balanced,
         }
+    }
+
+    pub(crate) fn with_jump_tables(mut self, enable: bool) -> Self {
+        self.use_jump_tables = enable;
+        self
+    }
+
+    pub(crate) fn with_immediate_materialization_mode(
+        mut self,
+        mode: ImmediateMaterializationMode,
+    ) -> Self {
+        self.imm_mode = mode;
+        self
     }
 
     pub fn with_search_profile(mut self, profile: StackifySearchProfile) -> Self {
@@ -360,7 +379,7 @@ impl<'a> StackifyBuilder<'a> {
         // Collapse numerically-equal immediates onto one representative ValueId, then re-normalize.
         // The imm pass keeps the map one-hop canonical, so re-running is idempotent; it re-validates
         // the invariant in debug builds over the post-canonicalization map.
-        canonicalize_immediate_aliases(self.func, &mut value_aliases);
+        canonicalize_immediate_aliases(self.func, &mut value_aliases, self.imm_mode);
         normalize_value_alias_map(self.func, &mut value_aliases);
 
         let mut stack_cached_immediates = self.stack_cached_immediates;
@@ -370,10 +389,11 @@ impl<'a> StackifyBuilder<'a> {
                 &value_aliases,
                 self.hot_immediate_min_block_uses,
                 self.hot_immediate_min_materialization_bytes,
+                self.imm_mode,
             ));
         }
 
-        let remat_actions = compute_remat_actions(self.func, &value_aliases);
+        let remat_actions = compute_remat_actions(self.func, &value_aliases, self.imm_mode);
         let phi_results = compute_phi_results(self.func, &value_aliases);
         let phi_out_sources = compute_phi_out_sources(self.func, self.cfg, &value_aliases);
         let def_info = compute_def_info(self.func, entry, &value_aliases);
@@ -415,6 +435,8 @@ impl<'a> StackifyBuilder<'a> {
             remat_actions,
             stack_cached_immediates,
             record_entry_stacks: self.record_entry_stacks,
+            use_jump_tables: self.use_jump_tables,
+            imm_mode: self.imm_mode,
         };
 
         // `spill_set` is discovered via a monotone fixed point:
@@ -512,6 +534,7 @@ impl<'a> StackifyBuilder<'a> {
             pre_actions: SecondaryMap::new(),
             post_actions: SecondaryMap::new(),
             brtable_actions: SecondaryMap::new(),
+            jump_table_insts: BitSet::default(),
             spill_storage: SecondaryMap::new(),
             remat_actions: ctx.remat_actions.clone(),
             entry_stacks: SecondaryMap::new(),
@@ -606,6 +629,7 @@ fn compute_hot_stack_cached_immediates(
     value_aliases: &SecondaryMap<ValueId, Option<ValueId>>,
     min_block_uses: u32,
     min_materialization_bytes: usize,
+    imm_mode: ImmediateMaterializationMode,
 ) -> FxHashSet<I256> {
     let mut hot = FxHashSet::default();
 
@@ -623,7 +647,9 @@ fn compute_hot_stack_cached_immediates(
 
                 let entry = counts.entry(imm.as_i256()).or_insert((0, 0));
                 entry.0 += 1;
-                entry.1 = entry.1.max(immediate_materialization_code_len(imm));
+                entry.1 = entry
+                    .1
+                    .max(immediate_materialization_code_len_for_mode(imm, imm_mode));
             }
         }
 
@@ -661,12 +687,16 @@ fn compute_hot_stack_cached_immediates(
 fn canonicalize_immediate_aliases(
     func: &Function,
     value_aliases: &mut SecondaryMap<ValueId, Option<ValueId>>,
+    imm_mode: ImmediateMaterializationMode,
 ) {
     let mut rep_of: BTreeMap<I256, (usize, ValueId)> = BTreeMap::new();
     for v in func.dfg.value_ids() {
         let c = value_aliases[v].unwrap_or(v);
         if let Some(imm) = func.dfg.value_imm(c) {
-            let key = (immediate_materialization_code_len(imm), c);
+            let key = (
+                immediate_materialization_code_len_for_mode(imm, imm_mode),
+                c,
+            );
             let entry = rep_of.entry(imm.as_i256()).or_insert(key);
             *entry = key.min(*entry);
         }
@@ -710,6 +740,7 @@ fn assign_spill_obj_ids(
 pub(super) fn compute_remat_actions(
     func: &Function,
     value_aliases: &SecondaryMap<ValueId, Option<ValueId>>,
+    imm_mode: ImmediateMaterializationMode,
 ) -> SecondaryMap<ValueId, Option<Action>> {
     let mut analysis = MemoryAccessAnalysis::new();
     let mut map: SecondaryMap<ValueId, Option<Action>> = SecondaryMap::new();
@@ -725,7 +756,7 @@ pub(super) fn compute_remat_actions(
                 let inst = func.dfg.value_inst(canonical)?;
                 let load = <&EvmCalldataLoad>::downcast(func.inst_set(), func.dfg.inst(inst))?;
                 let offset = func.dfg.value_imm(*load.data_offset())?;
-                let cost = immediate_materialization_plan(offset).cost();
+                let cost = immediate_materialization_plan_for_mode(offset, imm_mode).cost();
                 // An absolute arena reload commonly costs PUSH2 + MLOAD (4 bytes / 6 gas).
                 // Match that reload budget, avoiding the spill store and reservation. Keep
                 // the original Immediate: large or negative offsets must never truncate.
@@ -740,6 +771,7 @@ pub(super) fn compute_remat_actions(
 mod tests {
     use crate::{
         domtree::DomTree,
+        isa::evm::immediate_materialization_code_len,
         liveness::Liveness,
         stackalloc::{Action, StackifyBuilder, normalize_value_alias_map},
     };
@@ -773,7 +805,11 @@ block0:
             for value in func.dfg.value_ids() {
                 aliases[value] = Some(value);
             }
-            let actions = super::compute_remat_actions(func, &aliases);
+            let actions = super::compute_remat_actions(
+                func,
+                &aliases,
+                super::ImmediateMaterializationMode::Balanced,
+            );
             let value = parsed.debug.value(fref, "v1").unwrap();
             let Some(Action::LoadCalldata(offset)) = actions[value] else {
                 panic!("short constant calldata read should rematerialize");
@@ -872,7 +908,7 @@ block0:
             let mut large_pushes = 0;
             let mut dup_count = 0;
             alloc.for_each_action(|action| match action {
-                Action::Push(imm) if super::immediate_materialization_code_len(*imm) >= 17 => {
+                Action::Push(imm) if immediate_materialization_code_len(*imm) >= 17 => {
                     large_pushes += 1;
                 }
                 Action::StackDup(_) => {
@@ -924,7 +960,7 @@ block0:
             let mut push2_count = 0;
             let mut dup_count = 0;
             alloc.for_each_action(|action| match action {
-                Action::Push(imm) if super::immediate_materialization_code_len(*imm) == 3 => {
+                Action::Push(imm) if immediate_materialization_code_len(*imm) == 3 => {
                     push2_count += 1;
                 }
                 Action::StackDup(_) => {
@@ -989,7 +1025,11 @@ block0:
                 aliases[value] = Some(value);
             }
             normalize_value_alias_map(func, &mut aliases);
-            super::canonicalize_immediate_aliases(func, &mut aliases);
+            super::canonicalize_immediate_aliases(
+                func,
+                &mut aliases,
+                super::ImmediateMaterializationMode::Balanced,
+            );
 
             // Both immediates canonicalize to the lowest-id representative.
             let rep = imm_ones[0];
@@ -1056,7 +1096,7 @@ block0:
             let mut large_pushes = 0;
             let mut dup_count = 0;
             alloc.for_each_action(|action| match action {
-                Action::Push(imm) if super::immediate_materialization_code_len(*imm) >= 17 => {
+                Action::Push(imm) if immediate_materialization_code_len(*imm) >= 17 => {
                     large_pushes += 1;
                 }
                 Action::StackDup(_) => {

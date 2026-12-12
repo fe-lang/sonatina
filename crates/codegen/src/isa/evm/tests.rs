@@ -5224,7 +5224,7 @@ block2:
         .values()
         .filter_map(|(_, fixup)| match fixup {
             VCodeFixup::Sym(sym) => Some((sym.kind.clone(), sym.sym.clone())),
-            VCodeFixup::Label(_) => None,
+            VCodeFixup::Label(_) | VCodeFixup::JumpTable(_) => None,
         })
         .collect();
     assert!(

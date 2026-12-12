@@ -1,4 +1,6 @@
-use super::vcode::{Label, SectionCodeUnitId, SymFixup, VCode, VCodeFixup, VCodeInst};
+use super::vcode::{
+    JumpTableFixup, Label, SectionCodeUnitId, SymFixup, VCode, VCodeFixup, VCodeInst,
+};
 use crate::stackalloc::{Allocator, SpillPoint};
 use rustc_hash::{FxHashMap, FxHashSet};
 use sonatina_ir::{
@@ -411,6 +413,21 @@ impl<'a, Op: Default> Lower<'a, Op> {
         self.vcode.fixups.insert((inst, VCodeFixup::Label(label)));
     }
 
+    pub fn push_jump_table(&mut self, op: Op, targets: &[Label]) {
+        let inst = self.push(op);
+        let placeholder = [0u8; 32];
+        self.add_immediate(inst, &placeholder);
+        let label_ids = targets
+            .iter()
+            .copied()
+            .map(|dest| self.vcode.labels.push(dest))
+            .collect();
+        self.vcode.fixups.insert((
+            inst,
+            VCodeFixup::JumpTable(JumpTableFixup::Abs16(label_ids)),
+        ));
+    }
+
     pub fn add_sym_fixup(&mut self, inst: VCodeInst, fixup: SymFixup) {
         self.vcode.fixups.insert((inst, VCodeFixup::Sym(fixup)));
     }
@@ -420,6 +437,10 @@ impl<'a, Op: Default> Lower<'a, Op> {
         self.add_immediate(inst, &[]);
         self.add_sym_fixup(inst, fixup);
         inst
+    }
+
+    pub fn function(&self) -> &Function {
+        self.function
     }
 
     pub fn insn_data(&self, inst: InstId) -> &dyn Inst {

@@ -4,6 +4,7 @@ use sonatina_ir::{BlockId, Function, InstId, ValueId};
 
 use super::sym_stack::StackItem;
 use crate::{
+    bitset::BitSet,
     isa::evm::static_arena_alloc::StackObjId,
     stackalloc::{Action, Actions, Allocator, SpillWord},
 };
@@ -36,6 +37,10 @@ pub struct StackifyAlloc {
 
     /// `br_table` lowering uses per-case action sequences stored in IR case order.
     pub(super) brtable_actions: SecondaryMap<InstId, Vec<Actions>>,
+
+    /// `br_table` instructions lowered through a packed jump table instead of
+    /// per-case equality comparisons.
+    pub(super) jump_table_insts: BitSet<InstId>,
 
     /// Finalized storage for every spilled value. Single source of truth; the
     /// object/scratch projections below are derived from it on demand.
@@ -234,5 +239,9 @@ impl Allocator for StackifyAlloc {
 
     fn post_inst(&self, inst: InstId) -> &Actions {
         &self.post_actions[inst]
+    }
+
+    fn br_table_uses_jump_table(&self, inst: InstId) -> bool {
+        self.jump_table_insts.contains(inst)
     }
 }

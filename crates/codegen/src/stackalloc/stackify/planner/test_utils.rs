@@ -1,6 +1,7 @@
 use crate::{
     cfg_scc::CfgSccAnalysis,
     domtree::DomTree,
+    isa::evm::ImmediateMaterializationMode,
     liveness::Liveness,
     stackalloc::{
         normalize_value_alias_map,
@@ -45,7 +46,8 @@ pub(super) fn build_stackify_test_context<'a>(
             &phi_results,
             &value_aliases,
         );
-    let remat_actions = compute_remat_actions(func, &value_aliases);
+    let remat_actions =
+        compute_remat_actions(func, &value_aliases, ImmediateMaterializationMode::Balanced);
     let merge_separated =
         compute_merge_separated(func, cfg, dom, &def_info, &value_aliases, &phi_out_sources);
 
@@ -70,5 +72,7 @@ pub(super) fn build_stackify_test_context<'a>(
         remat_actions,
         stack_cached_immediates: Default::default(),
         record_entry_stacks: false,
+        use_jump_tables: false,
+        imm_mode: ImmediateMaterializationMode::Balanced,
     }
 }

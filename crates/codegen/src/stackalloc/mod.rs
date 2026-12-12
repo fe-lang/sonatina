@@ -49,6 +49,11 @@ pub trait Allocator {
     fn post_inst(&self, inst: InstId) -> &Actions;
     /// Actions preparing the `case_index`th `br_table` compare, in IR case order.
     fn br_table_case(&self, inst: InstId, case_index: usize) -> &Actions;
+    /// Whether `inst` (a `br_table`) lowers through a packed jump table instead
+    /// of a per-case equality chain.
+    fn br_table_uses_jump_table(&self, _inst: InstId) -> bool {
+        false
+    }
 }
 
 pub(crate) fn canonicalize_value_alias(

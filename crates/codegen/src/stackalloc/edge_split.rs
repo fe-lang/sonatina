@@ -3,7 +3,10 @@ use std::collections::BTreeMap;
 use cranelift_entity::SecondaryMap;
 use sonatina_ir::{BlockId, ControlFlowGraph, Function};
 
-use crate::{cfg_edit::CfgEditor, critical_edge::CriticalEdgeSplitter, domtree::DomTree};
+use crate::{
+    cfg_edit::CfgEditor, critical_edge::CriticalEdgeSplitter, domtree::DomTree,
+    isa::evm::dense_jump_table,
+};
 
 /// Establishes the edge preconditions of the stackify allocator (`stackalloc::stackify`).
 ///
@@ -27,6 +30,14 @@ pub struct StackifyEdgeSplitter;
 
 impl StackifyEdgeSplitter {
     pub fn run(func: &mut Function, cfg: &mut ControlFlowGraph) {
+        Self::run_with_jump_tables(func, cfg, false);
+    }
+
+    pub(crate) fn run_with_jump_tables(
+        func: &mut Function,
+        cfg: &mut ControlFlowGraph,
+        use_jump_tables: bool,
+    ) {
         // An all-identical multiway terminator has one semantic destination and needs no per-edge
         // stack state. Canonicalize it before classifying critical or retreating edges; duplicate
         // destinations that remain (e.g. a subset of br_table cases) do require distinct bridges.
@@ -73,15 +84,21 @@ impl StackifyEdgeSplitter {
             for &edge in outgoing {
                 *dest_counts.entry(cfg.edge_data(edge).to).or_default() += 1;
             }
+            let is_jump_table = use_jump_tables
+                && func
+                    .layout
+                    .last_inst_of(from)
+                    .is_some_and(|term| dense_jump_table(func, term).is_some());
 
             for &edge in outgoing {
                 let edge = cfg.edge_data(edge);
                 let to = edge.to;
                 // Retreating edge: `to` is planned before (backedge) or together with (self-loop)
                 // `from`, so `to` is already planned when `from`'s terminator is simulated.
-                // Duplicate-target edge slots also need separate bridges: br_table cases can
-                // reach the same block with different post-comparison symbolic stacks.
-                let duplicate = dest_counts[&to] > 1;
+                // Duplicate-target edge slots also need separate bridges for compare-chain
+                // `br_table`s because cases can leave different post-comparison symbolic stacks;
+                // jump-table edges all share one post-dispatch stack.
+                let duplicate = !is_jump_table && dest_counts[&to] > 1;
                 let retreating = plan_rank[to].is_some_and(|to_rank| to_rank <= from_rank);
                 if duplicate || retreating {
                     edges.push((from, to, edge.branch_slot));
