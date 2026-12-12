@@ -1,5 +1,6 @@
 mod address_observation;
 mod backend;
+mod cost_policy;
 pub(crate) mod dyn_sp;
 mod emit;
 mod escape_scan;
@@ -33,6 +34,11 @@ pub use backend::{
     EvmBackend, ImmediateMaterializationMode, LateCleanupProfile, PushWidthPolicy,
     SwitchLoweringStrategy,
 };
+pub use cost_policy::{
+    COLD_FUNC_RUNS_DIVISOR, EIP170_RUNTIME_LIMIT, EVM_CODE_DEPOSIT_GAS_PER_BYTE, EvmCostPolicy,
+    INITIAL_RUNTIME_BUDGET, INITIAL_RUNTIME_BUDGET_HEADROOM, RunsTarget, breakeven_runs,
+    is_runtime_section_name,
+};
 pub use prepare::EvmPreparedSection;
 
 pub(crate) use lowering_record::record_section_lowering;
@@ -49,8 +55,14 @@ pub(crate) use high_alias::canonicalize_alias_value;
 pub(crate) use immediate::immediate_materialization_code_len;
 pub(crate) use immediate::{
     ImmediateMaterializationPlan, immediate_materialization_code_len_for_mode,
-    immediate_materialization_cost_i256_for_mode, immediate_materialization_plan,
-    immediate_materialization_plan_for_mode, u32_to_be, u256_to_be,
+    immediate_materialization_cost_i256_for_mode,
+immediate_materialization_plan,
+    immediate_materialization_plan_for_mode,
+u32_to_be,
+u256_to_be,
+    immediate_materialization_code_len_for_runs,
+    immediate_materialization_cost_i256_for_runs,
+    immediate_materialization_plan_for_runs,
 };
 pub(crate) use jump_table::{
     MAX_DENSE_ENTRIES, compress_rel8_jump_tables, dense_jump_table, known_u64_upper_bound,

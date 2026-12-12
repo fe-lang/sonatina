@@ -7,6 +7,7 @@ pub mod compile;
 
 pub use backend::{Backend, BackendOptions};
 pub use compile::{Compile, EvmCompile, EvmCompiler, OptInstId, OptLevel};
+pub use isa::evm::{EvmCostPolicy, RunsTarget};
 pub mod critical_edge;
 pub mod domtree;
 pub mod isa;

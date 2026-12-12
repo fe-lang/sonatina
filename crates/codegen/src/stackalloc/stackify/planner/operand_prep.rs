@@ -320,7 +320,11 @@ impl<'a, 'ctx: 'a> Planner<'a, 'ctx> {
         cache_preserve: &BitSet<ValueId>,
     ) -> Option<NormalizePlan> {
         let search_cfg = self.operand_prep_search_cfg(args.len());
-        let cost = SpillAwareCostModel::new(self.mem.spill_set(), self.ctx.imm_mode);
+        let cost = SpillAwareCostModel::for_runs(
+            self.mem.spill_set(),
+            self.ctx.imm_mode,
+            self.ctx.runs_target,
+        );
 
         if let [arg] = args
             && let Some(plan) = self.solve_unary_operand_prep_fast(
@@ -566,7 +570,11 @@ impl<'a, 'ctx: 'a> Planner<'a, 'ctx> {
                 return;
             }
 
-            let cost = SpillAwareCostModel::new(self.mem.spill_set(), self.ctx.imm_mode);
+            let cost = SpillAwareCostModel::for_runs(
+                self.mem.spill_set(),
+                self.ctx.imm_mode,
+                self.ctx.runs_target,
+            );
             let search_cfg = self.operand_prep_search_cfg(args.len());
             let original_plan =
                 self.solve_operand_prep_cached(args.as_slice(), consume_last_use, cache_preserve);
@@ -821,7 +829,11 @@ impl<'a, 'ctx: 'a> Planner<'a, 'ctx> {
         cache_preserve: &BitSet<ValueId>,
     ) {
         let search_cfg = self.operand_prep_search_cfg(args.len());
-        let cost = SpillAwareCostModel::new(self.mem.spill_set(), self.ctx.imm_mode);
+        let cost = SpillAwareCostModel::for_runs(
+            self.mem.spill_set(),
+            self.ctx.imm_mode,
+            self.ctx.runs_target,
+        );
         if let Some(plan) = solve_greedy_operand_prep_plan(
             self.ctx,
             self.stack,

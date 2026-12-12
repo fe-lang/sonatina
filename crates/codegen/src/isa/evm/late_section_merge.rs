@@ -7,7 +7,7 @@ use crate::machinst::{
 };
 
 use super::{
-    LateCleanupProfile,
+    EvmCostPolicy, LateCleanupProfile, RunsTarget,
     emit::{dup_op, push_immediate_u256, push_op},
     is_plain_inst, is_push_opcode,
     late_block_merge::{
@@ -19,10 +19,20 @@ use super::{
     referenced_insn_label_targets, u256_to_be,
 };
 
+#[cfg(test)]
 pub(super) fn run_late_section_terminal_outline(
     module: &Module,
     lowered: &mut [(FuncRef, LoweredFunction<OpCode>)],
     profile: LateCleanupProfile,
+) -> Vec<SectionCodeUnit<OpCode>> {
+    run_late_section_terminal_outline_for_policy(module, lowered, profile, None)
+}
+
+pub(super) fn run_late_section_terminal_outline_for_policy(
+    module: &Module,
+    lowered: &mut [(FuncRef, LoweredFunction<OpCode>)],
+    profile: LateCleanupProfile,
+    cost_policy: Option<EvmCostPolicy>,
 ) -> Vec<SectionCodeUnit<OpCode>> {
     let mut section_units = Vec::new();
     let mut helpers_by_key: FxHashMap<Vec<InstKey>, SectionCodeUnitId> = FxHashMap::default();
@@ -75,8 +85,10 @@ pub(super) fn run_late_section_terminal_outline(
     }
 
     run_parameterized_terminal_payload_outline(
+        module,
         lowered,
         profile,
+        cost_policy,
         &mut section_units,
         &mut next_helper_id,
     );
@@ -346,8 +358,10 @@ fn build_func_aux(
 }
 
 fn run_parameterized_terminal_payload_outline(
+    module: &Module,
     lowered: &mut [(FuncRef, LoweredFunction<OpCode>)],
     profile: LateCleanupProfile,
+    cost_policy: Option<EvmCostPolicy>,
     section_units: &mut Vec<SectionCodeUnit<OpCode>>,
     next_helper_id: &mut u32,
 ) {
@@ -355,9 +369,13 @@ fn run_parameterized_terminal_payload_outline(
         return;
     }
 
-    while let Some(mut candidate) =
-        select_best_parameterized_payload_group(lowered, section_units, profile)
-    {
+    while let Some(mut candidate) = select_best_parameterized_payload_group(
+        module,
+        lowered,
+        section_units,
+        profile,
+        cost_policy,
+    ) {
         let helper_id = SectionCodeUnitId(*next_helper_id);
         *next_helper_id = next_helper_id
             .checked_add(1)
@@ -377,11 +395,13 @@ fn run_parameterized_terminal_payload_outline(
 }
 
 fn select_best_parameterized_payload_group(
+    module: &Module,
     lowered: &[(FuncRef, LoweredFunction<OpCode>)],
     section_units: &[SectionCodeUnit<OpCode>],
     profile: LateCleanupProfile,
+    cost_policy: Option<EvmCostPolicy>,
 ) -> Option<PayloadGroupCandidate> {
-    let allow_return = profile == LateCleanupProfile::Size;
+    let allow_return = cost_policy.is_some() || profile == LateCleanupProfile::Size;
     let mut occurrences_by_layout: FxHashMap<PayloadLayoutKey, Vec<PayloadOccurrence>> =
         FxHashMap::default();
 
@@ -436,9 +456,45 @@ fn select_best_parameterized_payload_group(
     occurrences_by_layout
         .into_iter()
         .filter_map(|(key, occurrences)| {
-            build_payload_group_candidate(occurrences, key.addresses, lowered, section_units)
+            let candidate =
+                build_payload_group_candidate(occurrences, key.addresses, lowered, section_units)?;
+            if key.terminal_op == OpCode::RETURN as u8
+                && let Some(policy) = cost_policy
+                && !return_outline_pays_under_policy(module, lowered, &candidate, policy)
+            {
+                return None;
+            }
+            Some(candidate)
         })
         .max_by(|a, b| a.total_savings.cmp(&b.total_savings))
+}
+
+fn return_outline_pays_under_policy(
+    module: &Module,
+    lowered: &[(FuncRef, LoweredFunction<OpCode>)],
+    candidate: &PayloadGroupCandidate,
+    policy: EvmCostPolicy,
+) -> bool {
+    if policy.is_min_size() {
+        return true;
+    }
+    // Parameterized return outlining adds ~15 gas (PUSH2 + JUMP + JUMPDEST + stack setup)
+    // per executed return site. Evaluate against the hottest participating site.
+    let mut hottest = RunsTarget::Finite(0);
+    for action in &candidate.actions {
+        let site_runs = match action.source {
+            PayloadSource::Function(idx) => {
+                let func_ref = lowered[idx].0;
+                policy.effective_runs_for_hints(module.ctx.func_hints(func_ref))
+            }
+            PayloadSource::SectionUnit(_) => policy.target_runs,
+        };
+        hottest = match (hottest, site_runs) {
+            (RunsTarget::MaxRuntime, _) | (_, RunsTarget::MaxRuntime) => RunsTarget::MaxRuntime,
+            (RunsTarget::Finite(a), RunsTarget::Finite(b)) => RunsTarget::Finite(a.max(b)),
+        };
+    }
+    hottest.pays(-15, -(candidate.total_savings as i64))
 }
 
 fn build_payload_group_candidate(

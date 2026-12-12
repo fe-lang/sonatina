@@ -13,8 +13,7 @@ use crate::{
 
 use super::super::{
     DYN_SP_SLOT, DynSpInitKind, DynamicFrameLayout, FREE_PTR_SLOT, FrameLocalWord,
-    ImmediateMaterializationMode, ImmediateMaterializationPlan, OpCode,
-    immediate_materialization_plan_for_mode, u32_to_be, u256_to_be,
+    ImmediateMaterializationMode, ImmediateMaterializationPlan, OpCode, immediate_materialization_plan_for_mode, RunsTarget, immediate_materialization_plan_for_runs, u32_to_be, u256_to_be,
 };
 
 pub(crate) fn is_push_opcode(op: OpCode) -> bool {
@@ -459,7 +458,12 @@ pub(crate) fn perform_action(
     frame_layout: Option<DynamicFrameLayout>,
     site: ActionSite,
     imm_mode: ImmediateMaterializationMode,
+    runs_target: Option<RunsTarget>,
 ) {
+    let plan_imm = |imm: Immediate| match runs_target {
+        Some(runs) => immediate_materialization_plan_for_runs(imm, runs),
+        None => immediate_materialization_plan_for_mode(imm, imm_mode),
+    };
     match action {
         Action::StackDup(slot) => {
             debug_assert!(slot < 16, "DUP out of range: {slot}");
@@ -472,13 +476,13 @@ pub(crate) fn perform_action(
         Action::Push(imm) => {
             emit_immediate_materialization(
                 ctx,
-                immediate_materialization_plan_for_mode(imm, imm_mode),
+                plan_imm(imm),
             );
         }
         Action::LoadCalldata(offset) => {
             emit_immediate_materialization(
                 ctx,
-                immediate_materialization_plan_for_mode(offset, imm_mode),
+                plan_imm(offset),
             );
             ctx.push(OpCode::CALLDATALOAD);
         }
@@ -547,7 +551,7 @@ pub(crate) fn perform_action(
                 (SpillWord::Frame(slot), false) => Action::MemStoreFrameSlot(slot),
                 (SpillWord::Obj(_), _) => panic!("unplaced spill object"),
             };
-            perform_action(ctx, action, frame_layout, site, imm_mode);
+            perform_action(ctx, action, frame_layout, site, imm_mode, runs_target);
         }
         Action::PushContinuationOffset => {
             panic!("handle PushContinuationOffset elsewhere");
@@ -561,10 +565,11 @@ pub(crate) fn perform_actions(
     frame_layout: Option<DynamicFrameLayout>,
     site: ActionSite,
     imm_mode: ImmediateMaterializationMode,
+    runs_target: Option<RunsTarget>,
 ) {
     let folded = fold_stack_actions(actions);
     for action in folded {
-        perform_action(ctx, action, frame_layout, site, imm_mode);
+        perform_action(ctx, action, frame_layout, site, imm_mode, runs_target);
     }
 }
 
