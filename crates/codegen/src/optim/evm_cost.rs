@@ -489,25 +489,24 @@ pub(crate) fn blocks_reaching_normal_exit(
 ///
 /// - Blocks that cannot reach any normal exit (including all blocks of wholly
 ///   reverting helpers) get 0.
-/// - Functions marked `FuncHints::COLD` are scaled down by `1 / 16`.
 /// - Dominating `br_table` dispatchers with `M > 1` distinct non-trap targets
 ///   divide frequency by `M` when `block` lives exclusively inside one arm.
+///
+/// Note: `FuncHints::COLD` attenuation is applied once to `func_entry_freq_x1024`
+/// (in [`FuncFreqMap::compute`]), not here, so cold functions and their callees
+/// are scaled by `COLD_FUNC_RUNS_DIVISOR` (16×) rather than `256×`.
 pub(crate) fn base_block_freq_x1024(
     func: &Function,
     cfg: &ControlFlowGraph,
     domtree: &DomTree,
     normal_exit_blocks: &FxHashSet<BlockId>,
     block: BlockId,
-    func_hints: FuncHints,
     func_entry_freq_x1024: u64,
 ) -> u64 {
     if func_entry_freq_x1024 == 0 || !normal_exit_blocks.contains(&block) {
         return 0;
     }
     let mut freq = func_entry_freq_x1024;
-    if func_hints.contains(FuncHints::COLD) {
-        freq = (freq / COLD_FUNC_RUNS_DIVISOR).max(1);
-    }
 
     // Walk strict dominators of `block` looking for multi-arm `br_table`
     // dispatchers where `block` lives inside a single switch arm rather than
@@ -550,6 +549,70 @@ pub(crate) fn base_block_freq_x1024(
     freq
 }
 
+fn call_graph_sccs_topological(n: usize, outgoing: &[Vec<(usize, u64)>]) -> Vec<Vec<usize>> {
+    let mut index = 0usize;
+    let mut indices = vec![usize::MAX; n];
+    let mut lowlink = vec![0usize; n];
+    let mut on_stack = vec![false; n];
+    let mut tarjan_stack = Vec::new();
+    let mut sccs = Vec::new();
+    let mut call_stack: Vec<(usize, usize)> = Vec::new();
+
+    for start in 0..n {
+        if indices[start] != usize::MAX {
+            continue;
+        }
+        indices[start] = index;
+        lowlink[start] = index;
+        index += 1;
+        tarjan_stack.push(start);
+        on_stack[start] = true;
+        call_stack.push((start, 0));
+
+        while let Some((v, edge_idx)) = call_stack.last_mut() {
+            let v = *v;
+            if *edge_idx < outgoing[v].len() {
+                let w = outgoing[v][*edge_idx].0;
+                *edge_idx += 1;
+                if w == v {
+                    continue;
+                }
+                if indices[w] == usize::MAX {
+                    indices[w] = index;
+                    lowlink[w] = index;
+                    index += 1;
+                    tarjan_stack.push(w);
+                    on_stack[w] = true;
+                    call_stack.push((w, 0));
+                } else if on_stack[w] {
+                    lowlink[v] = lowlink[v].min(indices[w]);
+                }
+            } else {
+                call_stack.pop();
+                if let Some(&(parent, _)) = call_stack.last() {
+                    lowlink[parent] = lowlink[parent].min(lowlink[v]);
+                }
+                if lowlink[v] == indices[v] {
+                    let mut scc = Vec::new();
+                    while let Some(w) = tarjan_stack.pop() {
+                        on_stack[w] = false;
+                        scc.push(w);
+                        if w == v {
+                            break;
+                        }
+                    }
+                    sccs.push(scc);
+                }
+            }
+        }
+    }
+
+    // Tarjan emits SCCs in reverse topological order (callees before callers).
+    // Reverse so callers are finalized before their callees.
+    sccs.reverse();
+    sccs
+}
+
 /// Interprocedural execution-frequency summary per function (scaled by
 /// `FREQ_SCALE = 1024`), propagated top-down across the call graph from runtime
 /// section entry points.
@@ -579,14 +642,19 @@ impl FuncFreqMap {
             }
         }
         all_funcs.sort_unstable();
+        let n = all_funcs.len();
+        let func_to_idx: FxHashMap<FuncRef, usize> =
+            all_funcs.iter().enumerate().map(|(i, &f)| (f, i)).collect();
 
         // Collect weighted call edges (caller -> callee, weight_x1024 relative to caller entry).
-        let mut outgoing: FxHashMap<FuncRef, Vec<(FuncRef, u64)>> = FxHashMap::default();
-        let mut incoming_count: FxHashMap<FuncRef, usize> = FxHashMap::default();
-        let mut has_normal_exit: FxHashMap<FuncRef, bool> = FxHashMap::default();
+        let mut outgoing: Vec<Vec<(usize, u64)>> = vec![Vec::new(); n];
+        let mut incoming: Vec<Vec<(usize, u64)>> = vec![Vec::new(); n];
+        let mut has_normal_exit = vec![false; n];
+        let mut is_cold = vec![false; n];
+        let max_freq = FREQ_SCALE.saturating_mul(MAX_FREQ_MULTIPLIER);
 
-        for &caller in &all_funcs {
-            let caller_hints = module.ctx.func_hints(caller);
+        for (caller_idx, &caller) in all_funcs.iter().enumerate() {
+            is_cold[caller_idx] = module.ctx.func_hints(caller).contains(FuncHints::COLD);
             let (normal_non_empty, edges) = module.func_store.view(caller, |func| {
                 if func.layout.entry_block().is_none() {
                     return (false, Vec::new());
@@ -602,7 +670,7 @@ impl FuncFreqMap {
                     return (false, Vec::new());
                 }
 
-                let mut edges: Vec<(FuncRef, u64)> = Vec::new();
+                let mut edges: Vec<(usize, u64)> = Vec::new();
                 for block in func.layout.iter_block() {
                     if !normal_exits.contains(&block) {
                         continue;
@@ -613,7 +681,6 @@ impl FuncFreqMap {
                         &domtree,
                         &normal_exits,
                         block,
-                        caller_hints,
                         FREQ_SCALE,
                     );
                     if block_w == 0 {
@@ -621,7 +688,6 @@ impl FuncFreqMap {
                     }
                     // Account for enclosing loops around callsites.
                     let mut lp = lpt.loop_of_block(block);
-                    let max_freq = FREQ_SCALE.saturating_mul(MAX_FREQ_MULTIPLIER);
                     while let Some(cur_lp) = lp {
                         block_w = block_w
                             .saturating_mul(DYNAMIC_ENCLOSING_LOOP_TRIPS)
@@ -632,8 +698,8 @@ impl FuncFreqMap {
                     for inst in func.layout.iter_inst(block) {
                         if let Some(call) = func.dfg.call_info(inst) {
                             let callee = call.callee();
-                            if func_set.contains(&callee) {
-                                edges.push((callee, block_w));
+                            if let Some(&callee_idx) = func_to_idx.get(&callee) {
+                                edges.push((callee_idx, block_w));
                             }
                         }
                     }
@@ -641,79 +707,126 @@ impl FuncFreqMap {
                 (true, edges)
             });
 
-            has_normal_exit.insert(caller, normal_non_empty);
-            for &(callee, _) in &edges {
-                if callee != caller {
-                    *incoming_count.entry(callee).or_insert(0) += 1;
+            has_normal_exit[caller_idx] = normal_non_empty;
+            for &(callee_idx, weight) in &edges {
+                if callee_idx != caller_idx {
+                    incoming[callee_idx].push((caller_idx, weight));
                 }
             }
-            outgoing.insert(caller, edges);
+            outgoing[caller_idx] = edges;
         }
 
-        // Fixed-point propagation in bounded iterations (handles DAGs in 1 pass
-        // and dampens mutual recursion safely).
-        let max_freq = FREQ_SCALE.saturating_mul(MAX_FREQ_MULTIPLIER);
-        let mut freqs: FxHashMap<FuncRef, u64> = FxHashMap::default();
-        for &f in &all_funcs {
-            let is_root =
-                root_set.contains(&f) || incoming_count.get(&f).copied().unwrap_or(0) == 0;
-            let init = if !has_normal_exit.get(&f).copied().unwrap_or(false) {
-                0
-            } else if is_root {
-                FREQ_SCALE
+        let is_root: Vec<bool> = all_funcs
+            .iter()
+            .enumerate()
+            .map(|(i, &f)| root_set.contains(&f) || incoming[i].is_empty())
+            .collect();
+
+        // Propagate in topological order over call-graph SCCs so DAGs of any
+        // depth are solved exactly in one pass, while mutually recursive SCCs
+        // are dampened safely in bounded local iterations.
+        let sccs = call_graph_sccs_topological(n, &outgoing);
+        let mut scc_id = vec![0usize; n];
+        for (id, scc) in sccs.iter().enumerate() {
+            for &u in scc {
+                scc_id[u] = id;
+            }
+        }
+
+        let finalize_freq = |u: usize, raw: u64| -> u64 {
+            if !has_normal_exit[u] || raw == 0 {
+                return 0;
+            }
+            let clamped = raw.min(max_freq);
+            if is_cold[u] {
+                (clamped / COLD_FUNC_RUNS_DIVISOR).max(1)
             } else {
-                0
-            };
-            freqs.insert(f, init);
-        }
-
-        for _ in 0..8 {
-            let mut next_freqs: FxHashMap<FuncRef, u64> = FxHashMap::default();
-            for &f in &all_funcs {
-                let is_root =
-                    root_set.contains(&f) || incoming_count.get(&f).copied().unwrap_or(0) == 0;
-                let base = if is_root { FREQ_SCALE } else { 0 };
-                next_freqs.insert(f, base);
+                clamped
             }
-            for &caller in &all_funcs {
-                let caller_f = freqs.get(&caller).copied().unwrap_or(0);
-                if caller_f == 0 {
-                    continue;
+        };
+
+        let mut freqs = vec![0u64; n];
+        for (cur_scc_id, scc) in sccs.iter().enumerate() {
+            if scc.len() == 1 {
+                let u = scc[0];
+                let mut raw = if is_root[u] { FREQ_SCALE } else { 0 };
+                for &(caller_idx, weight) in &incoming[u] {
+                    let caller_f = freqs[caller_idx];
+                    if caller_f == 0 {
+                        continue;
+                    }
+                    let contrib = ((u128::from(caller_f) * u128::from(weight))
+                        / u128::from(FREQ_SCALE))
+                    .min(u128::from(max_freq)) as u64;
+                    raw = raw.saturating_add(contrib).min(max_freq);
                 }
-                if let Some(edges) = outgoing.get(&caller) {
-                    for &(callee, weight) in edges {
-                        if callee == caller {
-                            continue;
+                freqs[u] = finalize_freq(u, raw);
+            } else {
+                let ext_base: Vec<u64> = scc
+                    .iter()
+                    .map(|&u| {
+                        let mut raw = if is_root[u] { FREQ_SCALE } else { 0 };
+                        for &(caller_idx, weight) in &incoming[u] {
+                            if scc_id[caller_idx] == cur_scc_id {
+                                continue;
+                            }
+                            let caller_f = freqs[caller_idx];
+                            if caller_f == 0 {
+                                continue;
+                            }
+                            let contrib = ((u128::from(caller_f) * u128::from(weight))
+                                / u128::from(FREQ_SCALE))
+                            .min(u128::from(max_freq))
+                                as u64;
+                            raw = raw.saturating_add(contrib).min(max_freq);
                         }
-                        let contrib = ((u128::from(caller_f) * u128::from(weight))
-                            / u128::from(FREQ_SCALE))
-                        .min(u128::from(max_freq)) as u64;
-                        let entry = next_freqs.entry(callee).or_insert(0);
-                        *entry = entry.saturating_add(contrib).min(max_freq);
+                        raw
+                    })
+                    .collect();
+
+                for (pos, &u) in scc.iter().enumerate() {
+                    freqs[u] = finalize_freq(u, ext_base[pos]);
+                }
+                for _ in 0..8 {
+                    let mut next = Vec::with_capacity(scc.len());
+                    for (pos, &u) in scc.iter().enumerate() {
+                        let mut raw = ext_base[pos];
+                        for &(caller_idx, weight) in &incoming[u] {
+                            if scc_id[caller_idx] != cur_scc_id {
+                                continue;
+                            }
+                            let caller_f = freqs[caller_idx];
+                            if caller_f == 0 {
+                                continue;
+                            }
+                            let contrib = ((u128::from(caller_f) * u128::from(weight))
+                                / u128::from(FREQ_SCALE))
+                            .min(u128::from(max_freq))
+                                as u64;
+                            raw = raw.saturating_add(contrib).min(max_freq);
+                        }
+                        next.push(finalize_freq(u, raw));
+                    }
+                    let mut changed = false;
+                    for (pos, &u) in scc.iter().enumerate() {
+                        if freqs[u] != next[pos] {
+                            freqs[u] = next[pos];
+                            changed = true;
+                        }
+                    }
+                    if !changed {
+                        break;
                     }
                 }
-            }
-            let mut changed = false;
-            for &f in &all_funcs {
-                let val = if !has_normal_exit.get(&f).copied().unwrap_or(false) {
-                    0
-                } else {
-                    let mut v = next_freqs.get(&f).copied().unwrap_or(0);
-                    if module.ctx.func_hints(f).contains(FuncHints::COLD) && v > 0 {
-                        v = (v / COLD_FUNC_RUNS_DIVISOR).max(1);
-                    }
-                    v
-                };
-                if freqs.insert(f, val) != Some(val) {
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
             }
         }
 
-        Self { freqs }
+        let freqs_map = all_funcs
+            .into_iter()
+            .enumerate()
+            .map(|(i, f)| (f, freqs[i]))
+            .collect();
+        Self { freqs: freqs_map }
     }
 }
 
@@ -1056,6 +1169,102 @@ object @Contract {
         assert_eq!(
             freq_map.get(loop_callee),
             (FREQ_SCALE / 3) * DYNAMIC_ENCLOSING_LOOP_TRIPS
+        );
+    }
+
+    #[test]
+    fn interprocedural_freq_propagates_across_deep_call_chain() {
+        let mut src = String::from("target = \"evm-ethereum-osaka\"\n\n");
+        let depth = 12;
+        src.push_str("func private %f12(v0.i256) -> i256 {\nblock0:\n    return v0;\n}\n\n");
+        for i in (1..depth).rev() {
+            src.push_str(&format!(
+                "func private %f{i}(v0.i256) -> i256 {{\nblock0:\n    v1.i256 = call %f{} v0;\n    return v1;\n}}\n\n",
+                i + 1
+            ));
+        }
+        src.push_str(
+            r#"func public %entry() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = call %f1 v0;
+    mstore 0.i256 v1 i256;
+    evm_return 0.i256 32.i256;
+}
+
+object @Contract {
+  section runtime {
+    entry %entry;
+  }
+}
+"#,
+        );
+        let module = sonatina_parser::parse_module(&src).unwrap().module;
+        let sections = collect_runtime_sections(&module, RunsTarget::Finite(200));
+        let freq_map = FuncFreqMap::compute(&module, &sections);
+        let leaf = module
+            .funcs()
+            .into_iter()
+            .find(|&f| module.ctx.func_sig(f, |s| s.name() == "f12"))
+            .unwrap();
+        assert_eq!(
+            freq_map.get(leaf),
+            FREQ_SCALE,
+            "12-hop call chain must propagate full frequency to leaf"
+        );
+    }
+
+    #[test]
+    fn cold_hint_attenuates_by_16x_not_256x() {
+        let src = r#"
+target = "evm-ethereum-osaka"
+
+func private %callee(v0.i256) -> i256 {
+block0:
+    return v0;
+}
+
+func private %cold_caller(v0.i256) -> i256 {
+block0:
+    v1.i256 = call %callee v0;
+    return v1;
+}
+
+func public %entry() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = call %cold_caller v0;
+    mstore 0.i256 v1 i256;
+    evm_return 0.i256 32.i256;
+}
+
+object @Contract {
+  section runtime {
+    entry %entry;
+  }
+}
+"#;
+        let module = sonatina_parser::parse_module(src).unwrap().module;
+        let cold_caller = module
+            .funcs()
+            .into_iter()
+            .find(|&f| module.ctx.func_sig(f, |s| s.name() == "cold_caller"))
+            .unwrap();
+        let callee = module
+            .funcs()
+            .into_iter()
+            .find(|&f| module.ctx.func_sig(f, |s| s.name() == "callee"))
+            .unwrap();
+        module.ctx.set_func_hints(cold_caller, FuncHints::COLD);
+
+        let sections = collect_runtime_sections(&module, RunsTarget::Finite(200));
+        let freq_map = FuncFreqMap::compute(&module, &sections);
+        let expected = FREQ_SCALE / COLD_FUNC_RUNS_DIVISOR;
+        assert_eq!(freq_map.get(cold_caller), expected);
+        assert_eq!(
+            freq_map.get(callee),
+            expected,
+            "callee of a cold caller must inherit 16x attenuation once, not 256x"
         );
     }
 }

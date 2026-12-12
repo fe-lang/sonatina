@@ -12,7 +12,7 @@ use std::{
 use clap::{Parser, Subcommand};
 use sonatina_codegen::{
     Compile, EvmCompile, OptLevel as CodegenOptLevel, RunsTarget, object::ObjectArtifact,
-    optim::pipeline::Pipeline,
+    optim::pipeline::Pipeline, runtime_section_overflows,
 };
 use sonatina_cranelift::CraneliftObjectBackend;
 use sonatina_ir::{ir_writer::ModuleWriter, module::Module};
@@ -137,21 +137,27 @@ fn resolve_build_opt_level(
     optimize_runs: Option<RunsTarget>,
     max_runtime_bytes: Option<MaxRuntimeBytesArg>,
 ) -> Result<BuildOptLevel, String> {
-    match (opt_level, optimize_runs) {
+    let resolved = match (opt_level, optimize_runs) {
         (Some(BuildOptLevel::O0), Some(_)) => {
-            Err("--optimize-runs cannot be used with -O 0".to_string())
+            return Err("--optimize-runs cannot be used with -O 0".to_string());
         }
-        (Some(BuildOptLevel::Os), Some(_)) => Err(
-            "--optimize-runs cannot be used with -O s; use --optimize-runs 0 to minimize deploy size"
+        (Some(BuildOptLevel::Os), Some(_)) => {
+            return Err(
+                "--optimize-runs cannot be used with -O s; use --optimize-runs 0 to minimize deploy size"
+                    .to_string(),
+            );
+        }
+        (Some(level), _) => level,
+        (None, Some(_)) => BuildOptLevel::O2,
+        (None, None) => BuildOptLevel::O0,
+    };
+    if resolved == BuildOptLevel::O0 && max_runtime_bytes.is_some() {
+        return Err(
+            "--max-runtime-bytes cannot be used with -O 0 (specify -O 1, -O 2, -O s, or --optimize-runs)"
                 .to_string(),
-        ),
-        (Some(BuildOptLevel::O0), None) if max_runtime_bytes.is_some() => {
-            Err("--max-runtime-bytes cannot be used with -O 0".to_string())
-        }
-        (Some(level), _) => Ok(level),
-        (None, Some(_)) => Ok(BuildOptLevel::O2),
-        (None, None) => Ok(BuildOptLevel::O0),
+        );
     }
+    Ok(resolved)
 }
 
 fn parse_optimize_runs(value: &str) -> Result<RunsTarget, String> {
@@ -396,13 +402,23 @@ fn compile_artifacts(
     if let Some(limit) = max_runtime_bytes {
         compile = compile.with_max_runtime_bytes(limit.into_option());
     }
-    compile.compile().map_err(|errors| {
+    let effective_limit = compile.effective_max_runtime_bytes();
+    let artifacts = compile.compile_with_post_opt(|_| {}).map_err(|errors| {
         eprintln!("error: object compilation failed:");
         for error in errors {
             eprintln!("  {error:?}");
         }
         1
-    })
+    })?;
+    if let Some(limit) = effective_limit {
+        for overflow in runtime_section_overflows(compile.module(), &artifacts, limit) {
+            eprintln!(
+                "warning: object `{}` section `{}` is {} bytes, exceeding max runtime limit of {} bytes",
+                overflow.object, overflow.section, overflow.bytes, overflow.limit
+            );
+        }
+    }
+    Ok(artifacts)
 }
 
 fn select_artifact(artifacts: &[ObjectArtifact]) -> Result<&ObjectArtifact, String> {
@@ -947,6 +963,18 @@ mod tests {
         assert!(
             resolve_build_opt_level(Some(BuildOptLevel::Os), Some(RunsTarget::Finite(0)), None)
                 .is_err()
+        );
+        assert!(
+            resolve_build_opt_level(
+                Some(BuildOptLevel::O0),
+                None,
+                Some(MaxRuntimeBytesArg::Limit(100))
+            )
+            .is_err()
+        );
+        assert!(
+            resolve_build_opt_level(None, None, Some(MaxRuntimeBytesArg::Limit(100))).is_err(),
+            "implicit -O 0 with --max-runtime-bytes must be rejected"
         );
     }
 

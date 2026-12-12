@@ -474,18 +474,32 @@ fn compile_section(
         && is_resolved_runtime_section(program, section_id)
     {
         let recovery_backend = backend.for_size_recovery();
-        let recovered = compile_with_backend(&recovery_backend)?;
-        tracing::debug!(
-            target: "sonatina.optim.cost_policy",
-            object = %object_name.0,
-            section = %section_name.0,
-            initial_bytes = artifact.bytes.len(),
-            recovered_bytes = recovered.bytes.len(),
-            limit,
-            "Tier 1 backend size recovery ran for overflowing runtime section"
-        );
-        if recovered.bytes.len() < artifact.bytes.len() {
-            artifact = recovered;
+        match compile_with_backend(&recovery_backend) {
+            Ok(recovered) => {
+                tracing::debug!(
+                    target: "sonatina.optim.cost_policy",
+                    object = %object_name.0,
+                    section = %section_name.0,
+                    initial_bytes = artifact.bytes.len(),
+                    recovered_bytes = recovered.bytes.len(),
+                    limit,
+                    "Tier 1 backend size recovery ran for overflowing runtime section"
+                );
+                if recovered.bytes.len() < artifact.bytes.len() {
+                    artifact = recovered;
+                }
+            }
+            Err(errors) => {
+                tracing::warn!(
+                    target: "sonatina.optim.cost_policy",
+                    object = %object_name.0,
+                    section = %section_name.0,
+                    initial_bytes = artifact.bytes.len(),
+                    limit,
+                    error_count = errors.len(),
+                    "Tier 1 backend size recovery failed; keeping initial oversized artifact"
+                );
+            }
         }
     }
 

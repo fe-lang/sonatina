@@ -34,9 +34,9 @@ pub use backend::{
     SwitchLoweringStrategy,
 };
 pub use cost_policy::{
-    COLD_FUNC_RUNS_DIVISOR, EIP170_RUNTIME_LIMIT, EVM_CODE_DEPOSIT_GAS_PER_BYTE, EvmCostPolicy,
-    INITIAL_RUNTIME_BUDGET, INITIAL_RUNTIME_BUDGET_HEADROOM, RunsTarget, breakeven_runs,
-    is_runtime_section_name,
+    COLD_FUNC_MAX_RUNTIME_RUNS, COLD_FUNC_RUNS_DIVISOR, EIP170_RUNTIME_LIMIT,
+    EVM_CODE_DEPOSIT_GAS_PER_BYTE, EvmCostPolicy, INITIAL_RUNTIME_BUDGET,
+    INITIAL_RUNTIME_BUDGET_HEADROOM, RunsTarget, breakeven_runs, is_runtime_section_name,
 };
 pub use prepare::EvmPreparedSection;
 

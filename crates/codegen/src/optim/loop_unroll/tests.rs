@@ -1295,3 +1295,79 @@ block2:
         uncond_est.gas_saved_per_entry
     );
 }
+
+#[test]
+fn cold_func_raises_unroll_breakeven_by_16x_not_256x() {
+    use sonatina_ir::module::FuncHints;
+
+    use crate::isa::evm::{EvmCostPolicy, RunsTarget};
+
+    let src = r#"
+target = "evm-ethereum-osaka"
+
+func private %work(v0.i256) -> i256 {
+block0:
+    jump block1;
+block1:
+    v1.i256 = phi (0.i256 block0) (v4 block1);
+    v2.i256 = phi (v0 block0) (v3 block1);
+    mstore 0.i256 v2 i256;
+    v3.i256 = evm_keccak256 0.i256 32.i256;
+    v4.i256 = add v1 1.i256;
+    v5.i1 = lt v4 8.i256;
+    br v5 block1 block2;
+block2:
+    return v3;
+}
+
+func public %entry() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = call %work v0;
+    mstore 0.i256 v1 i256;
+    evm_return 0.i256 32.i256;
+}
+
+object @Contract {
+  section runtime {
+    entry %entry;
+  }
+}
+"#;
+    let unrolls_at = |cold: bool, runs: u64| -> bool {
+        let module = parse(src);
+        let work = find_func(&module, "work");
+        if cold {
+            module.ctx.set_func_hints(work, FuncHints::COLD);
+        }
+        let stats = run_loop_unroll_for_policy(
+            &module,
+            EvmCostPolicy::for_target(RunsTarget::Finite(runs)),
+            &RuntimeSizeBudget::uniform(20_000),
+        );
+        stats.unrolled_loops > 0
+    };
+
+    // Binary search breakeven runs for normal vs COLD helper.
+    let find_breakeven = |cold: bool| -> u64 {
+        let mut lo = 1u64;
+        let mut hi = 50_000u64;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if unrolls_at(cold, mid) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lo
+    };
+
+    let normal_be = find_breakeven(false);
+    let cold_be = find_breakeven(true);
+    let ratio = cold_be as f64 / normal_be as f64;
+    assert!(
+        (14.0..=18.0).contains(&ratio),
+        "COLD must scale unroll breakeven by ~16x, got normal={normal_be}, cold={cold_be} ({ratio:.1}x)"
+    );
+}

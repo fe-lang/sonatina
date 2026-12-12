@@ -11,7 +11,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use sonatina_ir::{
     ControlFlowGraph, Function,
     module::{FuncRef, Module},
@@ -59,7 +59,7 @@ use super::{
     load_store::LoadStoreSolver,
     loop_rotate::LoopRotate,
     loop_strength_reduce::LoopStrengthReduce,
-    loop_unroll::{LoopUnroll, run_loop_unroll_for_policy},
+    loop_unroll::{LoopUnroll, RuntimeSizeBudget, SectionUnrollStats, run_loop_unroll_for_policy},
     merge_index_checks::MergeIndexChecks,
     multi_result_legalize::legalize_multi_result,
     narrow_object_loads::NarrowObjectLoads,
@@ -389,7 +389,7 @@ pub enum Step {
     /// Run `EvmCostPolicy`-driven loop unrolling across runtime sections.
     LoopUnrollPolicy {
         policy: EvmCostPolicy,
-        runtime_size_budget: usize,
+        runtime_size_budget: RuntimeSizeBudget,
     },
 }
 
@@ -408,10 +408,13 @@ impl Step {
 
 /// Summary reported by [`Pipeline::run_with_report`] for EIP-170 recovery
 /// calibration.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PipelineRunReport {
     pub unrolled_loops: usize,
     pub max_section_est_bytes: usize,
+    /// Per-runtime-section (`"{object}.{section}"`) latest IR byte estimate
+    /// and cumulative unrolled loop count.
+    pub section_stats: FxHashMap<String, SectionUnrollStats>,
 }
 
 /// An ordered sequence of optimization steps.
@@ -765,13 +768,9 @@ impl Pipeline {
         Self::optimized(speed_inliner_config(), Loops::RotateAndUnrollSmall, true)
     }
 
-    /// Smoothly derives an [`InlinerConfig`] from `policy` and
-    /// `runtime_size_budget`.
-    fn inliner_config_for_policy(
-        policy: EvmCostPolicy,
-        runtime_size_budget: usize,
-    ) -> InlinerConfig {
-        if runtime_size_budget == 0 || policy.is_min_size() {
+    /// Smoothly derives an [`InlinerConfig`] from `policy`.
+    fn inliner_config_for_policy(policy: EvmCostPolicy) -> InlinerConfig {
+        if policy.is_min_size() {
             return size_inliner_config();
         }
         match policy.target_runs {
@@ -812,10 +811,10 @@ impl Pipeline {
     /// Pre-growth portion of [`Self::evm_for_policy`] (rounds 1–3, scalarization,
     /// LICM, GVN, and initial EVM switch formation) up to the snapshot boundary
     /// right before cost-policy loop unrolling.
-    pub fn evm_pre_growth_for_policy(policy: EvmCostPolicy, runtime_size_budget: usize) -> Self {
-        let allow_rotate = !policy.is_min_size() && runtime_size_budget > 0;
+    pub fn evm_pre_growth_for_policy(policy: EvmCostPolicy) -> Self {
+        let allow_rotate = !policy.is_min_size();
         let mut p = Self::new();
-        p.inliner_config = Self::inliner_config_for_policy(policy, runtime_size_budget);
+        p.inliner_config = Self::inliner_config_for_policy(policy);
         p.add_step(Step::Inline);
         p.add_step(Step::DeadFuncElim);
         p.add_step(Step::FuncPasses(Self::filter_policy_passes(
@@ -839,33 +838,46 @@ impl Pipeline {
         p
     }
 
+    /// Growth and finalization portion of [`Self::evm_for_policy`] with a
+    /// per-section [`RuntimeSizeBudget`] (used by Tier 2 recovery).
+    pub(crate) fn evm_growth_for_policy_budget(
+        policy: EvmCostPolicy,
+        runtime_size_budget: RuntimeSizeBudget,
+    ) -> Self {
+        let mut p = Self::new();
+        p.inliner_config = Self::inliner_config_for_policy(policy);
+        if !policy.is_min_size() {
+            p.add_step(Step::LoopUnrollPolicy {
+                policy,
+                runtime_size_budget: runtime_size_budget.clone(),
+            });
+            p.add_step(Step::FuncPasses(POST_POLICY_UNROLL_CLEANUP_PASSES.to_vec()));
+        }
+        p.add_step(Step::Inline);
+        p.add_step(Step::FuncPasses(POST_INLINE_CLEANUP_PASSES.to_vec()));
+        if !policy.is_min_size() {
+            p.add_step(Step::LoopUnrollPolicy {
+                policy,
+                runtime_size_budget,
+            });
+            p.add_step(Step::FuncPasses(POST_FINAL_POLICY_UNROLL_PASSES.to_vec()));
+        }
+        p.add_step(Step::DeadFuncElim);
+        p
+    }
+
     /// Growth and finalization portion of [`Self::evm_for_policy`] (budgeted
     /// cost-policy loop unrolling, late cleanup/inlining, and dead-function
     /// elimination). Can be re-run cheaply from a pre-growth snapshot during
     /// Tier 2 EIP-170 budget recovery.
     pub fn evm_growth_for_policy(policy: EvmCostPolicy, runtime_size_budget: usize) -> Self {
-        let mut p = Self::new();
-        p.inliner_config = Self::inliner_config_for_policy(policy, runtime_size_budget);
-        p.add_step(Step::LoopUnrollPolicy {
-            policy,
-            runtime_size_budget,
-        });
-        p.add_step(Step::FuncPasses(POST_POLICY_UNROLL_CLEANUP_PASSES.to_vec()));
-        p.add_step(Step::Inline);
-        p.add_step(Step::FuncPasses(POST_INLINE_CLEANUP_PASSES.to_vec()));
-        p.add_step(Step::LoopUnrollPolicy {
-            policy,
-            runtime_size_budget,
-        });
-        p.add_step(Step::FuncPasses(POST_FINAL_POLICY_UNROLL_PASSES.to_vec()));
-        p.add_step(Step::DeadFuncElim);
-        p
+        Self::evm_growth_for_policy_budget(policy, RuntimeSizeBudget::uniform(runtime_size_budget))
     }
 
     /// Full EVM optimization pipeline driven by [`EvmCostPolicy`] and a
     /// proactive runtime byte budget (`runtime_size_budget`).
     pub fn evm_for_policy(policy: EvmCostPolicy, runtime_size_budget: usize) -> Self {
-        let mut p = Self::evm_pre_growth_for_policy(policy, runtime_size_budget);
+        let mut p = Self::evm_pre_growth_for_policy(policy);
         let growth = Self::evm_growth_for_policy(policy, runtime_size_budget);
         p.steps.extend(growth.steps);
         p
@@ -1067,10 +1079,10 @@ impl Pipeline {
                     let _span = debug_span!(
                         "sonatina.optim.pipeline.loop_unroll_policy",
                         target_runs = %policy.target_runs,
-                        runtime_size_budget = *runtime_size_budget
+                        default_budget = runtime_size_budget.default_bytes
                     )
                     .entered();
-                    let stats = run_loop_unroll_for_policy(module, *policy, *runtime_size_budget);
+                    let stats = run_loop_unroll_for_policy(module, *policy, runtime_size_budget);
                     if stats.changed {
                         func_behavior_dirty = true;
                     }
@@ -1079,6 +1091,12 @@ impl Pipeline {
                     report.max_section_est_bytes = report
                         .max_section_est_bytes
                         .max(stats.max_section_est_bytes);
+                    for (sec_name, sec_stat) in stats.sections {
+                        let entry = report.section_stats.entry(sec_name).or_default();
+                        entry.est_bytes = sec_stat.est_bytes;
+                        entry.unrolled_loops =
+                            entry.unrolled_loops.saturating_add(sec_stat.unrolled_loops);
+                    }
                 }
             }
         }

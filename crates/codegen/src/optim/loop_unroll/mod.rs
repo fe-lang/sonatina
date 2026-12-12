@@ -58,17 +58,13 @@ use sonatina_ir::{
     BlockId, ControlFlowGraph, Function, Immediate, InstId, ValueId,
     func_cursor::{CursorLocation, FuncCursor, InstInserter},
     inst::control_flow::{Br, Jump},
-    module::FuncHints,
 };
 
 use super::{
     inst_size,
     simplify_expr::{ConstantFacts, ExprFactProvider, SimplifiedResult, simplify_inst_with_facts},
 };
-use crate::{
-    cfg_edit::{clone_inst_before, iter_phis_in_block},
-    isa::evm::EvmCostPolicy,
-};
+use crate::cfg_edit::{clone_inst_before, iter_phis_in_block};
 
 pub use general::{
     GeneralPlan, GeneralUnrollError, MAX_GENERAL_FUNC_INSTS, MAX_GENERAL_TRIPS,
@@ -76,7 +72,7 @@ pub use general::{
 };
 #[cfg(test)]
 pub(crate) use runs::estimate_loop_unroll_costs;
-pub(crate) use runs::run_loop_unroll_for_policy;
+pub(crate) use runs::{RuntimeSizeBudget, SectionUnrollStats, run_loop_unroll_for_policy};
 
 /// The most iterations unrolled.
 const MAX_TRIPS: usize = 16;
@@ -93,41 +89,16 @@ pub struct LoopUnroll {
     /// Whether to unroll only the loops that unrolling makes no larger, as
     /// size pipelines do.
     small: bool,
-    /// Optional cost-policy configuration `(policy, max_func_bytes)`.
-    policy_budget: Option<(EvmCostPolicy, usize)>,
 }
 
 impl LoopUnroll {
     /// Unrolls only the loops whose copies, once their constants fold, take
     /// no more instructions than the loop.
     pub fn small() -> Self {
-        Self {
-            small: true,
-            policy_budget: None,
-        }
-    }
-
-    /// Unrolls loops in a single function using `policy` subject to
-    /// `budget_bytes`.
-    pub fn for_policy(policy: EvmCostPolicy, budget_bytes: usize) -> Self {
-        Self {
-            small: false,
-            policy_budget: Some((policy, budget_bytes)),
-        }
+        Self { small: true }
     }
 
     pub fn run(&mut self, func: &mut Function) -> bool {
-        if let Some((policy, budget_bytes)) = self.policy_budget {
-            if func.layout.entry_block().is_none() {
-                return false;
-            }
-            return runs::run_single_func_for_policy(
-                func,
-                FuncHints::empty(),
-                policy,
-                budget_bytes,
-            );
-        }
         let mut cfg = ControlFlowGraph::new();
         cfg.compute(func);
         let blocks: Vec<_> = func.layout.iter_block().collect();

@@ -22,7 +22,10 @@ use super::{
 };
 use crate::{
     domtree::DomTree,
-    isa::evm::{EvmCostPolicy, RunsTarget, breakeven_runs},
+    isa::evm::{
+        COLD_FUNC_MAX_RUNTIME_RUNS, COLD_FUNC_RUNS_DIVISOR, EvmCostPolicy, RunsTarget,
+        breakeven_runs,
+    },
     loop_analysis::{Loop, LoopTree},
     optim::{
         cfg_cleanup::CfgCleanup,
@@ -43,13 +46,45 @@ pub const MAX_AUTO_RUNS_TRIPS: usize = MAX_GENERAL_TRIPS;
 /// Maximum automatic cost-model unrolling selections in one module pass.
 const MAX_RUNS_UNROLL_STEPS: usize = 64;
 
+/// Runtime byte budget enforced per runtime section during cost-policy loop
+/// unrolling, supporting per-section overrides for Tier 2 calibration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeSizeBudget {
+    pub default_bytes: usize,
+    pub per_section: FxHashMap<String, usize>,
+}
+
+impl RuntimeSizeBudget {
+    pub fn uniform(bytes: usize) -> Self {
+        Self {
+            default_bytes: bytes,
+            per_section: FxHashMap::default(),
+        }
+    }
+
+    pub fn budget_for(&self, section_name: &str) -> usize {
+        self.per_section
+            .get(section_name)
+            .copied()
+            .unwrap_or(self.default_bytes)
+    }
+}
+
+/// Per-runtime-section statistics reported by [`run_loop_unroll_for_policy`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SectionUnrollStats {
+    pub est_bytes: usize,
+    pub unrolled_loops: usize,
+}
+
 /// Summary returned by [`run_loop_unroll_for_policy`] for calibration and
 /// Tier 2 EIP-170 recovery decisions.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LoopUnrollPolicyStats {
     pub changed: bool,
     pub unrolled_loops: usize,
     pub max_section_est_bytes: usize,
+    pub sections: FxHashMap<String, SectionUnrollStats>,
 }
 
 /// Estimated EVM bytecode and runtime gas impact of unrolling one loop.
@@ -542,7 +577,6 @@ fn estimate_unroll_cost(
     lpt: &LoopTree,
     lp: Loop,
     plan: &GeneralPlan,
-    func_hints: FuncHints,
     func_entry_freq_x1024: u64,
     normal_exits: &FxHashSet<BlockId>,
     outer_trip_cache: &mut FxHashMap<BlockId, Option<usize>>,
@@ -562,7 +596,6 @@ fn estimate_unroll_cost(
         domtree,
         normal_exits,
         plan.header,
-        func_hints,
         func_entry_freq_x1024,
     );
     let freq_x1024 = estimate_enclosing_loop_freq_x1024(
@@ -593,7 +626,6 @@ fn estimate_unroll_cost(
 
 fn collect_runs_candidates(
     func: &Function,
-    func_hints: FuncHints,
     func_entry_freq_x1024: u64,
     runs_target: RunsTarget,
 ) -> Vec<RunsCandidate> {
@@ -633,7 +665,6 @@ fn collect_runs_candidates(
             &lpt,
             lp,
             &plan,
-            func_hints,
             func_entry_freq_x1024,
             &normal_exits,
             &mut outer_trip_cache,
@@ -654,7 +685,12 @@ pub(crate) fn estimate_loop_unroll_costs(
     func: &Function,
     func_hints: FuncHints,
 ) -> Vec<(BlockId, UnrollCostEstimate)> {
-    collect_runs_candidates(func, func_hints, FREQ_SCALE, RunsTarget::Finite(200))
+    let entry_freq = if func_hints.contains(FuncHints::COLD) {
+        (FREQ_SCALE / COLD_FUNC_RUNS_DIVISOR).max(1)
+    } else {
+        FREQ_SCALE
+    };
+    collect_runs_candidates(func, entry_freq, RunsTarget::Finite(200))
         .into_iter()
         .map(|c| (c.header, c.estimate))
         .collect()
@@ -700,54 +736,13 @@ fn post_unroll_local_cleanup(func: &mut Function) {
     CfgCleanup::new().run(func);
 }
 
-pub(super) fn run_single_func_for_policy(
-    func: &mut Function,
-    func_hints: FuncHints,
-    policy: EvmCostPolicy,
-    budget_bytes: usize,
-) -> bool {
-    let mut changed = false;
-    let eff_target = policy.effective_runs_for_hints(func_hints);
-    let mut est_bytes = estimate_function_bytes(func, eff_target);
-
-    for _ in 0..MAX_RUNS_UNROLL_STEPS {
-        let mut candidates = collect_runs_candidates(func, func_hints, FREQ_SCALE, eff_target);
-        let best_idx = candidates
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| {
-                policy.target_runs.pays_scaled(
-                    c.estimate.gas_saved_total_x1024,
-                    c.estimate.bytes_added,
-                    i128::from(FREQ_SCALE),
-                ) && (c.estimate.bytes_added <= 0
-                    || est_bytes.saturating_add(c.estimate.bytes_added as usize) <= budget_bytes)
-            })
-            .max_by(|(_, a), (_, b)| {
-                compare_candidate_priority(a.estimate, (0, a.header.0), b.estimate, (0, b.header.0))
-            })
-            .map(|(idx, _)| idx);
-
-        let Some(idx) = best_idx else {
-            break;
-        };
-        let chosen = candidates.swap_remove(idx);
-        unroll_general(func, &chosen.plan);
-        post_unroll_local_cleanup(func);
-        changed = true;
-        est_bytes = estimate_function_bytes(func, eff_target);
-    }
-
-    changed
-}
-
 /// Runs [`EvmCostPolicy`]-driven loop unrolling across `module`, using
 /// interprocedural call-graph frequencies and enforcing `runtime_size_budget`
 /// jointly across all functions in each runtime section.
 pub fn run_loop_unroll_for_policy(
     module: &Module,
     policy: EvmCostPolicy,
-    runtime_size_budget: usize,
+    runtime_size_budget: &RuntimeSizeBudget,
 ) -> LoopUnrollPolicyStats {
     let mut stats = LoopUnrollPolicyStats::default();
 
@@ -764,6 +759,7 @@ pub fn run_loop_unroll_for_policy(
     let mut seen_funcs: FxHashSet<FuncRef> = FxHashSet::default();
     let mut func_est_bytes: FxHashMap<FuncRef, usize> = FxHashMap::default();
     let mut section_est_bytes: Vec<usize> = Vec::with_capacity(sections.len());
+    let mut section_unrolled_loops: Vec<usize> = vec![0; sections.len()];
 
     let mut add_func_to_section = |func_ref: FuncRef, sec_idx: usize| {
         let entries = func_to_sections.entry(func_ref).or_default();
@@ -809,7 +805,7 @@ pub fn run_loop_unroll_for_policy(
         let eff_target = policy.effective_runs_for_hints(hints);
         let entry_freq = freq_map.get(func_ref);
         let cands = module.func_store.view(func_ref, |func| {
-            collect_runs_candidates(func, hints, entry_freq, eff_target)
+            collect_runs_candidates(func, entry_freq, eff_target)
         });
         candidates_by_func.insert(func_ref, cands);
     }
@@ -820,6 +816,18 @@ pub fn run_loop_unroll_for_policy(
         for &func_ref in &runtime_funcs {
             let Some(cands) = candidates_by_func.get(&func_ref) else {
                 continue;
+            };
+            let hints = module.ctx.func_hints(func_ref);
+            // `freq_x1024` already incorporates `COLD_FUNC_RUNS_DIVISOR` (16x)
+            // from `FuncFreqMap`. Under `RunsTarget::MaxRuntime`, cap cold
+            // helpers to `COLD_FUNC_MAX_RUNTIME_RUNS` effective runs instead of
+            // letting them expand unconditionally.
+            let payoff_target = match policy.target_runs {
+                RunsTarget::Finite(_) => policy.target_runs,
+                RunsTarget::MaxRuntime if hints.contains(FuncHints::COLD) => {
+                    RunsTarget::Finite(COLD_FUNC_MAX_RUNTIME_RUNS * COLD_FUNC_RUNS_DIVISOR)
+                }
+                RunsTarget::MaxRuntime => RunsTarget::MaxRuntime,
             };
             let sec_indices = &func_to_sections[&func_ref];
             let total_deployed_copies: usize = sec_indices
@@ -832,7 +840,7 @@ pub fn run_loop_unroll_for_policy(
                 let est = cand.estimate;
                 let total_bytes_added =
                     est.bytes_added.saturating_mul(total_deployed_copies as i64);
-                if !policy.target_runs.pays_scaled(
+                if !payoff_target.pays_scaled(
                     est.gas_saved_total_x1024,
                     total_bytes_added,
                     i128::from(FREQ_SCALE),
@@ -842,8 +850,9 @@ pub fn run_loop_unroll_for_policy(
                 if est.bytes_added > 0 {
                     let added = est.bytes_added as usize;
                     let fits = sec_indices.iter().all(|&(sec_idx, count)| {
+                        let sec_budget = runtime_size_budget.budget_for(&sections[sec_idx].name);
                         section_est_bytes[sec_idx].saturating_add(added.saturating_mul(count))
-                            <= runtime_size_budget
+                            <= sec_budget
                     });
                     if !fits {
                         continue;
@@ -893,6 +902,7 @@ pub fn run_loop_unroll_for_policy(
             section_est_bytes[sec_idx] = section_est_bytes[sec_idx]
                 .saturating_sub(old_bytes.saturating_mul(count))
                 .saturating_add(new_bytes.saturating_mul(count));
+            section_unrolled_loops[sec_idx] += 1;
         }
 
         let break_even = breakeven_runs(est.gas_saved_total, est.bytes_added);
@@ -910,29 +920,36 @@ pub fn run_loop_unroll_for_policy(
             target_runs = %policy.target_runs,
             old_func_bytes = old_bytes,
             new_func_bytes = new_bytes,
-            budget = runtime_size_budget,
+            default_budget = runtime_size_budget.default_bytes,
             "unrolled loop under EvmCostPolicy"
         );
 
         let entry_freq = freq_map.get(func_ref);
         let refreshed = module.func_store.view(func_ref, |func| {
-            collect_runs_candidates(func, hints, entry_freq, eff_target)
+            collect_runs_candidates(func, entry_freq, eff_target)
         });
         candidates_by_func.insert(func_ref, refreshed);
     }
 
-    if tracing::enabled!(target: "sonatina.optim.cost_policy", tracing::Level::DEBUG) {
-        for (sec_idx, sec) in sections.iter().enumerate() {
-            debug!(
-                target: "sonatina.optim.cost_policy",
-                section = %sec.name,
-                target_runs = %policy.target_runs,
-                budget = runtime_size_budget,
-                est_bytes = section_est_bytes[sec_idx],
-                unrolled_loops = stats.unrolled_loops,
-                "cost-policy loop unroll section summary"
-            );
-        }
+    for (sec_idx, sec) in sections.iter().enumerate() {
+        let sec_est = section_est_bytes[sec_idx];
+        let sec_unrolls = section_unrolled_loops[sec_idx];
+        debug!(
+            target: "sonatina.optim.cost_policy",
+            section = %sec.name,
+            target_runs = %policy.target_runs,
+            budget = runtime_size_budget.budget_for(&sec.name),
+            est_bytes = sec_est,
+            unrolled_loops = sec_unrolls,
+            "cost-policy loop unroll section summary"
+        );
+        stats.sections.insert(
+            sec.name.clone(),
+            SectionUnrollStats {
+                est_bytes: sec_est,
+                unrolled_loops: sec_unrolls,
+            },
+        );
     }
 
     stats.max_section_est_bytes = section_est_bytes.into_iter().max().unwrap_or(0);

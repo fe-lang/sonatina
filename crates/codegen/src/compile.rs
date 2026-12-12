@@ -8,16 +8,29 @@ use sonatina_ir::{InstId, Module, isa::evm::Evm, module::FuncRef};
 use sonatina_triple::{Architecture, EvmVersion, OperatingSystem, TargetTriple, Vendor};
 
 use crate::{
-    backend::{Backend, BackendOptions, SizeRetryAction},
+    backend::{Backend, BackendOptions, SizeRetryAction, SizeRetryContext},
     isa::evm::{
         EIP170_RUNTIME_LIMIT, EvmBackend, EvmCostPolicy, ImmediateMaterializationMode,
         LateCleanupProfile, RunsTarget, is_runtime_section_name,
     },
     object::{CompileOptions, ObjectArtifact, ObjectCompileError, compile_all_objects},
-    optim::{Pipeline, evm_cost::collect_embedded_sections, pipeline::PipelineRunReport},
+    optim::{
+        Pipeline, evm_cost::collect_embedded_sections, loop_unroll::RuntimeSizeBudget,
+        pipeline::PipelineRunReport,
+    },
     stackalloc::StackifySearchProfile,
     transform::aggregate::fold_fresh_aggregates,
 };
+
+/// A deployed runtime section that exceeded its configured byte limit after
+/// all size-recovery tiers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuntimeSectionOverflow {
+    pub object: String,
+    pub section: String,
+    pub bytes: usize,
+    pub limit: usize,
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum OptLevel {
@@ -53,6 +66,7 @@ pub struct Compile<B> {
     options: BackendOptions,
     backend: B,
     optimized: bool,
+    provenance_stamped: bool,
 }
 
 impl<B> Compile<B> {
@@ -65,6 +79,7 @@ impl<B> Compile<B> {
             options: BackendOptions::default(),
             backend,
             optimized: false,
+            provenance_stamped: false,
         }
     }
 
@@ -101,7 +116,7 @@ impl<B: Backend> Compile<B> {
                     self.pre_growth_module = Some(self.module.clone_for_funcs(&pre_growth_funcs));
                     self.last_opt_report = self
                         .backend
-                        .growth_pipeline(&self.options, budget)
+                        .growth_pipeline(&self.options, &budget)
                         .run_with_report(&mut self.module);
                 } else {
                     self.last_opt_report = self
@@ -152,6 +167,7 @@ impl<B: Backend> Compile<B> {
         self.module.func_store.modify(func, |function| {
             function.set_inst_provenance(inst, provenance.into());
         });
+        self.provenance_stamped = true;
         Ok(())
     }
 
@@ -167,16 +183,185 @@ impl<B: Backend> Compile<B> {
     ) {
         self.optimize();
         let funcs = self.module.funcs();
+        let mut stamped_any = false;
         for func in funcs {
             self.module.func_store.modify(func, |function| {
                 let insts: Vec<_> = function.dfg.inst_ids().collect();
                 for inst in insts {
                     if let Some(provenance) = f(func, OptInstId(inst)) {
                         function.set_inst_provenance(inst, provenance);
+                        stamped_any = true;
                     }
                 }
             });
         }
+        if stamped_any {
+            self.provenance_stamped = true;
+        }
+    }
+
+    fn compile_internal(
+        &mut self,
+        has_post_opt_hook: bool,
+        mut on_post_opt: impl FnMut(&mut Self),
+    ) -> Result<B::Artifact, Vec<B::Error>> {
+        self.optimize();
+        on_post_opt(self);
+        let allow_ir_retries = has_post_opt_hook || !self.provenance_stamped;
+        let initial_budget = self.backend.initial_size_budget(&self.options);
+        let defer_tier1 = allow_ir_retries
+            && initial_budget.is_some()
+            && self
+                .backend
+                .defer_backend_size_recovery(&self.options, &self.last_opt_report);
+        let mut tier1_ran = !defer_tier1;
+        let mut artifact =
+            self.backend
+                .compile_module_with_recovery(&self.module, &self.options, tier1_ran)?;
+
+        if let Some(mut budget) = initial_budget {
+            let pre_opt = self.pre_opt_module.take();
+            let pre_growth = self.pre_growth_module.take();
+            if !allow_ir_retries {
+                let retry_ctx = SizeRetryContext {
+                    options: &self.options,
+                    current_budget: &budget,
+                    report: &self.last_opt_report,
+                    tier2_attempts: 0,
+                    tier1_ran,
+                };
+                if self
+                    .backend
+                    .next_size_retry_after_compile(&self.module, &artifact, &retry_ctx)
+                    .is_some()
+                {
+                    tracing::warn!(
+                        target: "sonatina.optim.cost_policy",
+                        "skipping Tier 2/3 IR size recovery because post-optimization provenance was stamped before compile(); use compile_with_post_opt() to re-stamp provenance across retries"
+                    );
+                }
+            } else {
+                let mut tier2_attempts = 0usize;
+                loop {
+                    let retry_ctx = SizeRetryContext {
+                        options: &self.options,
+                        current_budget: &budget,
+                        report: &self.last_opt_report,
+                        tier2_attempts,
+                        tier1_ran,
+                    };
+                    let Some(action) = self.backend.next_size_retry_after_compile(
+                        &self.module,
+                        &artifact,
+                        &retry_ctx,
+                    ) else {
+                        break;
+                    };
+                    match action {
+                        SizeRetryAction::TightenGrowth { next_budget } => {
+                            tier2_attempts += 1;
+                            budget = next_budget;
+                            let mut retry_module = if let Some(base) = pre_growth.as_ref() {
+                                let funcs = base.funcs();
+                                base.clone_for_funcs(&funcs)
+                            } else if let Some(base) = pre_opt.as_ref() {
+                                let funcs = base.funcs();
+                                let module = base.clone_for_funcs(&funcs);
+                                fold_fresh_aggregates(&module);
+                                module
+                            } else {
+                                break;
+                            };
+                            let retry_report = self
+                                .backend
+                                .growth_pipeline(&self.options, &budget)
+                                .run_with_report(&mut retry_module);
+                            let prev_module = std::mem::replace(&mut self.module, retry_module);
+                            let prev_report =
+                                std::mem::replace(&mut self.last_opt_report, retry_report);
+                            on_post_opt(self);
+                            match self.backend.compile_module_with_recovery(
+                                &self.module,
+                                &self.options,
+                                false,
+                            ) {
+                                Ok(retry_artifact) => {
+                                    artifact = retry_artifact;
+                                    tier1_ran = false;
+                                }
+                                Err(errors) => {
+                                    self.module = prev_module;
+                                    self.last_opt_report = prev_report;
+                                    tracing::warn!(
+                                        target: "sonatina.optim.cost_policy",
+                                        attempt = tier2_attempts,
+                                        error_count = errors.len(),
+                                        "Tier 2 size recovery failed; keeping previous valid artifact"
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                        SizeRetryAction::BackendSizeRecovery => {
+                            tier1_ran = true;
+                            match self.backend.compile_module_with_recovery(
+                                &self.module,
+                                &self.options,
+                                true,
+                            ) {
+                                Ok(recovered) => {
+                                    artifact = recovered;
+                                }
+                                Err(errors) => {
+                                    tracing::warn!(
+                                        target: "sonatina.optim.cost_policy",
+                                        error_count = errors.len(),
+                                        "Tier 1 backend size recovery failed; keeping previous valid artifact"
+                                    );
+                                }
+                            }
+                        }
+                        SizeRetryAction::FullSizeFallback => {
+                            let Some(base) = pre_opt.as_ref() else {
+                                break;
+                            };
+                            let funcs = base.funcs();
+                            let mut retry_module = base.clone_for_funcs(&funcs);
+                            fold_fresh_aggregates(&retry_module);
+                            let retry_report = self
+                                .backend
+                                .size_fallback_pipeline(&self.options)
+                                .run_with_report(&mut retry_module);
+                            let prev_module = std::mem::replace(&mut self.module, retry_module);
+                            let prev_report =
+                                std::mem::replace(&mut self.last_opt_report, retry_report);
+                            on_post_opt(self);
+                            match self
+                                .backend
+                                .compile_module_size_fallback(&self.module, &self.options)
+                            {
+                                Ok(recovered) => {
+                                    artifact = recovered;
+                                }
+                                Err(errors) => {
+                                    self.module = prev_module;
+                                    self.last_opt_report = prev_report;
+                                    tracing::warn!(
+                                        target: "sonatina.optim.cost_policy",
+                                        error_count = errors.len(),
+                                        "Tier 3 full size fallback failed; keeping previous valid artifact"
+                                    );
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        self.backend
+            .report_size_overflow(&self.module, &self.options, &artifact);
+        Ok(artifact)
     }
 
     /// Compile the optimized module into the backend artifact, keeping
@@ -187,75 +372,13 @@ impl<B: Backend> Compile<B> {
     /// each retry's re-optimization, immediately before backend codegen.
     pub fn compile_with_post_opt(
         &mut self,
-        mut on_post_opt: impl FnMut(&mut Self),
+        on_post_opt: impl FnMut(&mut Self),
     ) -> Result<B::Artifact, Vec<B::Error>> {
-        self.optimize();
-        on_post_opt(self);
-        let mut artifact = self.backend.compile_module(&self.module, &self.options)?;
-        if let Some(mut budget) = self.backend.initial_size_budget(&self.options) {
-            let pre_opt = self.pre_opt_module.take();
-            let pre_growth = self.pre_growth_module.take();
-            let mut attempt = 0usize;
-            while let Some(action) = self.backend.next_size_retry_after_compile(
-                &self.module,
-                &artifact,
-                budget,
-                self.last_opt_report,
-                attempt,
-            ) {
-                attempt += 1;
-                match action {
-                    SizeRetryAction::TightenGrowth { next_budget } => {
-                        budget = next_budget;
-                        if let Some(base) = pre_growth.as_ref() {
-                            let funcs = base.funcs();
-                            let mut retry_module = base.clone_for_funcs(&funcs);
-                            self.last_opt_report = self
-                                .backend
-                                .growth_pipeline(&self.options, budget)
-                                .run_with_report(&mut retry_module);
-                            self.module = retry_module;
-                        } else if let Some(base) = pre_opt.as_ref() {
-                            let funcs = base.funcs();
-                            let mut retry_module = base.clone_for_funcs(&funcs);
-                            fold_fresh_aggregates(&retry_module);
-                            self.last_opt_report = self
-                                .backend
-                                .growth_pipeline(&self.options, budget)
-                                .run_with_report(&mut retry_module);
-                            self.module = retry_module;
-                        } else {
-                            break;
-                        }
-                        on_post_opt(self);
-                        artifact = self.backend.compile_module(&self.module, &self.options)?;
-                    }
-                    SizeRetryAction::FullSizeFallback => {
-                        let Some(base) = pre_opt.as_ref() else {
-                            break;
-                        };
-                        let funcs = base.funcs();
-                        let mut retry_module = base.clone_for_funcs(&funcs);
-                        fold_fresh_aggregates(&retry_module);
-                        self.last_opt_report = self
-                            .backend
-                            .size_fallback_pipeline(&self.options)
-                            .run_with_report(&mut retry_module);
-                        self.module = retry_module;
-                        on_post_opt(self);
-                        artifact = self
-                            .backend
-                            .compile_module_size_fallback(&self.module, &self.options)?;
-                        break;
-                    }
-                }
-            }
-        }
-        Ok(artifact)
+        self.compile_internal(true, on_post_opt)
     }
 
     pub fn compile(mut self) -> Result<B::Artifact, Vec<B::Error>> {
-        self.compile_with_post_opt(|_| {})
+        self.compile_internal(false, |_| {})
     }
 }
 
@@ -304,9 +427,16 @@ impl EvmCompiler {
     }
 
     /// Convenience wrapper setting [`EvmCostPolicy::for_target`] from an
-    /// optional [`RunsTarget`] (`Finite(N)` or `MaxRuntime`).
+    /// optional [`RunsTarget`] (`Finite(N)` or `MaxRuntime`), preserving any
+    /// custom `max_runtime_bytes` already configured on an existing cost policy.
     pub fn with_optimize_runs(mut self, runs: Option<RunsTarget>) -> Self {
-        self.cost_policy = runs.map(EvmCostPolicy::for_target);
+        self.cost_policy = runs.map(|target| match self.cost_policy {
+            Some(existing) => EvmCostPolicy {
+                target_runs: target,
+                ..existing
+            },
+            None => EvmCostPolicy::for_target(target),
+        });
         self
     }
 
@@ -315,13 +445,16 @@ impl EvmCompiler {
     }
 
     /// Override the maximum runtime section byte cap (e.g. `Some(24_576)` for
-    /// EIP-170 or `None` to disable size recovery).
+    /// EIP-170 or `None` to disable size recovery). Ignored at `OptLevel::O0`.
     pub fn with_max_runtime_bytes(mut self, limit: Option<usize>) -> Self {
         self.max_runtime_bytes_override = Some(limit);
         self
     }
 
-    fn effective_max_runtime_bytes(&self, opt_level: OptLevel) -> Option<usize> {
+    pub(crate) fn effective_max_runtime_bytes(&self, opt_level: OptLevel) -> Option<usize> {
+        if opt_level == OptLevel::O0 {
+            return None;
+        }
         if let Some(override_limit) = self.max_runtime_bytes_override {
             return override_limit;
         }
@@ -377,24 +510,25 @@ impl Backend for EvmCompiler {
         }
     }
 
-    fn initial_size_budget(&self, options: &BackendOptions) -> Option<usize> {
+    fn initial_size_budget(&self, options: &BackendOptions) -> Option<RuntimeSizeBudget> {
         let policy = self.effective_cost_policy(options.opt_level)?;
         policy
             .max_runtime_bytes
-            .map(|_| self.initial_runtime_budget(policy))
+            .map(|_| RuntimeSizeBudget::uniform(self.initial_runtime_budget(policy)))
     }
 
     fn pre_growth_pipeline(&self, options: &BackendOptions) -> Option<Pipeline> {
         let policy = self.effective_cost_policy(options.opt_level)?;
-        Some(Pipeline::evm_pre_growth_for_policy(
-            policy,
-            self.initial_runtime_budget(policy),
-        ))
+        Some(Pipeline::evm_pre_growth_for_policy(policy))
     }
 
-    fn growth_pipeline(&self, options: &BackendOptions, runtime_size_budget: usize) -> Pipeline {
+    fn growth_pipeline(
+        &self,
+        options: &BackendOptions,
+        runtime_size_budget: &RuntimeSizeBudget,
+    ) -> Pipeline {
         if let Some(policy) = self.effective_cost_policy(options.opt_level) {
-            return Pipeline::evm_growth_for_policy(policy, runtime_size_budget);
+            return Pipeline::evm_growth_for_policy_budget(policy, runtime_size_budget.clone());
         }
         self.pipeline(options)
     }
@@ -404,64 +538,115 @@ impl Backend for EvmCompiler {
         Pipeline::evm_for_policy(EvmCostPolicy::min_size().with_max_runtime_bytes(limit), 0)
     }
 
+    fn defer_backend_size_recovery(
+        &self,
+        options: &BackendOptions,
+        report: &PipelineRunReport,
+    ) -> bool {
+        let Some(policy) = self.effective_cost_policy(options.opt_level) else {
+            return false;
+        };
+        !policy.is_min_size() && report.unrolled_loops > 0
+    }
+
     fn next_size_retry_after_compile(
         &self,
         module: &Module,
         artifact: &Self::Artifact,
-        current_budget: usize,
-        report: PipelineRunReport,
-        attempt: usize,
+        ctx: &SizeRetryContext<'_>,
     ) -> Option<SizeRetryAction> {
-        let policy = self.cost_policy?;
-        let limit = self
-            .max_runtime_bytes_override
-            .unwrap_or(policy.max_runtime_bytes)?;
-        let max_runtime = max_runtime_section_bytes(module, artifact)?;
-        if max_runtime <= limit {
+        let policy = self.effective_cost_policy(ctx.options.opt_level)?;
+        let limit = self.effective_max_runtime_bytes(ctx.options.opt_level)?;
+        let overflows = runtime_section_overflows(module, artifact, limit);
+        if overflows.is_empty() {
             return None;
         }
-        // If unrolling didn't expand anything, jump straight to Tier 3 (size
-        // inliner + size backend) instead of wasting identical Tier 2 retries.
-        if report.unrolled_loops == 0 || attempt >= MAX_TIER2_GROWTH_RETRIES || current_budget == 0
-        {
-            if policy.is_min_size() {
-                return None;
+
+        // Tier 2: calibrate budgets per overflowing section that actually
+        // unrolled loops, comparing each section's own IR estimate against its
+        // own emitted byte count without tightening healthy sections.
+        if ctx.tier2_attempts < MAX_TIER2_GROWTH_RETRIES {
+            let mut next_budget = ctx.current_budget.clone();
+            let mut tightened_any = false;
+            let target_bytes = if limit > 512 {
+                limit - 512
+            } else {
+                limit.saturating_sub(limit / 8).max(1)
+            };
+            for overflow in &overflows {
+                let sec_key = format!("{}.{}", overflow.object, overflow.section);
+                let (sec_unrolls, sec_est) =
+                    if let Some(sec_stat) = ctx.report.section_stats.get(&sec_key) {
+                        (sec_stat.unrolled_loops, sec_stat.est_bytes)
+                    } else if ctx.report.section_stats.is_empty() {
+                        (ctx.report.unrolled_loops, ctx.report.max_section_est_bytes)
+                    } else {
+                        (0, 0)
+                    };
+                if sec_unrolls == 0 {
+                    continue;
+                }
+                let prev_sec_budget = ctx.current_budget.budget_for(&sec_key);
+                if prev_sec_budget == 0 {
+                    continue;
+                }
+                let basis = if sec_est > 0 {
+                    sec_est.min(prev_sec_budget)
+                } else {
+                    prev_sec_budget.min(limit)
+                };
+                let calibrated =
+                    ((basis as u128) * (target_bytes as u128) / (overflow.bytes as u128)) as usize;
+                let min_step = (prev_sec_budget / 16).clamp(1, 1_024);
+                let tightened = calibrated.min(prev_sec_budget.saturating_sub(min_step));
+                if tightened < prev_sec_budget {
+                    next_budget.per_section.insert(sec_key.clone(), tightened);
+                    tightened_any = true;
+                    tracing::debug!(
+                        target: "sonatina.optim.cost_policy",
+                        attempt = ctx.tier2_attempts + 1,
+                        section = %sec_key,
+                        actual_bytes = overflow.bytes,
+                        est_bytes = sec_est,
+                        limit,
+                        prev_budget = prev_sec_budget,
+                        next_budget = tightened,
+                        unrolled_loops = sec_unrolls,
+                        "Tier 2 retry: tightening overflowing section unroll budget"
+                    );
+                }
             }
-            tracing::debug!(
-                target: "sonatina.optim.cost_policy",
-                attempt = attempt + 1,
-                max_runtime_bytes = max_runtime,
-                limit,
-                unrolled_loops = report.unrolled_loops,
-                "Tier 3 fallback: retrying with size inliner and min-size backend"
-            );
-            return Some(SizeRetryAction::FullSizeFallback);
+            if tightened_any {
+                return Some(SizeRetryAction::TightenGrowth { next_budget });
+            }
         }
 
-        // Tier 2: calibrate budget from actual emitted bytes vs. limit.
-        let target_bytes = limit.saturating_sub(512).max(1);
-        let basis = if report.max_section_est_bytes > 0 {
-            report.max_section_est_bytes.min(current_budget)
-        } else {
-            current_budget.min(limit)
-        };
-        let calibrated =
-            ((basis as u128) * (target_bytes as u128) / (max_runtime as u128)) as usize;
-        let next_budget = calibrated.min(current_budget.saturating_sub(1_024));
-        if next_budget == 0 || next_budget >= current_budget {
-            return (!policy.is_min_size()).then_some(SizeRetryAction::FullSizeFallback);
+        // Tier 1: re-lower overflowing sections with the min-size backend
+        // before paying a full Tier 3 IR re-optimization.
+        if !ctx.tier1_ran {
+            tracing::debug!(
+                target: "sonatina.optim.cost_policy",
+                overflow_count = overflows.len(),
+                limit,
+                "Tier 1 fallback: retrying overflowing runtime sections with min-size backend"
+            );
+            return Some(SizeRetryAction::BackendSizeRecovery);
         }
+
+        // Tier 3: full size inliner + min-size backend fallback.
+        if policy.is_min_size() {
+            return None;
+        }
+        let max_runtime = overflows.iter().map(|o| o.bytes).max().unwrap_or(0);
         tracing::debug!(
             target: "sonatina.optim.cost_policy",
-            attempt = attempt + 1,
+            attempt = ctx.tier2_attempts + 1,
             max_runtime_bytes = max_runtime,
             limit,
-            prev_budget = current_budget,
-            next_budget,
-            unrolled_loops = report.unrolled_loops,
-            "Tier 2 retry: restoring pre-growth IR with calibrated tighter budget"
+            unrolled_loops = ctx.report.unrolled_loops,
+            "Tier 3 fallback: retrying with size inliner and min-size backend"
         );
-        Some(SizeRetryAction::TightenGrowth { next_budget })
+        Some(SizeRetryAction::FullSizeFallback)
     }
 
     fn compile_module(
@@ -469,8 +654,21 @@ impl Backend for EvmCompiler {
         module: &Module,
         options: &BackendOptions,
     ) -> Result<Self::Artifact, Vec<Self::Error>> {
+        self.compile_module_with_recovery(module, options, true)
+    }
+
+    fn compile_module_with_recovery(
+        &self,
+        module: &Module,
+        options: &BackendOptions,
+        allow_backend_size_recovery: bool,
+    ) -> Result<Self::Artifact, Vec<Self::Error>> {
         let policy = self.effective_cost_policy(options.opt_level);
-        let max_runtime_bytes = self.effective_max_runtime_bytes(options.opt_level);
+        let max_runtime_bytes = if allow_backend_size_recovery {
+            self.effective_max_runtime_bytes(options.opt_level)
+        } else {
+            None
+        };
         let backend = evm_backend_for_module(module, options.opt_level, policy, max_runtime_bytes)?
             .with_lowering_record(self.emit_lowering);
         let opts = CompileOptions {
@@ -498,6 +696,27 @@ impl Backend for EvmCompiler {
             ..CompileOptions::default()
         };
         compile_all_objects(module, &backend, &opts)
+    }
+
+    fn report_size_overflow(
+        &self,
+        module: &Module,
+        options: &BackendOptions,
+        artifact: &Self::Artifact,
+    ) {
+        let Some(limit) = self.effective_max_runtime_bytes(options.opt_level) else {
+            return;
+        };
+        for overflow in runtime_section_overflows(module, artifact, limit) {
+            tracing::warn!(
+                target: "sonatina.optim.cost_policy",
+                object = %overflow.object,
+                section = %overflow.section,
+                bytes = overflow.bytes,
+                limit = overflow.limit,
+                "EVM runtime section still exceeds max_runtime_bytes after all size recovery tiers"
+            );
+        }
     }
 }
 
@@ -543,6 +762,15 @@ impl EvmCompile {
     pub fn with_max_runtime_bytes(mut self, limit: Option<usize>) -> Self {
         self.inner.backend = self.inner.backend.with_max_runtime_bytes(limit);
         self
+    }
+
+    /// Returns the effective runtime section byte cap for the configured
+    /// optimization level and cost policy (`None` at `OptLevel::O0` or when
+    /// explicitly disabled).
+    pub fn effective_max_runtime_bytes(&self) -> Option<usize> {
+        self.inner
+            .backend
+            .effective_max_runtime_bytes(self.inner.opt_level())
     }
 
     pub fn module(&self) -> &Module {
@@ -630,9 +858,15 @@ impl OptLevel {
     }
 }
 
-fn max_runtime_section_bytes(module: &Module, artifacts: &[ObjectArtifact]) -> Option<usize> {
+/// Returns every deployed runtime section in `artifacts` whose emitted byte
+/// length exceeds `limit`.
+pub fn runtime_section_overflows(
+    module: &Module,
+    artifacts: &[ObjectArtifact],
+    limit: usize,
+) -> Vec<RuntimeSectionOverflow> {
     let embedded = collect_embedded_sections(module);
-    let mut max_bytes: Option<usize> = None;
+    let mut overflows = Vec::new();
     for artifact in artifacts {
         let obj_name = artifact.object.0.as_str();
         let has_init = artifact
@@ -641,13 +875,19 @@ fn max_runtime_section_bytes(module: &Module, artifacts: &[ObjectArtifact]) -> O
             .any(|name| name.0.as_str() == "init");
         for (name, section) in &artifact.sections {
             let is_embedded = embedded.contains(&(obj_name.to_string(), name.0.to_string()));
-            if is_runtime_section_name(name.0.as_str(), has_init, is_embedded) {
-                let len = section.bytes.len();
-                max_bytes = Some(max_bytes.map_or(len, |cur| cur.max(len)));
+            if is_runtime_section_name(name.0.as_str(), has_init, is_embedded)
+                && section.bytes.len() > limit
+            {
+                overflows.push(RuntimeSectionOverflow {
+                    object: obj_name.to_string(),
+                    section: name.0.to_string(),
+                    bytes: section.bytes.len(),
+                    limit,
+                });
             }
         }
     }
-    max_bytes
+    overflows
 }
 
 fn evm_backend_for_module(
@@ -1292,20 +1532,268 @@ object @Contract {
         arts[0].sections[0].bytes = vec![0u8; EIP170_RUNTIME_LIMIT + 500];
 
         let compiler = EvmCompiler::default().with_optimize_runs(Some(RunsTarget::Finite(200)));
+        let opts = BackendOptions {
+            opt_level: OptLevel::O2,
+        };
+        let budget = crate::optim::loop_unroll::RuntimeSizeBudget::uniform(23_000);
+        let report = PipelineRunReport {
+            unrolled_loops: 0,
+            max_section_est_bytes: 25_000,
+            section_stats: Default::default(),
+        };
+        assert_eq!(
+            compiler.next_size_retry_after_compile(
+                &module,
+                &arts,
+                &crate::backend::SizeRetryContext {
+                    options: &opts,
+                    current_budget: &budget,
+                    report: &report,
+                    tier2_attempts: 0,
+                    tier1_ran: true,
+                },
+            ),
+            Some(SizeRetryAction::FullSizeFallback),
+            "when unrolled_loops == 0 and Tier 1 already ran, recovery must skip Tier 2 and go straight to Tier 3"
+        );
+        assert_eq!(
+            compiler.next_size_retry_after_compile(
+                &module,
+                &arts,
+                &crate::backend::SizeRetryContext {
+                    options: &opts,
+                    current_budget: &budget,
+                    report: &report,
+                    tier2_attempts: 0,
+                    tier1_ran: false,
+                },
+            ),
+            Some(SizeRetryAction::BackendSizeRecovery),
+            "when unrolled_loops == 0 and Tier 1 has not run yet, run Tier 1 before Tier 3"
+        );
+    }
+
+    #[test]
+    fn o0_disables_runtime_byte_cap_and_tier1_recovery() {
+        use crate::isa::evm::RunsTarget;
+
+        let compiler = EvmCompiler::default()
+            .with_optimize_runs(Some(RunsTarget::Finite(200)))
+            .with_max_runtime_bytes(Some(10));
+        assert_eq!(compiler.effective_max_runtime_bytes(OptLevel::O0), None);
+        assert_eq!(compiler.effective_max_runtime_bytes(OptLevel::O2), Some(10));
+    }
+
+    #[test]
+    fn with_optimize_runs_preserves_custom_policy_cap() {
+        use crate::isa::evm::{EvmCostPolicy, RunsTarget};
+
+        let compiler = EvmCompiler::default()
+            .with_cost_policy(Some(
+                EvmCostPolicy::for_runs(200).with_max_runtime_bytes(Some(16_000)),
+            ))
+            .with_optimize_runs(Some(RunsTarget::MaxRuntime));
+        assert_eq!(
+            compiler.cost_policy(),
+            Some(EvmCostPolicy::max_runtime().with_max_runtime_bytes(Some(16_000)))
+        );
+    }
+
+    #[test]
+    fn per_section_tier2_calibration_only_tightens_overflowing_section() {
+        use rustc_hash::FxHashMap;
+
+        use crate::{
+            backend::SizeRetryAction,
+            isa::evm::{EIP170_RUNTIME_LIMIT, RunsTarget},
+            optim::{
+                loop_unroll::{RuntimeSizeBudget, SectionUnrollStats},
+                pipeline::PipelineRunReport,
+            },
+        };
+
+        let src = r#"
+target = "evm-ethereum-osaka"
+
+func public %rt_a() {
+block0:
+    evm_return 0.i256 0.i256;
+}
+
+func public %rt_b() {
+block0:
+    evm_return 0.i256 0.i256;
+}
+
+object @ContractA {
+  section runtime {
+    entry %rt_a;
+  }
+}
+
+object @ContractB {
+  section runtime {
+    entry %rt_b;
+  }
+}
+"#;
+        let module = parse_test_module(src);
+        let mut arts = EvmCompile::new(parse_test_module(src))
+            .with_opt_level(OptLevel::O1)
+            .compile()
+            .expect("compiles");
+        for art in &mut arts {
+            if art.object.0.as_str() == "ContractA" {
+                art.sections[0].bytes = vec![0u8; EIP170_RUNTIME_LIMIT + 2_000];
+            } else {
+                art.sections[0].bytes = vec![0u8; 4_000];
+            }
+        }
+
+        let mut section_stats = FxHashMap::default();
+        section_stats.insert(
+            "ContractA.runtime".to_string(),
+            SectionUnrollStats {
+                est_bytes: 23_000,
+                unrolled_loops: 2,
+            },
+        );
+        section_stats.insert(
+            "ContractB.runtime".to_string(),
+            SectionUnrollStats {
+                est_bytes: 4_000,
+                unrolled_loops: 1,
+            },
+        );
+        let report = PipelineRunReport {
+            unrolled_loops: 3,
+            max_section_est_bytes: 23_000,
+            section_stats,
+        };
+        let compiler = EvmCompiler::default().with_optimize_runs(Some(RunsTarget::MaxRuntime));
+        let opts = BackendOptions {
+            opt_level: OptLevel::O2,
+        };
+        let budget = RuntimeSizeBudget::uniform(23_552);
         let action = compiler.next_size_retry_after_compile(
             &module,
             &arts,
-            23_000,
-            PipelineRunReport {
-                unrolled_loops: 0,
-                max_section_est_bytes: 25_000,
+            &crate::backend::SizeRetryContext {
+                options: &opts,
+                current_budget: &budget,
+                report: &report,
+                tier2_attempts: 0,
+                tier1_ran: false,
             },
-            0,
+        );
+        let Some(SizeRetryAction::TightenGrowth { next_budget }) = action else {
+            panic!("expected TightenGrowth, got {action:?}");
+        };
+        assert!(
+            next_budget.budget_for("ContractA.runtime") < 23_552,
+            "overflowing section ContractA.runtime must be tightened"
         );
         assert_eq!(
-            action,
-            Some(SizeRetryAction::FullSizeFallback),
-            "when unrolled_loops == 0, recovery must skip Tier 2 and go straight to Tier 3"
+            next_budget.budget_for("ContractB.runtime"),
+            23_552,
+            "healthy section ContractB.runtime must keep its full budget"
+        );
+    }
+
+    #[test]
+    fn stamped_provenance_is_preserved_across_compile_and_compile_with_post_opt() {
+        use crate::isa::evm::RunsTarget;
+
+        let mut src = String::from("target = \"evm-ethereum-osaka\"\n\n");
+        src.push_str(
+            r#"func public %runtime() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    jump block1;
+block1:
+    v1.i256 = phi (0.i256 block0) (v5 block1);
+    v2.i256 = phi (v0 block0) (v4 block1);
+    mstore 0.i256 v2 i256;
+    v3.i256 = evm_keccak256 0.i256 32.i256;
+    v4.i256 = xor v3 v1;
+    v5.i256 = add v1 1.i256;
+    v6.i1 = lt v5 20.i256;
+    br v6 block1 block2;
+block2:
+    mstore 0.i256 v4 i256;
+    evm_return 0.i256 32.i256;
+}
+
+object @Contract {
+  section runtime {
+    entry %runtime;
+  }
+}
+"#,
+        );
+
+        let has_any_provenance = |arts: &[crate::object::ObjectArtifact], prefix: &str| -> bool {
+            let obs = arts[0].sections[0]
+                .observability
+                .as_ref()
+                .expect("observability present");
+            obs.pc_map.iter().any(|entry| {
+                entry
+                    .attribution
+                    .post_opt_provenance()
+                    .is_some_and(|p| p.starts_with(prefix))
+            })
+        };
+
+        // 1. Documented flow: optimize() -> stamp_all_post_opt_provenance() -> compile().
+        //    Even with a tiny cap that would trigger a Tier 2/3 retry, compile() must NOT
+        //    replace the stamped module and drop provenance.
+        let mut direct = Compile::new(
+            parse_test_module(&src),
+            EvmCompiler::default()
+                .with_observability(true)
+                .with_optimize_runs(Some(RunsTarget::MaxRuntime))
+                .with_max_runtime_bytes(Some(64))
+                .with_test_initial_runtime_budget(80_000),
+        )
+        .with_opt_level(OptLevel::O1);
+        direct.optimize();
+        direct.stamp_all_post_opt_provenance(|f, inst| {
+            Some(format!("stamped:{}:{}", f.as_u32(), inst.raw().0))
+        });
+        let direct_arts = direct.compile().expect("compiles");
+        assert!(
+            has_any_provenance(&direct_arts, "stamped:"),
+            "compile() must not silently drop stamped provenance on overflow"
+        );
+
+        // 2. Hooked flow: compile_with_post_opt re-stamps on every retry, so
+        //    Tier 2/3 runs AND provenance stays intact in the final observability.
+        let mut hook_calls = 0usize;
+        let mut hooked = Compile::new(
+            parse_test_module(&src),
+            EvmCompiler::default()
+                .with_observability(true)
+                .with_optimize_runs(Some(RunsTarget::MaxRuntime))
+                .with_max_runtime_bytes(Some(64))
+                .with_test_initial_runtime_budget(80_000),
+        )
+        .with_opt_level(OptLevel::O1);
+        let hooked_arts = hooked
+            .compile_with_post_opt(|c| {
+                hook_calls += 1;
+                c.stamp_all_post_opt_provenance(|f, inst| {
+                    Some(format!("hooked:{}:{}", f.as_u32(), inst.raw().0))
+                });
+            })
+            .expect("compiles");
+        assert!(
+            hook_calls >= 2,
+            "expected retry hook calls, got {hook_calls}"
+        );
+        assert!(
+            has_any_provenance(&hooked_arts, "hooked:"),
+            "compile_with_post_opt() must retain re-stamped provenance after retry"
         );
     }
 }
