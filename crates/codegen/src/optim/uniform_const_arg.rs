@@ -1,6 +1,6 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use sonatina_ir::{
-    Function, Immediate, Type,
+    Function, Immediate, InstId, Type,
     module::{FuncRef, Module},
 };
 
@@ -107,13 +107,15 @@ fn collect_candidates(
         .collect()
 }
 
-fn collect_callsites(
+pub(crate) fn collect_call_sites_by_callee(
     module: &Module,
-    candidates: &FxHashMap<FuncRef, Candidate>,
-) -> FxHashMap<FuncRef, Vec<Vec<Option<Immediate>>>> {
-    let mut callsites = FxHashMap::<FuncRef, Vec<Vec<Option<Immediate>>>>::default();
-
-    for caller in module.funcs() {
+    callers: &[FuncRef],
+    mut include_callee: impl FnMut(FuncRef) -> bool,
+) -> FxHashMap<FuncRef, Vec<(FuncRef, Vec<InstId>)>> {
+    let mut sites: FxHashMap<FuncRef, Vec<(FuncRef, Vec<InstId>)>> = FxHashMap::default();
+    for &caller in callers {
+        let mut by_callee: Vec<(FuncRef, Vec<InstId>)> = Vec::new();
+        let mut callee_pos: FxHashMap<FuncRef, usize> = FxHashMap::default();
         module.func_store.view(caller, |function| {
             for block in function.layout.iter_block() {
                 for inst in function.layout.iter_inst(block) {
@@ -121,7 +123,40 @@ fn collect_callsites(
                         continue;
                     };
                     let callee = *call.callee();
-                    let Some(candidate) = candidates.get(&callee) else {
+                    if !include_callee(callee) {
+                        continue;
+                    }
+                    if let Some(&pos) = callee_pos.get(&callee) {
+                        by_callee[pos].1.push(inst);
+                    } else {
+                        callee_pos.insert(callee, by_callee.len());
+                        by_callee.push((callee, vec![inst]));
+                    }
+                }
+            }
+        });
+        for (callee, insts) in by_callee {
+            sites.entry(callee).or_default().push((caller, insts));
+        }
+    }
+    sites
+}
+
+fn collect_callsites(
+    module: &Module,
+    candidates: &FxHashMap<FuncRef, Candidate>,
+) -> FxHashMap<FuncRef, Vec<Vec<Option<Immediate>>>> {
+    let callers = module.funcs();
+    let indexed =
+        collect_call_sites_by_callee(module, &callers, |callee| candidates.contains_key(&callee));
+    let mut callsites = FxHashMap::<FuncRef, Vec<Vec<Option<Immediate>>>>::default();
+    for (callee, sites) in indexed {
+        let candidate = &candidates[&callee];
+        let entry = callsites.entry(callee).or_default();
+        for (caller, insts) in sites {
+            module.func_store.view(caller, |function| {
+                for inst in insts {
+                    let Some(call) = function.dfg.cast_call(inst) else {
                         continue;
                     };
                     let actuals = candidate
@@ -133,12 +168,11 @@ fn collect_callsites(
                                 .and_then(|&arg| function.dfg.value_imm(arg))
                         })
                         .collect();
-                    callsites.entry(callee).or_default().push(actuals);
+                    entry.push(actuals);
                 }
-            }
-        });
+            });
+        }
     }
-
     callsites
 }
 

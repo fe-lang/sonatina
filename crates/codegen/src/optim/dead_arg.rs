@@ -1,7 +1,7 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use sonatina_ir::{
-    Function, InstId, Type, Value, ValueId,
+    Function, InstId, Signature, Type, Value, ValueId,
     inst::{control_flow, control_flow::BranchKind},
     module::{FuncRef, Module},
 };
@@ -42,10 +42,26 @@ pub struct DeadArgElimStats {
 }
 
 #[derive(Clone)]
-struct FuncPlan {
+pub(crate) struct FuncPlan {
     keep_args: Vec<bool>,
     new_arg_tys: SmallVec<[Type; 8]>,
     new_ret_tys: SmallVec<[Type; 2]>,
+}
+
+impl FuncPlan {
+    pub(crate) fn from_sig(sig: &Signature, keep_args: Vec<bool>) -> Self {
+        let new_arg_tys = sig
+            .args()
+            .iter()
+            .zip(keep_args.iter())
+            .filter_map(|(&ty, &keep)| keep.then_some(ty))
+            .collect();
+        Self {
+            keep_args,
+            new_arg_tys,
+            new_ret_tys: SmallVec::from_slice(sig.ret_tys()),
+        }
+    }
 }
 
 impl SignatureRewritePlan for FuncPlan {
@@ -372,26 +388,13 @@ fn collect_plans(
         if mask.iter().all(|live| *live) {
             continue;
         }
-        let new_arg_tys = sig
-            .args()
-            .iter()
-            .zip(mask.iter())
-            .filter_map(|(&ty, &keep)| keep.then_some(ty))
-            .collect();
-        plans.insert(
-            func_ref,
-            FuncPlan {
-                keep_args: mask.clone(),
-                new_arg_tys,
-                new_ret_tys: SmallVec::from_slice(sig.ret_tys()),
-            },
-        );
+        plans.insert(func_ref, FuncPlan::from_sig(&sig, mask.clone()));
     }
     plans
 }
 
 /// Rewrites `function`'s arguments by `plan` and returns the removed ones.
-fn rewrite_function(function: &mut Function, plan: &FuncPlan) -> Vec<ValueId> {
+pub(crate) fn rewrite_function(function: &mut Function, plan: &FuncPlan) -> Vec<ValueId> {
     let old_args = function.arg_values.clone();
     let old_arg_tys: Vec<_> = old_args
         .iter()
@@ -412,36 +415,43 @@ fn rewrite_function(function: &mut Function, plan: &FuncPlan) -> Vec<ValueId> {
     removed
 }
 
+pub(crate) fn rewrite_call(function: &mut Function, inst: InstId, plan: &FuncPlan) -> bool {
+    let Some(call) = function.dfg.cast_call(inst).cloned() else {
+        return false;
+    };
+    let new_args = call
+        .args()
+        .iter()
+        .zip(plan.keep_args.iter())
+        .filter_map(|(&arg, &keep)| keep.then_some(arg))
+        .collect();
+    function.dfg.replace_inst_preserving_results(
+        inst,
+        Box::new(control_flow::Call::new(
+            function
+                .inst_set()
+                .has_call()
+                .expect("target ISA must support `call`"),
+            *call.callee(),
+            new_args,
+        )),
+    );
+    true
+}
+
 fn rewrite_calls(function: &mut Function, plans: &FxHashMap<FuncRef, FuncPlan>) -> usize {
     let mut rewritten = 0;
     let blocks: Vec<_> = function.layout.iter_block().collect();
     for block in blocks {
         let insts: Vec<_> = function.layout.iter_inst(block).collect();
         for inst in insts {
-            let Some(call) = function.dfg.cast_call(inst).cloned() else {
+            let Some(callee) = function.dfg.cast_call(inst).map(|call| *call.callee()) else {
                 continue;
             };
-            let Some(plan) = plans.get(call.callee()) else {
+            let Some(plan) = plans.get(&callee) else {
                 continue;
             };
-            let new_args = call
-                .args()
-                .iter()
-                .zip(plan.keep_args.iter())
-                .filter_map(|(&arg, &keep)| keep.then_some(arg))
-                .collect();
-            function.dfg.replace_inst_preserving_results(
-                inst,
-                Box::new(control_flow::Call::new(
-                    function
-                        .inst_set()
-                        .has_call()
-                        .expect("target ISA must support `call`"),
-                    *call.callee(),
-                    new_args,
-                )),
-            );
-            rewritten += 1;
+            rewritten += usize::from(rewrite_call(function, inst, plan));
         }
     }
     rewritten

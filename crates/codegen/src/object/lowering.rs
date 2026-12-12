@@ -144,11 +144,18 @@ pub struct MachineStep {
 }
 
 /// A step of a machine pass. A pass of one step has a step of its own kind;
-/// `Sccp` runs `CfgCleanup`, `SccpPrune`, `SccpFold`, `CfgCleanup`, `Adce`
-/// rounds, `CfgCleanup` and `CfgCleanup`, `Gvn` runs `GvnPrune` and
-/// `GvnRewrite`, and `Adce` runs `Adce` rounds and `CfgCleanup`. A pass of
-/// `ScalarCanonicalize` or `KnownBitsSimplify` runs rounds of its step. A step
-/// of rounds is one round, the same round of each function it lists.
+/// `ConstCallArgs` runs one step per specialized private callee, listing that
+/// callee (with `StepFacts::const_args`) and every caller whose calls to it
+/// changed (with empty facts): in the step input every call to the callee
+/// passes each listed immediate at its index (except a call inside the callee
+/// passing the parameter itself), and in the output the callee has those
+/// parameters removed with their uses replaced and every call to it has those
+/// arguments removed. `Sccp` runs `CfgCleanup`, `SccpPrune`, `SccpFold`,
+/// `CfgCleanup`, `Adce` rounds, `CfgCleanup` and `CfgCleanup`, `Gvn` runs
+/// `GvnPrune` and `GvnRewrite`, and `Adce` runs `Adce` rounds and `CfgCleanup`.
+/// A pass of `ScalarCanonicalize` or `KnownBitsSimplify` runs rounds of its
+/// step. A step of rounds is one round, the same round of each function it
+/// lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepKind {
     ConstCallArgs,
@@ -179,8 +186,13 @@ pub struct FuncStep {
 /// is unknown, except as `demanded_bits` says.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StepFacts {
-    /// `(arg_index, immediate)` pairs proved uniform across all call sites of
-    /// this private callee in the section, for `StepKind::ConstCallArgs`.
+    /// For `StepKind::ConstCallArgs`: `(index, immediate)` for each parameter
+    /// removed from this callee, with `index` counted in the callee's parameter
+    /// list before the step. In the step input, every call to the callee passes
+    /// that immediate at that index, except a call inside the callee that
+    /// passes the parameter itself; in the output the callee has those
+    /// parameters removed and their uses replaced, and every call to it has
+    /// those arguments removed.
     pub const_args: Vec<(u32, Immediate)>,
     /// `(value, known_zero, known_one)`: the bits of the value known to be
     /// zero and known to be one, for `KnownBitsSimplify`, `SccpPrune`,

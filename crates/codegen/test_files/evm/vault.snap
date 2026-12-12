@@ -6,18 +6,18 @@ input_file: test_files/evm/vault.sntn
 evm.config: stack_reach=16 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false opt=2
 
 object: Contract
-  section runtime: 3364 bytes
-  total: 3364 bytes
+  section runtime: 3343 bytes
+  total: 3343 bytes
 
 object: Vault
-  section init: 737 bytes
-  section runtime: 594 bytes
-  total: 1331 bytes
+  section init: 732 bytes
+  section runtime: 589 bytes
+  total: 1321 bytes
 
 object: VaultUser
-  section init: 912 bytes
-  section runtime: 901 bytes
-  total: 1813 bytes
+  section init: 906 bytes
+  section runtime: 895 bytes
+  total: 1801 bytes
 
 functions:
   mem: global_dyn_base=0x120 arena_base=0xa0 scratch_peak_words=0 stable_chain_peak_words=4
@@ -75,7 +75,7 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
 
 evm:
-  case ok: calldata_len=0 success reason=Return gas_used=433061 gas_refunded=79600 logs=0 output=call len=0 tx_gas=21000 runtime_gas=412061
+  case ok: calldata_len=0 success reason=Return gas_used=430643 gas_refunded=79600 logs=0 output=call len=0 tx_gas=21000 runtime_gas=409643
 
 
 --------------- DEBUG ---------------

@@ -6,13 +6,13 @@ input_file: test_files/evm/coin.sntn
 evm.config: stack_reach=16 vcode=true bytecode_hex=false stackify_trace=true evm_trace=false emit_observability=false opt=2
 
 object: Coin
-  section init: 710 bytes
-  section runtime: 550 bytes
-  total: 1260 bytes
+  section init: 705 bytes
+  section runtime: 545 bytes
+  total: 1250 bytes
 
 object: Contract
-  section runtime: 1714 bytes
-  total: 1714 bytes
+  section runtime: 1709 bytes
+  total: 1709 bytes
 
 functions:
   mem: global_dyn_base=0xa0 arena_base=0xa0 scratch_peak_words=0 stable_chain_peak_words=0
@@ -56,7 +56,7 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
 
 evm:
-  case ok: calldata_len=0 success reason=Return gas_used=246325 gas_refunded=0 logs=0 output=call len=0 tx_gas=21000 runtime_gas=225325
+  case ok: calldata_len=0 success reason=Return gas_used=245248 gas_refunded=0 logs=0 output=call len=0 tx_gas=21000 runtime_gas=224248
 
 
 --------------- DEBUG ---------------
