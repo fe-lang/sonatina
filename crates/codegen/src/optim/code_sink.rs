@@ -1,7 +1,8 @@
 use sonatina_ir::{
     BlockId, ControlFlowGraph, Function, InstId, Value, ValueId,
-    inst::{downcast, evm},
+    inst::{control_flow, downcast, evm},
 };
+use sonatina_triple::Architecture;
 
 use crate::{bitset::BitSet, domtree::DomTree, loop_analysis::LoopTree};
 
@@ -32,6 +33,14 @@ impl CodeSink {
         domtree: &DomTree,
         lpt: &LoopTree,
     ) -> bool {
+        let initial_layout: Option<Vec<(BlockId, Vec<InstId>)>> =
+            (func.ctx().triple.architecture == Architecture::Evm).then(|| {
+                func.layout
+                    .iter_block()
+                    .map(|block| (block, func.layout.iter_inst(block).collect()))
+                    .collect()
+            });
+
         let facts = SinkFacts::compute(func, cfg);
         let mut worklist = SinkWorklist::new(func, &facts);
         let mut use_sites = Vec::new();
@@ -51,8 +60,160 @@ impl CodeSink {
             changed = true;
         }
 
+        if let Some(before_layout) = initial_layout {
+            let sunk_scrutinee = sink_switch_scrutinee_chains(func, domtree, &mut use_sites);
+            if changed || sunk_scrutinee {
+                let layout_changed = before_layout.iter().any(|(block, before_insts)| {
+                    !func
+                        .layout
+                        .iter_inst(*block)
+                        .eq(before_insts.iter().copied())
+                });
+                return layout_changed;
+            }
+        }
+
         changed
     }
+}
+
+/// Sinks single-operand pure chains feeding a switch / multi-way dispatch
+/// scrutinee directly before the block's terminator.
+///
+/// Keeping the scrutinee immediately adjacent to `br_table` (or the leading
+/// `br` of an `if-else-if` chain whose scrutinee is reused in successor
+/// compare blocks) avoids burying it under intervening loads or stores —
+/// eliminating `SWAP1` before jump-table dispatch — without disturbing
+/// symmetric 2-way diamonds or increasing peak stack pressure.
+fn sink_switch_scrutinee_chains(
+    func: &mut Function,
+    domtree: &DomTree,
+    use_sites: &mut Vec<UseSite>,
+) -> bool {
+    let mut changed = false;
+    let blocks: Vec<BlockId> = func.layout.iter_block().collect();
+
+    for block in blocks {
+        let Some(term) = func.layout.last_inst_of(block) else {
+            continue;
+        };
+        let (is_br_table, mut target_val) = match branch_condition_value(func, term) {
+            Some(pair) => pair,
+            None => continue,
+        };
+        if !is_br_table && !feeds_multi_block_scrutinee(func, block, target_val) {
+            continue;
+        }
+        let mut anchor = term;
+        let mut allow_cross_block_uses = true;
+
+        while let Value::Inst { inst: def, .. } = func.dfg.value(target_val) {
+            let def = *def;
+            if def == anchor
+                || !func.dfg.has_inst(def)
+                || !func.layout.is_inst_inserted(def)
+                || func.layout.inst_block(def) != block
+                || func.dfg.is_phi(def)
+                || !func.dfg.has_value_semantics(def)
+                || func.dfg.inst_results(def).len() != 1
+            {
+                break;
+            }
+
+            let Some(next_operand) = single_non_imm_operand(func, def) else {
+                break;
+            };
+
+            if !collect_use_sites(func, def, use_sites)
+                || insertion_anchor(func, block, use_sites) != Some(anchor)
+            {
+                break;
+            }
+
+            let has_cross_block_uses = use_sites.iter().any(|site| site.block != block);
+            if has_cross_block_uses && !allow_cross_block_uses {
+                break;
+            }
+            // Once we pass the switch scrutinee itself (which is consumed by
+            // the branch cascade / jump table), never sink an upstream value
+            // that stays live across the switch arms on top of arm operands.
+            if is_br_table || has_cross_block_uses {
+                allow_cross_block_uses = false;
+            }
+
+            if func.layout.next_inst_of(def) != Some(anchor) {
+                if !operands_available_at(func, domtree, def, block, anchor) {
+                    break;
+                }
+                func.layout.remove_inst(def);
+                func.layout.insert_inst_before(def, anchor);
+                changed = true;
+            }
+
+            anchor = def;
+            let Some(next_val) = next_operand else {
+                break;
+            };
+            target_val = next_val;
+        }
+    }
+
+    changed
+}
+
+fn branch_condition_value(func: &Function, term: InstId) -> Option<(bool, ValueId)> {
+    if let Some(br_table) = func.dfg.downcast::<&control_flow::BrTable>(term) {
+        return Some((true, *br_table.scrutinee()));
+    }
+    if let Some(br) = func.dfg.downcast::<&control_flow::Br>(term) {
+        return Some((false, *br.cond()));
+    }
+    None
+}
+
+/// Returns true when `cond` is a local single-operand instruction whose
+/// non-immediate input value is also used in another block (for example the
+/// leading compare of a multi-way switch / `if-else-if` cascade).
+fn feeds_multi_block_scrutinee(func: &Function, block: BlockId, cond: ValueId) -> bool {
+    let Value::Inst { inst: cmp_inst, .. } = func.dfg.value(cond) else {
+        return false;
+    };
+    if !func.dfg.has_inst(*cmp_inst)
+        || !func.layout.is_inst_inserted(*cmp_inst)
+        || func.layout.inst_block(*cmp_inst) != block
+    {
+        return false;
+    }
+    let Some(Some(scrutinee)) = single_non_imm_operand(func, *cmp_inst) else {
+        return false;
+    };
+    func.dfg.users(scrutinee).any(|&user| {
+        func.dfg.has_inst(user)
+            && func.layout.is_inst_inserted(user)
+            && func.layout.inst_block(user) != block
+    })
+}
+
+/// Returns `Some(None)` if `inst` has zero non-immediate operands,
+/// `Some(Some(v))` if it has a single unique non-immediate operand `v`,
+/// or `None` if it has two or more distinct non-immediate operands.
+fn single_non_imm_operand(func: &Function, inst: InstId) -> Option<Option<ValueId>> {
+    let mut found: Option<ValueId> = None;
+    let mut too_many = false;
+    func.dfg.inst(inst).for_each_value(&mut |value| {
+        if matches!(
+            func.dfg.value(value),
+            Value::Immediate { .. } | Value::Zero { .. } | Value::Global { .. }
+        ) {
+            return;
+        }
+        match found {
+            None => found = Some(value),
+            Some(prev) if prev == value => {}
+            Some(_) => too_many = true,
+        }
+    });
+    (!too_many).then_some(found)
 }
 
 #[derive(Debug, Default)]
@@ -377,4 +538,141 @@ fn inst_strictly_precedes(func: &Function, before: InstId, after: InstId) -> boo
     }
 
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use sonatina_ir::ControlFlowGraph;
+    use sonatina_parser::parse_module;
+
+    use crate::{domtree::DomTree, loop_analysis::LoopTree};
+
+    use super::CodeSink;
+
+    fn run_code_sink(src: &str) -> String {
+        let parsed = parse_module(src).expect("module parses");
+        let func_ref = parsed.module.funcs()[0];
+        let mut dumped = String::new();
+        parsed.module.func_store.modify(func_ref, |func| {
+            let mut cfg = ControlFlowGraph::new();
+            cfg.compute(func);
+            let mut dom = DomTree::new();
+            dom.compute(&cfg);
+            let mut lpt = LoopTree::new();
+            lpt.compute(&cfg, &dom);
+            CodeSink::new().run(func, &cfg, &dom, &lpt);
+            dumped = sonatina_ir::ir_writer::FuncWriter::new(func_ref, func).dump_string();
+        });
+        dumped
+    }
+
+    #[test]
+    fn sinks_switch_scrutinee_chain_without_moving_live_out_base() {
+        let out = run_code_sink(
+            r#"
+target = "evm-ethereum-osaka"
+
+func public %f(v0.i256, v1.i256) -> i256 {
+block0:
+    v2.i256 = evm_byte 1.i256 v0;
+    v3.i256 = shr 4.i256 v2;
+    v4.i256 = evm_calldata_load v1;
+    br_table v3 block2 (0.i256 block1);
+
+block1:
+    v5.i256 = add v4 v2;
+    return v5;
+
+block2:
+    return v4;
+}
+"#,
+        );
+        let byte_pos = out.find("evm_byte").expect("evm_byte present");
+        let load_pos = out.find("evm_calldata_load").expect("load present");
+        let shr_pos = out.find("shr 4.i256").expect("shr present");
+        let br_pos = out.find("br_table").expect("br_table present");
+        assert!(
+            byte_pos < load_pos && load_pos < shr_pos && shr_pos < br_pos,
+            "expected scrutinee `shr` to sink after load while live-out `evm_byte` stays before load:\n{out}"
+        );
+    }
+
+    #[test]
+    fn does_not_sink_single_block_diamond_condition() {
+        let out = run_code_sink(
+            r#"
+target = "evm-ethereum-osaka"
+
+func public %f(v0.i256, v1.i256) -> i256 {
+block0:
+    v2.i256 = and v0 1.i256;
+    v3.i256 = evm_calldata_load v1;
+    v4.i1 = is_zero v2;
+    br v4 block1 block2;
+
+block1:
+    return v3;
+
+block2:
+    v5.i256 = add v3 1.i256;
+    return v5;
+}
+"#,
+        );
+        let and_pos = out.find("and v0 1.i256").expect("and present");
+        let load_pos = out.find("evm_calldata_load").expect("load present");
+        assert!(
+            and_pos < load_pos,
+            "expected single-block diamond condition `and` to remain before load:\n{out}"
+        );
+    }
+
+    #[test]
+    fn code_sink_is_idempotent_with_shared_const_calldata_load() {
+        let parsed = parse_module(
+            r#"
+target = "evm-ethereum-osaka"
+
+func public %f(v0.i256) -> i256 {
+block0:
+    v1.i256 = evm_calldata_load 0.i256;
+    v2.i256 = shr 4.i256 v0;
+    v3.i1 = is_zero v2;
+    br v3 block1 block2;
+
+block1:
+    return v1;
+
+block2:
+    v4.i1 = eq v2 1.i256;
+    br v4 block3 block4;
+
+block3:
+    v5.i256 = add v1 1.i256;
+    return v5;
+
+block4:
+    return v1;
+}
+"#,
+        )
+        .expect("module parses");
+        let func_ref = parsed.module.funcs()[0];
+        parsed.module.func_store.modify(func_ref, |func| {
+            let mut cfg = ControlFlowGraph::new();
+            cfg.compute(func);
+            let mut dom = DomTree::new();
+            dom.compute(&cfg);
+            let mut lpt = LoopTree::new();
+            lpt.compute(&cfg, &dom);
+
+            let _ = CodeSink::new().run(func, &cfg, &dom, &lpt);
+            let second_changed = CodeSink::new().run(func, &cfg, &dom, &lpt);
+            assert!(
+                !second_changed,
+                "second CodeSink::run on stabilized block must report changed=false"
+            );
+        });
+    }
 }

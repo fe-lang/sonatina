@@ -38,15 +38,15 @@ func private %__Bench_runtime() {
         evm_revert 0.i256 0.i256;
 
     block23:
-        v50.i256 = evm_calldata_load 0.i256;
-        v52.i256 = shr 224.i256 v50;
-        v53.i32 = trunc v52 i32;
         v58.objref<@__fe_obj_SolDecoder_3> = obj.alloc @__fe_obj_SolDecoder_3;
         v61.objref<@__fe_obj_Cursor_2> = obj.proj v58 0.i256;
         v62.objref<i256> = obj.proj v61 0.i256;
         obj.store v62 0.i256;
         v66.objref<i256> = obj.proj v61 1.i256;
         obj.store v66 4.i256;
+        v50.i256 = evm_calldata_load 0.i256;
+        v52.i256 = shr 224.i256 v50;
+        v53.i32 = trunc v52 i32;
         br_table v53 block1 (-1309334074.i32 block2) (411796916.i32 block5) (1013569368.i32 block8) (-1719167629.i32 block11) (-2054055722.i32 block14) (1153984330.i32 block17);
 
     block1:

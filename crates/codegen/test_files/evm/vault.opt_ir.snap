@@ -430,9 +430,9 @@ func private %__Vault_runtime() {
         evm_revert 0.i256 0.i256;
 
     block16:
+        v3.i256 = call %runtime_decoder__Evm_hef0af3106e109414_Sol_hfd482bb803ad8c5f__e4e3f8d20b3805a2;
         v31.i256 = evm_calldata_load 0.i256;
         v33.i256 = shr 224.i256 v31;
-        v3.i256 = call %runtime_decoder__Evm_hef0af3106e109414_Sol_hfd482bb803ad8c5f__e4e3f8d20b3805a2;
         v10.i1 = eq v33 1.i256;
         br v10 block2 block8;
 
@@ -608,9 +608,9 @@ func private %__VaultUser_runtime() {
         evm_revert 0.i256 0.i256;
 
     block10:
+        v2.i256 = call %runtime_decoder__Evm_hef0af3106e109414_Sol_hfd482bb803ad8c5f__e4e3f8d20b3805a2;
         v23.i256 = evm_calldata_load 0.i256;
         v25.i256 = shr 224.i256 v23;
-        v2.i256 = call %runtime_decoder__Evm_hef0af3106e109414_Sol_hfd482bb803ad8c5f__e4e3f8d20b3805a2;
         v6.i1 = eq v25 16.i256;
         br v6 block2 block5;
 

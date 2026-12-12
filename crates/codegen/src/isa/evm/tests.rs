@@ -5206,16 +5206,16 @@ block3:
     evm_return 0.i256 64.i256;
 }
 
-func public %main(v0.i1) {
+func public %main(v0.i1, v1.i1) {
 block0:
     br v0 block1 block2;
 
 block1:
-    call %a 1.i1;
+    call %a v1;
     return;
 
 block2:
-    call %b 1.i1;
+    call %b v1;
     return;
 }
 "#,
@@ -5714,6 +5714,666 @@ block0:
     assert!(
         !addrs[&read_word].contains(arg),
         "pointer difference `p - p` (= 0) must not count as an allocation address"
+    );
+}
+
+#[test]
+fn uniform_const_call_arg_propagates_alloca_and_respects_boundaries() {
+    let parsed = parse_module(
+        r#"
+target = "evm-ethereum-osaka"
+
+func private %fold_buf(v0.*i256, v1.i256) -> i256 {
+block0:
+    v2.i256 = ptr_to_int v0 i256;
+    v3.i256 = add v2 32.i256;
+    mstore v3 v1 i256;
+    v4.i256 = evm_keccak256 v2 64.i256;
+    return v4;
+}
+
+func private %varying_buf(v0.*i256, v1.i256) -> i256 {
+block0:
+    v2.i256 = ptr_to_int v0 i256;
+    v3.i256 = add v2 32.i256;
+    mstore v3 v1 i256;
+    v4.i256 = evm_keccak256 v2 64.i256;
+    return v4;
+}
+
+func private %direct_load(v0.*i256) -> i256 {
+block0:
+    v1.i256 = mload v0 i256;
+    return v1;
+}
+
+func private %addr_taken(v0.*i256) -> i256 {
+block0:
+    v1.i256 = ptr_to_int v0 i256;
+    v2.i256 = add v1 16.i256;
+    v3.i256 = evm_mload v2;
+    return v3;
+}
+
+func private %self_rec(v0.*i256, v1.i256) -> i256 {
+block0:
+    v2.i1 = is_zero v1;
+    br v2 block1 block2;
+
+block1:
+    v3.i256 = ptr_to_int v0 i256;
+    v4.i256 = add v3 40.i256;
+    v7.i256 = evm_mload v4;
+    v8.i256 = add v3 8.i256;
+    v9.i256 = evm_mload v8;
+    v10.i256 = add v7 v9;
+    return v10;
+
+block2:
+    v5.i256 = sub v1 1.i256;
+    v6.i256 = call %self_rec v0 v5;
+    return v6;
+}
+
+func public %entry(v0.i256) -> i256 {
+block0:
+    v1.*[i256; 2] = alloca [i256; 2];
+    v2.*[i256; 2] = alloca [i256; 2];
+    v3.*i256 = bitcast v1 *i256;
+    v4.*i256 = bitcast v2 *i256;
+    v5.i256 = call %fold_buf v3 v0;
+    v6.i256 = call %fold_buf v3 v5;
+    v7.i256 = call %varying_buf v3 v6;
+    v8.i256 = call %varying_buf v4 v7;
+    v9.i256 = call %direct_load v3;
+    v10.i256 = call %addr_taken v3;
+    v11.i256 = sym_addr %addr_taken;
+    v12.i256 = call %self_rec v3 v0;
+    v13.i256 = add v8 v9;
+    v14.i256 = add v13 v10;
+    v15.i256 = add v14 v11;
+    v16.i256 = add v15 v12;
+    return v16;
+}
+"#,
+    )
+    .expect("module parses");
+
+    let backend = osaka_backend().with_late_cleanup_profile(LateCleanupProfile::Speed);
+    let entry = find_func(&parsed.module, "entry");
+    let fold_buf = find_func(&parsed.module, "fold_buf");
+    let varying_buf = find_func(&parsed.module, "varying_buf");
+    let direct_load = find_func(&parsed.module, "direct_load");
+    let addr_taken = find_func(&parsed.module, "addr_taken");
+    let self_rec = find_func(&parsed.module, "self_rec");
+
+    let prepared = backend
+        .prepare_section(work_module_with_entry(&parsed.module, &[entry], entry))
+        .expect("prepare should succeed");
+
+    let dump = |func| {
+        prepared
+            .module()
+            .func_store
+            .view(func, |f| FuncWriter::new(func, f).dump_string())
+    };
+
+    let fold_ir = dump(fold_buf);
+    assert!(
+        !fold_ir.contains("add v0") && !fold_ir.contains("evm_keccak256 v0"),
+        "uniform static alloca arg in %fold_buf should fold `add base 32` and `keccak256` base:\n{fold_ir}"
+    );
+    assert!(
+        fold_ir.contains(".i256 64.i256"),
+        "expected constant base in %fold_buf keccak:\n{fold_ir}"
+    );
+
+    let varying_ir = dump(varying_buf);
+    assert!(
+        varying_ir.contains("add v0 32.i256"),
+        "varying call-site args in %varying_buf must not be specialized:\n{varying_ir}"
+    );
+
+    let direct_ir = dump(direct_load);
+    assert!(
+        direct_ir.contains("evm_mload v0"),
+        "single-use non-folding %direct_load must keep stack arg instead of POP+PUSH:\n{direct_ir}"
+    );
+
+    let addr_taken_ir = dump(addr_taken);
+    assert!(
+        addr_taken_ir.contains("add v0 16.i256"),
+        "address-taken %addr_taken must not be specialized:\n{addr_taken_ir}"
+    );
+
+    let self_rec_ir = dump(self_rec);
+    assert!(
+        !self_rec_ir.contains("add v0"),
+        "self-recursive %self_rec passing its own param through should fold `add base 40`:\n{self_rec_ir}"
+    );
+}
+
+#[test]
+fn uniform_const_call_arg_skips_masked_pointer_feeding_dynamic_copy() {
+    let parsed = parse_module(
+        r#"
+target = "evm-ethereum-osaka"
+
+func inline(never) private %copy_aligned(v0.*i8, v1.i256) {
+block0:
+    v2.i256 = ptr_to_int v0 i256;
+    v3.i256 = and v2 -32.i256;
+    evm_calldata_copy v3 0.i256 v1;
+    evm_return v3 v1;
+}
+
+func public %entry() {
+block0:
+    v0.*[i256; 4] = alloca [i256; 4];
+    v1.*i8 = bitcast v0 *i8;
+    v2.i256 = evm_calldata_size;
+    call %copy_aligned v1 v2;
+    evm_stop;
+}
+"#,
+    )
+    .expect("module parses");
+
+    let backend = osaka_backend().with_late_cleanup_profile(LateCleanupProfile::Speed);
+    let entry = find_func(&parsed.module, "entry");
+    let copy_aligned = find_func(&parsed.module, "copy_aligned");
+    let prepared = backend
+        .prepare_section(work_module_with_entry(
+            &parsed.module,
+            &[entry, copy_aligned],
+            entry,
+        ))
+        .expect("prepare succeeds");
+    let dumped = prepared.module().func_store.view(copy_aligned, |f| {
+        FuncWriter::new(copy_aligned, f).dump_string()
+    });
+    assert!(
+        dumped.contains("and v0"),
+        "masked pointer arg feeding dynamic-length copy must not be substituted with a literal:\n{dumped}"
+    );
+}
+
+#[test]
+fn uniform_const_call_arg_skips_control_dependent_dynamic_copy_phi() {
+    let parsed = parse_module(
+        r#"
+target = "evm-ethereum-osaka"
+
+func inline(never) private %copy_selected(v0.i1, v1.i256) {
+block0:
+    v2.*[i256; 4] = alloca [i256; 4];
+    v3.*[i256; 4] = alloca [i256; 4];
+    br v0 block1 block2;
+
+block1:
+    v4.i256 = ptr_to_int v2 i256;
+    evm_sstore 0.i256 1.i256;
+    jump block3;
+
+block2:
+    v5.i256 = ptr_to_int v3 i256;
+    evm_sstore 1.i256 2.i256;
+    jump block3;
+
+block3:
+    v6.i256 = phi (v4 block1) (v5 block2);
+    evm_calldata_copy v6 0.i256 v1;
+    evm_return v6 v1;
+}
+
+func public %entry() {
+block0:
+    v0.i256 = evm_calldata_size;
+    call %copy_selected 1.i1 v0;
+    evm_stop;
+}
+"#,
+    )
+    .expect("module parses");
+
+    let backend = osaka_backend().with_late_cleanup_profile(LateCleanupProfile::Speed);
+    let entry = find_func(&parsed.module, "entry");
+    let copy_selected = find_func(&parsed.module, "copy_selected");
+    let prepared = backend
+        .prepare_section(work_module_with_entry(
+            &parsed.module,
+            &[entry, copy_selected],
+            entry,
+        ))
+        .expect("prepare succeeds");
+    let dumped = prepared.module().func_store.view(copy_selected, |f| {
+        FuncWriter::new(copy_selected, f).dump_string()
+    });
+    assert!(
+        dumped.contains("br v0"),
+        "control-dependent branch feeding dynamic-length copy phi must not fold condition arg:\n{dumped}"
+    );
+}
+
+#[test]
+fn uniform_const_call_arg_skips_nonfolding_dividend_one() {
+    let parsed = parse_module(
+        r#"
+target = "evm-ethereum-osaka"
+
+func inline(never) private %recip(v0.i256, v1.i256) -> i256 {
+block0:
+    v2.i256 = evm_udiv v0 v1;
+    return v2;
+}
+
+func public %entry() -> i256 {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = call %recip 1.i256 v0;
+    return v1;
+}
+"#,
+    )
+    .expect("module parses");
+
+    let backend = osaka_backend().with_late_cleanup_profile(LateCleanupProfile::Speed);
+    let entry = find_func(&parsed.module, "entry");
+    let recip = find_func(&parsed.module, "recip");
+    let prepared = backend
+        .prepare_section(work_module_with_entry(
+            &parsed.module,
+            &[entry, recip],
+            entry,
+        ))
+        .expect("prepare succeeds");
+    let dumped = prepared
+        .module()
+        .func_store
+        .view(recip, |f| FuncWriter::new(recip, f).dump_string());
+    assert!(
+        dumped.contains("evm_udiv v0 v1"),
+        "dividend `1` does not fold `evm_udiv`, so arg must not be specialized:\n{dumped}"
+    );
+}
+
+#[test]
+fn uniform_const_call_arg_skips_expensive_unary_rematerialization() {
+    let parsed = parse_module(
+        r#"
+target = "evm-ethereum-osaka"
+
+func inline(never) private %invert(v0.i256) -> i256 {
+block0:
+    v1.i256 = not v0;
+    return v1;
+}
+
+func public %entry() -> i256 {
+block0:
+    v0.i256 = call %invert 1.i256;
+    return v0;
+}
+"#,
+    )
+    .expect("module parses");
+
+    let backend = osaka_backend().with_late_cleanup_profile(LateCleanupProfile::Speed);
+    let entry = find_func(&parsed.module, "entry");
+    let invert = find_func(&parsed.module, "invert");
+    let prepared = backend
+        .prepare_section(work_module_with_entry(
+            &parsed.module,
+            &[entry, invert],
+            entry,
+        ))
+        .expect("prepare succeeds");
+    let dumped = prepared
+        .module()
+        .func_store
+        .view(invert, |f| FuncWriter::new(invert, f).dump_string());
+    assert!(
+        dumped.contains("not v0"),
+        "folding `not 1` to `-2` requires POP + PUSH1 1 + NOT and must not be specialized:\n{dumped}"
+    );
+}
+
+#[test]
+fn uniform_const_call_arg_skips_expensive_binary_rematerialization_and_two_zero_stores() {
+    let parsed = parse_module(
+        r#"
+target = "evm-ethereum-osaka"
+
+func inline(never) private %shift_high(v0.i256) -> i256 {
+block0:
+    v1.i256 = shl 192.i256 v0;
+    return v1;
+}
+
+func inline(never) private %store_two(v0.i256) {
+block0:
+    evm_sstore 1.i256 v0;
+    evm_sstore 2.i256 v0;
+    return;
+}
+
+func public %entry() -> i256 {
+block0:
+    v0.i256 = call %shift_high 1.i256;
+    call %store_two 0.i256;
+    return v0;
+}
+"#,
+    )
+    .expect("module parses");
+
+    let backend = osaka_backend().with_late_cleanup_profile(LateCleanupProfile::Speed);
+    let entry = find_func(&parsed.module, "entry");
+    let shift_high = find_func(&parsed.module, "shift_high");
+    let store_two = find_func(&parsed.module, "store_two");
+    let prepared = backend
+        .prepare_section(work_module_with_entry(
+            &parsed.module,
+            &[entry, shift_high, store_two],
+            entry,
+        ))
+        .expect("prepare succeeds");
+    let shift_dumped = prepared
+        .module()
+        .func_store
+        .view(shift_high, |f| FuncWriter::new(shift_high, f).dump_string());
+    assert!(
+        shift_dumped.contains("shl 192.i256 v0"),
+        "folding `shl 192 1` rematerializes via PUSH1 1; PUSH1 192; SHL and must not be specialized:\n{shift_dumped}"
+    );
+    let store_dumped = prepared
+        .module()
+        .func_store
+        .view(store_two, |f| FuncWriter::new(store_two, f).dump_string());
+    assert!(
+        store_dumped.contains("evm_sstore 1.i256 v0")
+            && store_dumped.contains("evm_sstore 2.i256 v0"),
+        "two non-folding zero uses cost POP + 2*PUSH0 (6 gas) vs DUP1 (3 gas) and must not be specialized:\n{store_dumped}"
+    );
+}
+
+#[test]
+fn uniform_const_call_arg_respects_switch_arm_exclusivity_runs_policy_and_length_folds() {
+    let parsed = parse_module(
+        r#"
+target = "evm-ethereum-osaka"
+
+func inline(never) private %switch_store(v0.i256, v1.i256) {
+block0:
+    br_table v0 block7 (0.i256 block1) (1.i256 block2) (2.i256 block3) (3.i256 block4) (4.i256 block5) (5.i256 block6);
+block1:
+    evm_sstore 1.i256 v1;
+    return;
+block2:
+    evm_sstore 2.i256 v1;
+    return;
+block3:
+    evm_sstore 3.i256 v1;
+    return;
+block4:
+    evm_sstore 4.i256 v1;
+    return;
+block5:
+    evm_sstore 5.i256 v1;
+    return;
+block6:
+    evm_sstore 6.i256 v1;
+    return;
+block7:
+    return;
+}
+
+func inline(never) private %add_wide(v0.i256) -> i256 {
+block0:
+    v1.i256 = add v0 1.i256;
+    return v1;
+}
+
+func inline(never) private %return_scaled_len(v0.i256, v1.i256) {
+block0:
+    v2.*[i256; 4] = alloca [i256; 4];
+    v3.i256 = ptr_to_int v2 i256;
+    evm_calldata_copy v3 0.i256 v1;
+    v4.i256 = mul v0 v1;
+    evm_return v3 v4;
+}
+
+func public %entry() -> i256 {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = evm_calldata_size;
+    v3.i1 = is_zero v0;
+    br v3 block1 block2;
+block1:
+    call %return_scaled_len 1.i256 v1;
+    unreachable;
+block2:
+    call %switch_store v0 0.i256;
+    v2.i256 = call %add_wide 1234605616436508552.i256;
+    return v2;
+}
+"#,
+    )
+    .expect("module parses");
+
+    let backend = osaka_backend()
+        .with_late_cleanup_profile(LateCleanupProfile::Speed)
+        .with_cost_policy(super::EvmCostPolicy::for_runs(1));
+    let entry = find_func(&parsed.module, "entry");
+    let switch_store = find_func(&parsed.module, "switch_store");
+    let add_wide = find_func(&parsed.module, "add_wide");
+    let return_scaled_len = find_func(&parsed.module, "return_scaled_len");
+    let prepared = backend
+        .prepare_section(work_module_with_entry(
+            &parsed.module,
+            &[entry, switch_store, add_wide, return_scaled_len],
+            entry,
+        ))
+        .expect("prepare succeeds");
+
+    let switch_dumped = prepared.module().func_store.view(switch_store, |f| {
+        FuncWriter::new(switch_store, f).dump_string()
+    });
+    assert!(
+        switch_dumped.contains("evm_sstore 1.i256 v1"),
+        "mutually exclusive switch-arm zero stores must not credit cross-arm DUP savings:\n{switch_dumped}"
+    );
+
+    let add_dumped = prepared
+        .module()
+        .func_store
+        .view(add_wide, |f| FuncWriter::new(add_wide, f).dump_string());
+    assert!(
+        add_dumped.contains("add v0 1.i256"),
+        "finite runs=1 policy must reject +7 bytes for 1 gas saved:\n{add_dumped}"
+    );
+
+    let ret_dumped = prepared.module().func_store.view(return_scaled_len, |f| {
+        FuncWriter::new(return_scaled_len, f).dump_string()
+    });
+    assert!(
+        ret_dumped.contains("mul v0 v1"),
+        "dynamic-length terminal payload length fold must be skipped:\n{ret_dumped}"
+    );
+}
+
+#[test]
+fn uniform_const_call_arg_accounts_for_multi_use_folded_result_rematerialization() {
+    let parsed = parse_module(
+        r#"
+target = "evm-ethereum-osaka"
+
+func inline(never) private %store_minus_one(v0.i256) {
+block0:
+    v1.i256 = add v0 -1.i256;
+    evm_sstore 1.i256 v1;
+    evm_sstore 2.i256 v1;
+    return;
+}
+
+func public %entry() {
+block0:
+    call %store_minus_one 0.i256;
+    evm_stop;
+}
+"#,
+    )
+    .expect("module parses");
+
+    let backend = osaka_backend().with_late_cleanup_profile(LateCleanupProfile::Speed);
+    let entry = find_func(&parsed.module, "entry");
+    let store_minus_one = find_func(&parsed.module, "store_minus_one");
+    let prepared = backend
+        .prepare_section(work_module_with_entry(
+            &parsed.module,
+            &[entry, store_minus_one],
+            entry,
+        ))
+        .expect("prepare succeeds");
+    let dumped = prepared.module().func_store.view(store_minus_one, |f| {
+        FuncWriter::new(store_minus_one, f).dump_string()
+    });
+    assert!(
+        dumped.contains("add v0 -1.i256"),
+        "multi-use folded `-1` rematerializes as 2*(PUSH0; NOT) + POP (12 gas) vs PUSH0; NOT; ADD; DUP1 (11 gas):\n{dumped}"
+    );
+}
+
+#[test]
+fn uniform_const_call_arg_measures_against_earlier_bindings_and_preserves_alloc_backed_payloads() {
+    let parsed = parse_module(
+        r#"
+target = "evm-ethereum-osaka"
+
+func inline(never) private %mul_and_store(v0.i256, v1.i256) {
+block0:
+    v2.i256 = mul v0 v1;
+    evm_sstore 40.i256 v2;
+    evm_sstore 41.i256 v1;
+    return;
+}
+
+func inline(never) private %maybe_store(v0.i1) {
+block0:
+    br v0 block1 block2;
+block1:
+    evm_sstore 99.i256 1.i256;
+    jump block2;
+block2:
+    return;
+}
+
+func public %entry() {
+block0:
+    v0.*[i256; 4] = alloca [i256; 4];
+    v1.i256 = ptr_to_int v0 i256;
+    v2.i256 = evm_calldata_size;
+    call %mul_and_store 0.i256 7.i256;
+    evm_calldata_copy v1 0.i256 v2;
+    call %maybe_store 0.i1;
+    evm_return v1 v2;
+}
+"#,
+    )
+    .expect("module parses");
+
+    let backend = osaka_backend()
+        .with_late_cleanup_profile(LateCleanupProfile::Speed)
+        .with_stackify_reach_depth(2);
+    let entry = find_func(&parsed.module, "entry");
+    let mul_and_store = find_func(&parsed.module, "mul_and_store");
+    let maybe_store = find_func(&parsed.module, "maybe_store");
+    let prepared = backend
+        .prepare_section(work_module_with_entry(
+            &parsed.module,
+            &[entry, mul_and_store, maybe_store],
+            entry,
+        ))
+        .expect("allocation-backed copy/return stays valid after dead intervening call removal");
+
+    let dumped = prepared.module().func_store.view(mul_and_store, |f| {
+        FuncWriter::new(mul_and_store, f).dump_string()
+    });
+    assert!(
+        dumped.contains("evm_sstore 41.i256 v1"),
+        "second arg `7` must not be specialized once `a = 0` already eliminates `mul a b`:\n{dumped}"
+    );
+}
+
+#[test]
+fn uniform_const_call_arg_does_not_sum_folding_gains_across_switch_arms() {
+    let parsed = parse_module(
+        r#"
+target = "evm-ethereum-osaka"
+
+func inline(never) private %switch_is_zero(v0.i256, v1.i256) {
+block0:
+    br_table v0 block7 (0.i256 block1) (1.i256 block2) (2.i256 block3) (3.i256 block4) (4.i256 block5) (5.i256 block6);
+block1:
+    v10.i1 = is_zero v1;
+    v11.i256 = zext v10 i256;
+    evm_sstore 1.i256 v11;
+    return;
+block2:
+    v20.i1 = is_zero v1;
+    v21.i256 = zext v20 i256;
+    evm_sstore 2.i256 v21;
+    return;
+block3:
+    v30.i1 = is_zero v1;
+    v31.i256 = zext v30 i256;
+    evm_sstore 3.i256 v31;
+    return;
+block4:
+    v40.i1 = is_zero v1;
+    v41.i256 = zext v40 i256;
+    evm_sstore 4.i256 v41;
+    return;
+block5:
+    v50.i1 = is_zero v1;
+    v51.i256 = zext v50 i256;
+    evm_sstore 5.i256 v51;
+    return;
+block6:
+    v60.i1 = is_zero v1;
+    v61.i256 = zext v60 i256;
+    evm_sstore 6.i256 v61;
+    return;
+block7:
+    return;
+}
+
+func public %entry() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    call %switch_is_zero v0 1.i256;
+    evm_stop;
+}
+"#,
+    )
+    .expect("module parses");
+
+    let backend = osaka_backend().with_late_cleanup_profile(LateCleanupProfile::Speed);
+    let entry = find_func(&parsed.module, "entry");
+    let switch_is_zero = find_func(&parsed.module, "switch_is_zero");
+    let prepared = backend
+        .prepare_section(work_module_with_entry(
+            &parsed.module,
+            &[entry, switch_is_zero],
+            entry,
+        ))
+        .expect("prepare succeeds");
+    let dumped = prepared.module().func_store.view(switch_is_zero, |f| {
+        FuncWriter::new(switch_is_zero, f).dump_string()
+    });
+    assert!(
+        dumped.contains("is_zero v1"),
+        "six mutually exclusive 1-gas `is_zero` folds only save 1 gas at runtime vs 2-gas POP:\n{dumped}"
     );
 }
 

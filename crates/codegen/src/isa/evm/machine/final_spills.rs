@@ -1284,6 +1284,7 @@ pub(crate) fn validate_terminal_payload_spills(
     function: &Function,
     alloc: &StackifyAlloc,
     mem_plan: &MachineFuncPlan,
+    alloc_backed_writes: &FxHashSet<InstId>,
 ) -> Result<(), String> {
     for block in function.layout.iter_block() {
         let Some(terminal) = function.layout.last_inst_of(block) else {
@@ -1292,6 +1293,9 @@ pub(crate) fn validate_terminal_payload_spills(
         // The value the terminal still needs, and the bytes written before it.
         let (value, what, start, end) =
             if let Some(payload) = dynamic_terminal_payload(function, terminal) {
+                if alloc_backed_writes.contains(&payload.write) {
+                    continue;
+                }
                 (payload.len, "length", payload.start, None)
             } else if let Some(word) = revert_word_payload(function, terminal) {
                 (word, "word", 0, Some(WORD_BYTES))

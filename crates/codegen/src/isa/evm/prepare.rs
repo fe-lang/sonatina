@@ -57,7 +57,7 @@ use super::{
         },
         lazy_frame::{FrameSummary, compute_frame_summary, compute_machine_frame_roots},
         lower::lower_section_to_machine,
-        pipeline::run_machine_opt_pipeline_with_policy,
+        pipeline::run_machine_opt_pipeline_with_policy_and_const_arg_excluded,
         placement::{
             EvmMemoryPlacementPlan, MallocPlacement, MemoryPlacementSection,
             compute_semantic_memory_placement,
@@ -955,6 +955,20 @@ fn prepare_machine_section_after_pipeline(
         backend,
         &allocation_addrs,
     )?;
+    let mut const_arg_excluded: FxHashSet<FuncRef> = FxHashSet::default();
+    const_arg_excluded.insert(work.entry());
+    const_arg_excluded.extend(work.includes().iter().copied());
+    for &func in &funcs {
+        source_module.func_store.view(func, |function| {
+            for block in function.layout.iter_block() {
+                for inst in function.layout.iter_inst(block) {
+                    if let Some(target) = fixed_slots::func_address_taken(function, inst) {
+                        const_arg_excluded.insert(target);
+                    }
+                }
+            }
+        });
+    }
     let mut fixed_slot_effects = FxHashSet::default();
     let mut backend_spills = BackendSpillPlan::default();
     let mut last_convergence_error = None;
@@ -1002,7 +1016,7 @@ fn prepare_machine_section_after_pipeline(
                 })
                 .collect()
         });
-        run_machine_opt_pipeline_with_policy(
+        run_machine_opt_pipeline_with_policy_and_const_arg_excluded(
             machine.work.module(),
             &funcs,
             backend.late_cleanup_profile,
@@ -1010,6 +1024,7 @@ fn prepare_machine_section_after_pipeline(
             backend.immediate_materialization_mode,
             backend.cost_policy,
             backend.stackify_reach_depth,
+            Some(&const_arg_excluded),
             recorder.as_mut(),
         )?;
         machine.source_to_machine.retain_live(machine.work.module());
@@ -1386,8 +1401,39 @@ fn prepare_machine_section_after_pipeline(
             validate_committed_final_spill_section(&section_plan, &function_plans)?;
             for &func in &funcs {
                 let plan = expect_func_entry(&function_plans, func, "function plan");
+                let map = expect_func_entry(&machine.source_to_machine.funcs, func, "source map");
+                let func_alloc_addrs =
+                    expect_func_entry(&allocation_addrs, func, "allocation addresses");
+                let alloc_backed_writes: FxHashSet<InstId> =
+                    source_module.func_store.view(func, |source_func| {
+                        source_func
+                            .layout
+                            .iter_all_insts()
+                            .filter_map(|source_inst| {
+                                let is_alloc_backed =
+                                    source_func.dfg.effects(source_inst).accesses.iter().any(
+                                        |access| {
+                                            access.space == MEMORY
+                                                && access.kind == AccessKind::Write
+                                                && matches!(
+                                                    access.loc,
+                                                    AccessLoc::LinearRange { addr, .. }
+                                                        if func_alloc_addrs.contains(addr)
+                                                )
+                                        },
+                                    );
+                                is_alloc_backed.then(|| map.insts[source_inst]).flatten()
+                            })
+                            .collect()
+                    });
                 machine.work.module().func_store.view(func, |function| {
-                    validate_terminal_payload_spills(func, function, &plan.alloc, &plan.mem_plan)
+                    validate_terminal_payload_spills(
+                        func,
+                        function,
+                        &plan.alloc,
+                        &plan.mem_plan,
+                        &alloc_backed_writes,
+                    )
                 })?;
             }
             let mut globals: Vec<_> = membership.globals.iter().copied().collect();
