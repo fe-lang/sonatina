@@ -3,7 +3,9 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use sonatina_ir::{BlockId, inst::data::SymbolRef, module::FuncRef};
 
-use crate::machinst::vcode::{Label, SectionCodeUnitId, VCode, VCodeFixup, VCodeInst};
+use crate::machinst::vcode::{
+    JumpTableFixup, Label, SectionCodeUnitId, VCode, VCodeFixup, VCodeInst,
+};
 
 use super::{
     LateCleanupProfile, is_plain_inst, is_push_opcode, opcode::OpCode,
@@ -23,6 +25,7 @@ pub(crate) enum FixupKey {
     Function(FuncRef),
     SectionCodeUnit(SectionCodeUnitId),
     Sym(crate::machinst::vcode::SymFixupKind, SymbolRef),
+    JumpTable(Vec<FixupKey>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -86,27 +89,46 @@ pub(super) fn run_late_block_merge(
         return false;
     }
 
-    let mut changed = run_exact_block_dedup(vcode, block_order, entry_block);
+    let mut merger = LateBlockMerge::new(vcode, block_order);
+    let mut changed = merger.run_exact_block_dedup(vcode, block_order, entry_block);
+    changed |= merger.run_fallthrough_suffix_merge(vcode, block_order, profile);
     if profile == LateCleanupProfile::Size {
-        changed |= run_common_tail_merge(vcode, block_order, entry_block);
+        changed |= merger.run_common_tail_merge(vcode, block_order, entry_block);
     }
     changed
 }
 
-fn run_exact_block_dedup(
-    vcode: &mut VCode<OpCode>,
-    block_order: &mut Vec<BlockId>,
-    entry_block: BlockId,
-) -> bool {
-    LateBlockMerge::new(vcode, block_order).run_exact_block_dedup(vcode, block_order, entry_block)
+fn split_unconditional_block_jump<'a>(
+    vcode: &VCode<OpCode>,
+    insts: &'a [VCodeInst],
+    label_targets: &FxHashSet<VCodeInst>,
+) -> Option<(&'a [VCodeInst], BlockId)> {
+    if insts.len() < 2 {
+        return None;
+    }
+    let jump = insts[insts.len() - 1];
+    let push = insts[insts.len() - 2];
+    if !is_plain_inst(vcode, label_targets, jump)
+        || (vcode.insts[jump] as u8) != (OpCode::JUMP as u8)
+        || label_targets.contains(&push)
+        || !is_push_opcode(vcode.insts[push])
+    {
+        return None;
+    }
+    let Some((_, VCodeFixup::Label(label))) = vcode.fixups.get(push) else {
+        return None;
+    };
+    let Label::Block(target) = vcode.labels[*label] else {
+        return None;
+    };
+    Some((&insts[..insts.len() - 2], target))
 }
 
-fn run_common_tail_merge(
-    vcode: &mut VCode<OpCode>,
-    block_order: &mut Vec<BlockId>,
-    entry_block: BlockId,
-) -> bool {
-    LateBlockMerge::new(vcode, block_order).run_common_tail_merge(vcode, block_order, entry_block)
+fn clear_removed_inst_metadata(vcode: &mut VCode<OpCode>, removed: &[VCodeInst]) {
+    for &inst in removed {
+        vcode.fixups.remove(inst);
+        vcode.inst_imm_bytes.remove(inst);
+    }
 }
 
 fn compose(a: StackSummary, b: StackSummary) -> StackSummary {
@@ -365,17 +387,20 @@ pub(crate) fn may_fall_through(op: OpCode) -> bool {
 }
 
 pub(crate) fn inst_estimated_size(vcode: &VCode<OpCode>, inst: VCodeInst) -> usize {
-    1 + if vcode.fixups.get(inst).is_some() {
-        4
-    } else {
-        vcode
+    1 + match vcode.fixups.get(inst) {
+        Some((_, VCodeFixup::JumpTable(_))) => 32,
+        Some(_) => 4,
+        None => vcode
             .inst_imm_bytes
             .get(inst)
-            .map_or(0, |(_, bytes)| bytes.len())
+            .map_or(0, |(_, bytes)| bytes.len()),
     }
 }
 
 pub(crate) fn inst_key(vcode: &VCode<OpCode>, inst: VCodeInst) -> Option<InstKey> {
+    if (vcode.insts[inst] as u8) == (OpCode::PC as u8) {
+        return None;
+    }
     let fixup = match vcode.fixups.get(inst) {
         None => FixupKey::None,
         Some((_, VCodeFixup::Label(label))) => match vcode.labels[*label] {
@@ -385,6 +410,20 @@ pub(crate) fn inst_key(vcode: &VCode<OpCode>, inst: VCodeInst) -> Option<InstKey
             Label::SectionCodeUnit(unit) => FixupKey::SectionCodeUnit(unit),
         },
         Some((_, VCodeFixup::Sym(sym))) => FixupKey::Sym(sym.kind.clone(), sym.sym.clone()),
+        Some((_, VCodeFixup::JumpTable(JumpTableFixup::Abs16(labels)))) => {
+            let mut entries = Vec::with_capacity(labels.len());
+            for &label in labels.iter() {
+                let key = match vcode.labels[label] {
+                    Label::Insn(_) => return None,
+                    Label::Block(block) => FixupKey::Block(block),
+                    Label::Function(func) => FixupKey::Function(func),
+                    Label::SectionCodeUnit(unit) => FixupKey::SectionCodeUnit(unit),
+                };
+                entries.push(key);
+            }
+            FixupKey::JumpTable(entries)
+        }
+        Some((_, VCodeFixup::JumpTable(JumpTableFixup::Rel8 { .. }))) => return None,
     };
 
     Some(InstKey {
@@ -445,6 +484,16 @@ pub(crate) fn clone_inst(vcode: &mut VCode<OpCode>, inst: VCodeInst, block: Bloc
                 VCodeFixup::Label(cloned)
             }
             VCodeFixup::Sym(sym) => VCodeFixup::Sym(sym.clone()),
+            VCodeFixup::JumpTable(JumpTableFixup::Abs16(labels)) => {
+                let cloned = labels
+                    .iter()
+                    .map(|&label| vcode.labels.push(vcode.labels[label]))
+                    .collect();
+                VCodeFixup::JumpTable(JumpTableFixup::Abs16(cloned))
+            }
+            VCodeFixup::JumpTable(JumpTableFixup::Rel8 { .. }) => {
+                unreachable!("Rel8 jump tables are formed after late block merging")
+            }
         };
         vcode.fixups.insert((new_inst, cloned_fixup));
     }
@@ -763,6 +812,148 @@ impl LateBlockMerge {
             .position(|&block| block == unlock.tail_anchor)
             .expect("tail anchor must remain in block order");
         block_order.insert(anchor_idx + 1, moved);
+    }
+
+    fn run_fallthrough_suffix_merge(
+        &mut self,
+        vcode: &mut VCode<OpCode>,
+        block_order: &mut [BlockId],
+        profile: LateCleanupProfile,
+    ) -> bool {
+        // In Speed mode, cap consecutive fallthrough chains at 16 blocks (and
+        // require the final block in the chain to fall through to the join) so
+        // every merged block eliminates its 11-gas `PUSH; JUMP` and average
+        // fallthrough JUMPDEST cost (<= 7.5 gas) stays strictly below 11 gas.
+        const MAX_SPEED_CHAIN_LEN: usize = 16;
+
+        let mut changed = false;
+        let label_targets = referenced_insn_label_targets(vcode);
+
+        // Pass 1: always elide redundant unconditional jumps directly to the next block.
+        for idx in 0..block_order.len().saturating_sub(1) {
+            let a = block_order[idx];
+            let b = block_order[idx + 1];
+            let a_insts = block_insts(vcode, a);
+            if let Some((a_body, target_a)) =
+                split_unconditional_block_jump(vcode, &a_insts, &label_targets)
+                && target_a == b
+                && !a_body.is_empty()
+                && may_fall_through(vcode.insts[*a_body.last().unwrap()])
+            {
+                let removed = &a_insts[a_body.len()..];
+                replace_block_insts(vcode, a, a_body);
+                clear_removed_inst_metadata(vcode, removed);
+                changed = true;
+            }
+        }
+
+        // Pass 2: analyze suffix-match opportunities between adjacent blocks.
+        struct SuffixMatch {
+            cut: usize,
+            target: BlockId,
+            next_falls_through_to_target: bool,
+        }
+        let mut matches: Vec<Option<SuffixMatch>> =
+            Vec::with_capacity(block_order.len().saturating_sub(1));
+
+        for idx in 0..block_order.len().saturating_sub(1) {
+            let a = block_order[idx];
+            let b = block_order[idx + 1];
+            let a_insts = block_insts(vcode, a);
+            let Some((a_body, target_a)) =
+                split_unconditional_block_jump(vcode, &a_insts, &label_targets)
+            else {
+                matches.push(None);
+                continue;
+            };
+
+            let b_insts = block_insts(vcode, b);
+            let (b_body, target_b, next_falls_through_to_target) = if let Some((body, target)) =
+                split_unconditional_block_jump(vcode, &b_insts, &label_targets)
+            {
+                (body, target, false)
+            } else if idx + 2 < block_order.len()
+                && b_insts
+                    .last()
+                    .is_none_or(|&last| may_fall_through(vcode.insts[last]))
+            {
+                (b_insts.as_slice(), block_order[idx + 2], true)
+            } else {
+                matches.push(None);
+                continue;
+            };
+
+            if target_a != target_b || b_body.is_empty() || a_body.len() <= b_body.len() {
+                matches.push(None);
+                continue;
+            }
+
+            let cut = a_body.len() - b_body.len();
+            if !may_fall_through(vcode.insts[a_body[cut - 1]])
+                || a_insts[cut..]
+                    .iter()
+                    .any(|inst| label_targets.contains(inst))
+                || b_body.iter().any(|inst| label_targets.contains(inst))
+            {
+                matches.push(None);
+                continue;
+            }
+
+            let suffix_eq = a_body[cut..].iter().zip(b_body.iter()).all(|(&ai, &bi)| {
+                if (vcode.insts[ai] as u8) == (OpCode::JUMPDEST as u8)
+                    || (vcode.insts[bi] as u8) == (OpCode::JUMPDEST as u8)
+                {
+                    return false;
+                }
+                match (inst_key(vcode, ai), inst_key(vcode, bi)) {
+                    (Some(ka), Some(kb)) => ka == kb,
+                    _ => false,
+                }
+            });
+            matches.push(suffix_eq.then_some(SuffixMatch {
+                cut,
+                target: target_a,
+                next_falls_through_to_target,
+            }));
+        }
+
+        // Pass 3: walk backwards to apply only profitable suffix merges.
+        let mut chain_dist: Option<(BlockId, usize)> = None;
+        for idx in (0..matches.len()).rev() {
+            let Some(m) = &matches[idx] else {
+                chain_dist = None;
+                continue;
+            };
+            let dist = if m.next_falls_through_to_target {
+                Some(1)
+            } else if let Some((chain_target, prev_dist)) = chain_dist
+                && chain_target == m.target
+            {
+                Some(prev_dist + 1)
+            } else {
+                None
+            };
+
+            let allow = match profile {
+                LateCleanupProfile::Speed => dist.is_some_and(|d| d < MAX_SPEED_CHAIN_LEN),
+                LateCleanupProfile::Size => true,
+                LateCleanupProfile::Off => false,
+            };
+            if !allow {
+                chain_dist = None;
+                continue;
+            }
+
+            let a = block_order[idx];
+            let a_insts = block_insts(vcode, a);
+            let removed = &a_insts[m.cut..];
+            replace_block_insts(vcode, a, &a_insts[..m.cut]);
+            clear_removed_inst_metadata(vcode, removed);
+            changed = true;
+            chain_dist = dist.map(|d| (m.target, d));
+        }
+
+        changed
     }
 
     fn run_common_tail_merge(
@@ -1528,5 +1719,154 @@ mod tests {
                 fixup: FixupKey::None,
             })
         );
+    }
+
+    #[test]
+    fn fallthrough_suffix_merge_collapses_diamond_and_clears_fixups() {
+        let mut vcode = VCode::<OpCode>::default();
+        let entry = BlockId(0);
+        let arm0 = BlockId(1);
+        let arm1 = BlockId(2);
+        let merge = BlockId(3);
+
+        vcode.add_inst_to_block(OpCode::PUSH0, None, entry);
+        push_block(&mut vcode, entry, arm1);
+        vcode.add_inst_to_block(OpCode::JUMPI, None, entry);
+
+        vcode.add_inst_to_block(OpCode::SWAP1, None, arm0);
+        push_imm(&mut vcode, arm0, &[1]);
+        vcode.add_inst_to_block(OpCode::ADD, None, arm0);
+        let removed_push = push_block(&mut vcode, arm0, merge);
+        vcode.add_inst_to_block(OpCode::JUMP, None, arm0);
+
+        push_imm(&mut vcode, arm1, &[1]);
+        vcode.add_inst_to_block(OpCode::ADD, None, arm1);
+        vcode.add_inst_to_block(OpCode::STOP, None, merge);
+
+        let mut block_order = vec![entry, arm0, arm1, merge];
+        assert!(run_late_block_merge(
+            &mut vcode,
+            &mut block_order,
+            entry,
+            LateCleanupProfile::Speed
+        ));
+        assert_eq!(block_ops(&vcode, arm0), vec![OpCode::SWAP1 as u8]);
+        assert!(
+            vcode.fixups.get(removed_push).is_none(),
+            "stale block jump fixup must be removed"
+        );
+    }
+
+    #[test]
+    fn fallthrough_suffix_merge_skips_pc_opcode() {
+        let mut vcode = VCode::<OpCode>::default();
+        let a = BlockId(0);
+        let b = BlockId(1);
+        let merge = BlockId(2);
+
+        vcode.add_inst_to_block(OpCode::SWAP1, None, a);
+        vcode.add_inst_to_block(OpCode::PC, None, a);
+        push_block(&mut vcode, a, merge);
+        vcode.add_inst_to_block(OpCode::JUMP, None, a);
+
+        vcode.add_inst_to_block(OpCode::PC, None, b);
+        vcode.add_inst_to_block(OpCode::STOP, None, merge);
+
+        let mut block_order = vec![a, b, merge];
+        assert!(!run_late_block_merge(
+            &mut vcode,
+            &mut block_order,
+            a,
+            LateCleanupProfile::Speed
+        ));
+    }
+
+    #[test]
+    fn exact_dedup_merges_blocks_with_identical_jump_tables() {
+        let mut vcode = VCode::<OpCode>::default();
+        let entry = BlockId(0);
+        let b1 = BlockId(1);
+        let b2 = BlockId(2);
+        let t0 = BlockId(3);
+        let t1 = BlockId(4);
+
+        push_block(&mut vcode, entry, b1);
+        vcode.add_inst_to_block(OpCode::JUMPI, None, entry);
+        push_block(&mut vcode, entry, b2);
+        vcode.add_inst_to_block(OpCode::JUMP, None, entry);
+
+        for block in [b1, b2] {
+            let p = vcode.add_inst_to_block(OpCode::PUSH32, None, block);
+            vcode.inst_imm_bytes.insert((p, smallvec![0u8; 32]));
+            let l0 = vcode.labels.push(Label::Block(t0));
+            let l1 = vcode.labels.push(Label::Block(t1));
+            vcode.fixups.insert((
+                p,
+                VCodeFixup::JumpTable(JumpTableFixup::Abs16(smallvec![l0, l1])),
+            ));
+            vcode.add_inst_to_block(OpCode::JUMP, None, block);
+        }
+        vcode.add_inst_to_block(OpCode::STOP, None, t0);
+        vcode.add_inst_to_block(OpCode::STOP, None, t1);
+
+        let mut block_order = vec![entry, b1, b2, t0, t1];
+        assert!(run_late_block_merge(
+            &mut vcode,
+            &mut block_order,
+            entry,
+            LateCleanupProfile::Speed
+        ));
+        assert!(!block_order.contains(&b2));
+        // `b2` redirects to `b1`, and the trailing redundant jump to next block `b1` is elided.
+        assert_eq!(block_label_targets(&vcode, entry), vec![b1]);
+    }
+
+    #[test]
+    fn fallthrough_suffix_merge_skips_nonfallthrough_chain_in_speed_mode() {
+        let mut vcode = VCode::<OpCode>::default();
+        let entry = BlockId(0);
+        let arm0 = BlockId(1);
+        let arm1 = BlockId(2);
+        let unrelated = BlockId(3);
+        let merge = BlockId(4);
+
+        vcode.add_inst_to_block(OpCode::PUSH0, None, entry);
+        push_block(&mut vcode, entry, arm1);
+        vcode.add_inst_to_block(OpCode::JUMPI, None, entry);
+
+        // Both arm0 and arm1 jump explicitly to `merge` (not adjacent to arm1).
+        vcode.add_inst_to_block(OpCode::SWAP1, None, arm0);
+        push_imm(&mut vcode, arm0, &[1]);
+        vcode.add_inst_to_block(OpCode::ADD, None, arm0);
+        push_block(&mut vcode, arm0, merge);
+        vcode.add_inst_to_block(OpCode::JUMP, None, arm0);
+
+        push_imm(&mut vcode, arm1, &[1]);
+        vcode.add_inst_to_block(OpCode::ADD, None, arm1);
+        push_block(&mut vcode, arm1, merge);
+        vcode.add_inst_to_block(OpCode::JUMP, None, arm1);
+
+        push_imm(&mut vcode, unrelated, &[9]);
+        vcode.add_inst_to_block(OpCode::POP, None, unrelated);
+        vcode.add_inst_to_block(OpCode::STOP, None, unrelated);
+        vcode.add_inst_to_block(OpCode::STOP, None, merge);
+
+        let mut block_order = vec![entry, arm0, arm1, unrelated, merge];
+        assert!(
+            !run_late_block_merge(
+                &mut vcode,
+                &mut block_order,
+                entry,
+                LateCleanupProfile::Speed
+            ),
+            "Speed mode must not merge when successor keeps its own JUMP"
+        );
+        // Size mode still merges to save bytes.
+        assert!(run_late_block_merge(
+            &mut vcode,
+            &mut block_order,
+            entry,
+            LateCleanupProfile::Size
+        ));
     }
 }

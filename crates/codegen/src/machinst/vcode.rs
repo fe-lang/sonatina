@@ -54,9 +54,30 @@ pub struct SymFixup {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JumpTableFixup {
+    /// Packed 2-byte big-endian absolute target PCs (up to 16 entries in `PUSH32`).
+    Abs16(SmallVec<[LabelId; 16]>),
+    /// Packed 1-byte unsigned offsets relative to `pc_inst` (up to 32 entries in `PUSH32`).
+    Rel8 {
+        pc_inst: VCodeInst,
+        labels: SmallVec<[LabelId; 16]>,
+    },
+}
+
+impl JumpTableFixup {
+    pub fn labels(&self) -> &[LabelId] {
+        match self {
+            Self::Abs16(labels) | Self::Rel8 { labels, .. } => labels,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum VCodeFixup {
     Label(LabelId),
     Sym(SymFixup),
+    /// Packed jump-table targets stored in a `PUSH32` immediate.
+    JumpTable(JumpTableFixup),
 }
 
 pub struct VCode<Op> {
@@ -174,7 +195,23 @@ where
             writeln!(w, "  block{}:", block.0)?;
             for (idx, insn) in block_insts.iter().copied().enumerate() {
                 write!(w, "    {:?}", self.insts[insn])?;
-                if let Some((_, bytes)) = self.inst_imm_bytes.get(insn) {
+                if let Some((_, VCodeFixup::JumpTable(jt))) = self.fixups.get(insn) {
+                    write!(w, " [")?;
+                    for (j, &label) in jt.labels().iter().enumerate() {
+                        if j > 0 {
+                            write!(w, ", ")?;
+                        }
+                        match self.labels[label] {
+                            Label::Block(BlockId(n)) => write!(w, "block{n}")?,
+                            Label::Insn(_) => write!(w, "<insn>")?,
+                            Label::Function(func) => write!(w, "{func:?}")?,
+                            Label::SectionCodeUnit(unit) => {
+                                write!(w, "{}", section_code_unit_label_name(unit))?
+                            }
+                        }
+                    }
+                    write!(w, "]")?;
+                } else if let Some((_, bytes)) = self.inst_imm_bytes.get(insn) {
                     let mut be = [0; 32];
                     be[32 - bytes.len()..].copy_from_slice(bytes);
                     let imm = U256::from_big_endian(&be);

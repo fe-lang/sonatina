@@ -12,20 +12,29 @@ use sonatina_ir::{
 use super::{
     lower::{FixupUpdate, SectionCodeUnit},
     vcode::{
-        Label, LabelId, SectionCodeUnitId, SymFixup, VCode, VCodeFixup, VCodeInst,
+        JumpTableFixup, Label, LabelId, SectionCodeUnitId, SymFixup, VCode, VCodeFixup, VCodeInst,
         section_code_unit_label_name,
     },
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutError {
+    MissingBlockOffset(BlockId),
     MissingFunctionOffset(FuncRef),
     MissingSectionUnitOffset(SectionCodeUnitId),
+    JumpTableOffsetOverflow { offset: u32 },
 }
 
 impl std::fmt::Display for LayoutError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::MissingBlockOffset(block) => {
+                write!(
+                    f,
+                    "missing layout offset for block label target block{}",
+                    block.0
+                )
+            }
             Self::MissingFunctionOffset(func) => {
                 write!(
                     f,
@@ -36,6 +45,12 @@ impl std::fmt::Display for LayoutError {
                 write!(
                     f,
                     "missing layout offset for section helper label target {unit:?}"
+                )
+            }
+            Self::JumpTableOffsetOverflow { offset } => {
+                write!(
+                    f,
+                    "jump table target offset 0x{offset:x} exceeds 16-bit PC range"
                 )
             }
         }
@@ -143,6 +158,16 @@ impl<Op> ObjectLayout<Op> {
         }
         did_change |= update(&mut self._size, offset - self._offset);
         Ok(did_change)
+    }
+
+    pub fn validate_jump_tables(&self) -> Result<(), LayoutError> {
+        for layout in self.functions.values() {
+            layout.validate_jump_tables()?;
+        }
+        for unit in self.section_units.values() {
+            unit.layout.validate_jump_tables()?;
+        }
+        Ok(())
     }
 
     pub fn emit(
@@ -256,8 +281,13 @@ impl<Op> FuncLayout<Op> {
             .map(|(_, bytes)| bytes.len() as u32)
             .sum();
 
-        // Guess that each label is 2 bytes
-        let label_bytes = 2 * vcode.labels.len() as u32;
+        // Guess that each single-label fixup is 2 bytes; JumpTable fixups already
+        // account for their 32-byte payload in `inst_imm_bytes`.
+        let label_bytes = 2 * vcode
+            .fixups
+            .values()
+            .filter(|(_, fixup)| matches!(fixup, VCodeFixup::Label(_)))
+            .count() as u32;
 
         let size = offset - start + imm_bytes + label_bytes;
 
@@ -290,26 +320,67 @@ impl<Op> FuncLayout<Op> {
                 did_change |= update(self.insn_offsets.index_mut(*insn), offset);
                 offset += std::mem::size_of::<Op>() as u32;
 
-                if let Some((_, fixup)) = self.vcode.fixups.get(*insn)
-                    && let VCodeFixup::Label(label) = fixup
-                {
-                    let address = match self.vcode.labels[*label] {
-                        Label::Block(b) => self.block_offsets[b],
-                        Label::Function(f) => fn_offsets
-                            .get(f)
-                            .copied()
-                            .ok_or(LayoutError::MissingFunctionOffset(f))?,
-                        Label::SectionCodeUnit(unit) => section_unit_offsets
-                            .get(unit)
-                            .copied()
-                            .ok_or(LayoutError::MissingSectionUnitOffset(unit))?,
-                        Label::Insn(i) => self.insn_offsets[i],
-                    };
-                    did_change |= update(self.label_targets.index_mut(*label), address);
+                if let Some((_, fixup)) = self.vcode.fixups.get(*insn) {
+                    match fixup {
+                        VCodeFixup::Label(label) => {
+                            let address = self.resolve_label_offset(
+                                *label,
+                                fn_offsets,
+                                section_unit_offsets,
+                            )?;
+                            did_change |= update(self.label_targets.index_mut(*label), address);
 
-                    let label_bytes =
-                        update_opcode_with_label(&mut self.vcode.insts[*insn], address);
-                    offset += label_bytes.len() as u32;
+                            let label_bytes =
+                                update_opcode_with_label(&mut self.vcode.insts[*insn], address);
+                            offset += label_bytes.len() as u32;
+                        }
+                        VCodeFixup::JumpTable(jt) => {
+                            let mut table_bytes = SmallVec::<[u8; 8]>::with_capacity(32);
+                            match jt {
+                                JumpTableFixup::Abs16(labels) => {
+                                    for &label in labels.iter() {
+                                        let address = self.resolve_label_offset(
+                                            label,
+                                            fn_offsets,
+                                            section_unit_offsets,
+                                        )?;
+                                        did_change |=
+                                            update(self.label_targets.index_mut(label), address);
+                                        table_bytes
+                                            .extend_from_slice(&(address as u16).to_be_bytes());
+                                    }
+                                }
+                                JumpTableFixup::Rel8 { pc_inst, labels } => {
+                                    let pc = self.insn_offsets[*pc_inst];
+                                    for &label in labels.iter() {
+                                        let address = self.resolve_label_offset(
+                                            label,
+                                            fn_offsets,
+                                            section_unit_offsets,
+                                        )?;
+                                        did_change |=
+                                            update(self.label_targets.index_mut(label), address);
+                                        let delta = address.saturating_sub(pc);
+                                        table_bytes.push(delta as u8);
+                                    }
+                                }
+                            }
+                            while table_bytes.len() < 32 {
+                                table_bytes.push(0);
+                            }
+                            let (_, bytes) = self
+                                .vcode
+                                .inst_imm_bytes
+                                .get_mut(*insn)
+                                .expect("jump table fixup missing immediate bytes");
+                            if bytes.as_slice() != table_bytes.as_slice() {
+                                bytes.clear();
+                                bytes.extend_from_slice(&table_bytes);
+                                did_change = true;
+                            }
+                        }
+                        VCodeFixup::Sym(_) => {}
+                    }
                 }
 
                 if let Some((_, bytes)) = self.vcode.inst_imm_bytes.get_mut(*insn) {
@@ -320,6 +391,67 @@ impl<Op> FuncLayout<Op> {
         }
         did_change |= update(&mut self.size, offset - self.offset);
         Ok(did_change)
+    }
+
+    fn resolve_label_offset(
+        &self,
+        label: LabelId,
+        fn_offsets: &SecondaryMap<FuncRef, u32>,
+        section_unit_offsets: &SecondaryMap<SectionCodeUnitId, u32>,
+    ) -> Result<u32, LayoutError> {
+        match self.vcode.labels[label] {
+            Label::Block(b) => Ok(self.block_offsets[b]),
+            Label::Function(f) => fn_offsets
+                .get(f)
+                .copied()
+                .ok_or(LayoutError::MissingFunctionOffset(f)),
+            Label::SectionCodeUnit(unit) => section_unit_offsets
+                .get(unit)
+                .copied()
+                .ok_or(LayoutError::MissingSectionUnitOffset(unit)),
+            Label::Insn(i) => Ok(self.insn_offsets[i]),
+        }
+    }
+
+    fn validate_jump_tables(&self) -> Result<(), LayoutError> {
+        for &block in &self.block_order {
+            for insn in self.vcode.block_insns(block) {
+                let Some((_, VCodeFixup::JumpTable(jt))) = self.vcode.fixups.get(insn) else {
+                    continue;
+                };
+                for &label in jt.labels() {
+                    if let Label::Block(target) = self.vcode.labels[label]
+                        && !self.block_order.contains(&target)
+                    {
+                        return Err(LayoutError::MissingBlockOffset(target));
+                    }
+                }
+                match jt {
+                    JumpTableFixup::Abs16(labels) => {
+                        for &label in labels.iter() {
+                            let address = self.label_targets[label];
+                            if address > u16::MAX as u32 {
+                                return Err(LayoutError::JumpTableOffsetOverflow {
+                                    offset: address,
+                                });
+                            }
+                        }
+                    }
+                    JumpTableFixup::Rel8 { pc_inst, labels } => {
+                        let pc = self.insn_offsets[*pc_inst];
+                        for &label in labels.iter() {
+                            let address = self.label_targets[label];
+                            if address < pc || address - pc > u8::MAX as u32 {
+                                return Err(LayoutError::JumpTableOffsetOverflow {
+                                    offset: address,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn emit(
@@ -426,7 +558,9 @@ where
                     "{: >5}    {:?}",
                     self.insn_offsets[insn], self.vcode.insts[insn],
                 )?;
-                if let Some((_, bytes)) = self.vcode.inst_imm_bytes.get(insn) {
+                if let Some((_, VCodeFixup::JumpTable(jt))) = self.vcode.fixups.get(insn) {
+                    self.write_jump_table(w, jt.labels())?;
+                } else if let Some((_, bytes)) = self.vcode.inst_imm_bytes.get(insn) {
                     let mut be = [0; 32];
                     be[32 - bytes.len()..].copy_from_slice(bytes);
                     let imm = U256::from_big_endian(&be);
@@ -463,6 +597,28 @@ impl<Op> FuncLayout<Op>
 where
     Op: std::fmt::Debug,
 {
+    fn write_jump_table<W>(&self, w: &mut W, labels: &[LabelId]) -> io::Result<()>
+    where
+        W: io::Write,
+    {
+        write!(w, " [")?;
+        for (i, &label) in labels.iter().enumerate() {
+            if i > 0 {
+                write!(w, ", ")?;
+            }
+            write!(w, "{}", self.label_targets[label])?;
+            match self.vcode.labels[label] {
+                Label::Block(BlockId(n)) => write!(w, " (block{n})")?,
+                Label::Insn(_) => {}
+                Label::Function(func) => write!(w, " ({func:?})")?,
+                Label::SectionCodeUnit(unit) => {
+                    write!(w, " ({})", section_code_unit_label_name(unit))?
+                }
+            }
+        }
+        write!(w, "]")
+    }
+
     pub(crate) fn write_synthetic<W>(&self, w: &mut W, name: &str) -> io::Result<()>
     where
         W: io::Write,
@@ -478,7 +634,9 @@ where
                     "{: >5}    {:?}",
                     self.insn_offsets[insn], self.vcode.insts[insn],
                 )?;
-                if let Some((_, bytes)) = self.vcode.inst_imm_bytes.get(insn) {
+                if let Some((_, VCodeFixup::JumpTable(jt))) = self.vcode.fixups.get(insn) {
+                    self.write_jump_table(w, jt.labels())?;
+                } else if let Some((_, bytes)) = self.vcode.inst_imm_bytes.get(insn) {
                     let mut be = [0; 32];
                     be[32 - bytes.len()..].copy_from_slice(bytes);
                     let imm = U256::from_big_endian(&be);
@@ -632,5 +790,72 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn jump_table_abs16_and_rel8_layout_and_overflow_validation() {
+        let func = FuncRef::from_u32(0);
+        let b0 = BlockId(0);
+        let b1 = BlockId(1);
+        let b2 = BlockId(2);
+
+        // Rel8: PUSH32 + SWAP1 + BYTE + PC + ADD + JUMP (38 bytes); PC is at offset 35.
+        let mut vcode = VCode::<OpCode>::default();
+        let push_tbl = vcode.add_inst_to_block(OpCode::PUSH32, None, b0);
+        vcode.inst_imm_bytes.insert((push_tbl, smallvec![0u8; 32]));
+        vcode.add_inst_to_block(OpCode::SWAP1, None, b0);
+        vcode.add_inst_to_block(OpCode::BYTE, None, b0);
+        let pc_inst = vcode.add_inst_to_block(OpCode::PC, None, b0);
+        vcode.add_inst_to_block(OpCode::ADD, None, b0);
+        vcode.add_inst_to_block(OpCode::JUMP, None, b0);
+        let l1 = vcode.labels.push(Label::Block(b1));
+        let l2 = vcode.labels.push(Label::Block(b2));
+        vcode.fixups.insert((
+            push_tbl,
+            VCodeFixup::JumpTable(JumpTableFixup::Rel8 {
+                pc_inst,
+                labels: smallvec![l1, l2],
+            }),
+        ));
+        vcode.add_inst_to_block(OpCode::JUMPDEST, None, b1);
+        vcode.add_inst_to_block(OpCode::STOP, None, b1);
+        vcode.add_inst_to_block(OpCode::JUMPDEST, None, b2);
+        vcode.add_inst_to_block(OpCode::STOP, None, b2);
+
+        let mut layout = ObjectLayout::new(vec![(func, vcode, vec![b0, b1, b2])], Vec::new(), 0);
+        while layout
+            .resize(&mut |_, _| smallvec![], &mut |_, _| {}, 0)
+            .unwrap()
+        {}
+        layout.validate_jump_tables().expect("rel8 fits in u8");
+        let (_, bytes) = layout
+            .func_layout(func)
+            .unwrap()
+            .vcode()
+            .inst_imm_bytes
+            .get(push_tbl)
+            .unwrap();
+        assert_eq!(bytes[0], 3); // PC(35) -> b1(38)
+        assert_eq!(bytes[1], 5); // PC(35) -> b2(40)
+
+        // Abs16 overflow at start offset > u16::MAX fails post-convergence validation.
+        let mut ov = VCode::<OpCode>::default();
+        let pt = ov.add_inst_to_block(OpCode::PUSH32, None, b0);
+        ov.inst_imm_bytes.insert((pt, smallvec![0u8; 32]));
+        let lo = ov.labels.push(Label::Block(b1));
+        ov.fixups.insert((
+            pt,
+            VCodeFixup::JumpTable(JumpTableFixup::Abs16(smallvec![lo])),
+        ));
+        ov.add_inst_to_block(OpCode::STOP, None, b1);
+        let mut ov_layout = ObjectLayout::new(vec![(func, ov, vec![b0, b1])], Vec::new(), 0x1_0000);
+        while ov_layout
+            .resize(&mut |_, _| smallvec![], &mut |_, _| {}, 0x1_0000)
+            .unwrap()
+        {}
+        assert!(matches!(
+            ov_layout.validate_jump_tables(),
+            Err(LayoutError::JumpTableOffsetOverflow { .. })
+        ));
     }
 }

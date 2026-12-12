@@ -12,7 +12,11 @@
 use sonatina_ir::{Function, ValueId};
 use std::collections::BTreeMap;
 
-use crate::{bitset::BitSet, isa::evm::immediate_materialization_code_len, stackalloc::Actions};
+use crate::{
+    bitset::BitSet,
+    isa::evm::{ImmediateMaterializationMode, immediate_materialization_code_len_for_mode},
+    stackalloc::Actions,
+};
 
 use super::{
     builder::StackifyReachability,
@@ -96,6 +100,7 @@ pub(super) fn improve_reachability_before_operands(
     func: &Function,
     args: &[ValueId],
     reach: StackifyReachability,
+    imm_mode: ImmediateMaterializationMode,
     stack: &mut SymStack,
     uses: &UseTracker,
     actions: &mut Actions,
@@ -136,8 +141,15 @@ pub(super) fn improve_reachability_before_operands(
             if !func.dfg.value_is_imm(arg)
                 && stack.find_reachable_value(arg, reach.dup_max).is_none()
                 && let Some(pos) = stack.find_reachable_value(arg, AGGRESSIVE_REACHABILITY_DEPTH)
-                && let Some(victim) =
-                    choose_reachability_victim(func, stack, pos, &protected_args, reach, uses)
+                && let Some(victim) = choose_reachability_victim(
+                    func,
+                    stack,
+                    pos,
+                    &protected_args,
+                    reach,
+                    imm_mode,
+                    uses,
+                )
             {
                 stack.stable_delete_at_depth(victim + 1, actions);
                 deletions += 1;
@@ -158,6 +170,7 @@ fn choose_reachability_victim(
     above: usize,
     protected_args: &BitSet<ValueId>,
     reach: StackifyReachability,
+    imm_mode: ImmediateMaterializationMode,
     uses: &UseTracker,
 ) -> Option<usize> {
     let limit = stack.len_above_func_ret().min(reach.swap_max);
@@ -181,7 +194,7 @@ fn choose_reachability_victim(
         if let StackItem::Value(v) = item
             && !protected_args.contains(*v)
             && func.dfg.value_is_imm(*v)
-            && is_evictable_imm(func, *v)
+            && is_evictable_imm(func, *v, imm_mode)
         {
             return Some(i);
         }
@@ -209,10 +222,10 @@ fn choose_reachability_victim(
     None
 }
 
-fn is_evictable_imm(func: &Function, v: ValueId) -> bool {
+fn is_evictable_imm(func: &Function, v: ValueId, imm_mode: ImmediateMaterializationMode) -> bool {
     const MAX_MATERIALIZATION_BYTES: usize = 3; // PUSH2 or smaller.
     let Some(imm) = func.dfg.value_imm(v) else {
         return false;
     };
-    immediate_materialization_code_len(imm) <= MAX_MATERIALIZATION_BYTES
+    immediate_materialization_code_len_for_mode(imm, imm_mode) <= MAX_MATERIALIZATION_BYTES
 }

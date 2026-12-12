@@ -69,7 +69,7 @@ impl<'a, 'ctx: 'a> Planner<'a, 'ctx> {
             );
         }
 
-        let cost = SpillAwareCostModel::new(self.mem.spill_set());
+        let cost = SpillAwareCostModel::new(self.mem.spill_set(), self.ctx.imm_mode);
         let search_cfg = SearchCfg {
             dup_max: self.ctx.reach.dup_max,
             swap_max: self.ctx.reach.swap_max,
@@ -202,9 +202,12 @@ pub(super) struct SpillAwareCostModel<'a> {
 }
 
 impl<'a> SpillAwareCostModel<'a> {
-    pub(super) fn new(spilled: super::super::spill::SpillSet<'a>) -> Self {
+    pub(super) fn new(
+        spilled: super::super::spill::SpillSet<'a>,
+        imm_mode: crate::isa::evm::ImmediateMaterializationMode,
+    ) -> Self {
         Self {
-            base: EstimatedCostModel::default(),
+            base: EstimatedCostModel::with_imm_mode(imm_mode),
             spilled,
             // Approximate "new spill" overhead (store at def + reloads elsewhere).
             new_spill_penalty: Cost { gas: 15, bytes: 7 },

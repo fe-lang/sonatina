@@ -4,7 +4,7 @@ use cranelift_entity::SecondaryMap;
 use smallvec::SmallVec;
 use sonatina_ir::{BlockId, Function, InstId, ValueId, inst::control_flow::BranchKind};
 
-use crate::{bitset::BitSet, stackalloc::Actions};
+use crate::{bitset::BitSet, isa::evm::dense_jump_table, stackalloc::Actions};
 
 use super::{
     br_table::plan_br_table_compare_chain,
@@ -244,11 +244,13 @@ impl<'d, 'a, 'ctx, O: StackifyObserver> BlockPlanner<'d, 'a, 'ctx, O> {
     fn rescue_reachability(&mut self, inst: InstId, operands: &[ValueId]) {
         let func = self.driver.ctx().func;
         let reach = self.driver.ctx().reach;
+        let imm_mode = self.driver.ctx().imm_mode;
         self.driver.with_pre_actions(inst, |actions| {
             improve_reachability_before_operands(
                 func,
                 operands,
                 reach,
+                imm_mode,
                 &mut self.state.stack,
                 &self.state.uses,
                 actions,
@@ -314,6 +316,52 @@ impl<'d, 'a, 'ctx, O: StackifyObserver> BlockPlanner<'d, 'a, 'ctx, O> {
         table: Vec<(ValueId, BlockId)>,
         default: BlockId,
     ) {
+        if self.driver.ctx().use_jump_tables
+            && dense_jump_table(self.driver.ctx().func, inst).is_some()
+        {
+            self.driver.mark_jump_table(inst);
+            let after_cleanup_len = self.driver.pre_actions_len(inst);
+            let consume_last_use = self
+                .state
+                .uses
+                .last_uses_in(self.driver.ctx(), &[scrutinee]);
+            self.rescue_reachability(inst, &[scrutinee]);
+            self.driver.with_planner(
+                &mut self.state.stack,
+                &mut self.state.free_slots,
+                PlannerActionSink::Pre(inst),
+                |planner| {
+                    planner.prepare_operands(&[scrutinee], &consume_last_use, &BitSet::default());
+                },
+            );
+            {
+                let (observer, alloc) = self.driver.trace_actions();
+                observer.on_inst_actions(
+                    "pre",
+                    &alloc.pre_actions[inst][after_cleanup_len..],
+                    None,
+                );
+            }
+
+            let mut post_stack = self.state.stack.clone();
+            post_stack.pop_operand();
+
+            let mut seen = SmallVec::<[BlockId; 16]>::new();
+            for dest in table
+                .iter()
+                .map(|&(_, dest)| dest)
+                .chain(std::iter::once(default))
+            {
+                if !seen.contains(&dest) {
+                    seen.push(dest);
+                    self.driver
+                        .record_br_table_edge(&mut self.state, dest, &post_stack);
+                }
+            }
+            self.driver.observer().on_inst_br_table(inst);
+            return;
+        }
+
         self.rescue_reachability(inst, &[scrutinee]);
 
         let (case_stacks, default_stack) = plan_br_table_compare_chain(

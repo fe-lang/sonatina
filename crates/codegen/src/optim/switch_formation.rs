@@ -13,9 +13,9 @@
 //!
 //! A range test expands into a key per value, so a region whose keys
 //! outnumber its comparisons by more than [`MAX_KEYS_PER_TEST`] stays as it
-//! is. Native backends lower a `br_table` to jump tables and a search over
-//! them; the EVM backend has its own switch lowering, so this pass belongs in
-//! native pipelines.
+//! is. Native backends run [`SwitchFormation::run`] in their optimization
+//! pipelines; EVM speed optimization uses [`SwitchFormation::run_evm_dense`]
+//! to recover dense `0..16` switches that lower to packed `PUSH32` jump tables.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use sonatina_ir::{
@@ -27,7 +27,10 @@ use sonatina_ir::{
 };
 
 use super::branch_canonicalize::{compare_value, remove_dead_single_result_inst};
-use crate::cfg_edit::{CfgEditor, iter_phis_in_block};
+use crate::{
+    cfg_edit::{CfgEditor, iter_phis_in_block},
+    isa::evm::{MAX_DENSE_ENTRIES, known_u64_upper_bound, qualifies_for_dense_jump_table},
+};
 
 /// The fewest comparisons worth a table.
 const MIN_TESTS: usize = 3;
@@ -45,13 +48,24 @@ impl SwitchFormation {
     }
 
     pub fn run(&mut self, func: &mut Function) -> bool {
+        self.run_impl(func, false)
+    }
+
+    /// Form `br_table` switches from dense `0..16` unsigned comparison trees
+    /// (including `i256` machine IR) so EVM can lower them to a packed `PUSH32`
+    /// jump table.
+    pub fn run_evm_dense(&mut self, func: &mut Function) -> bool {
+        self.run_impl(func, true)
+    }
+
+    fn run_impl(&mut self, func: &mut Function, evm_dense: bool) -> bool {
         let mut editor = CfgEditor::new(func);
         let mut blocks: Vec<_> = editor.cfg().post_order().collect();
         blocks.reverse();
         let mut changed = false;
         for block in blocks {
-            changed |=
-                editor.func().layout.is_block_inserted(block) && form_switch(&mut editor, block);
+            changed |= editor.func().layout.is_block_inserted(block)
+                && form_switch(&mut editor, block, evm_dense);
         }
         changed
     }
@@ -66,37 +80,70 @@ struct Test {
     taken: Values,
     nz: BlockId,
     z: BlockId,
-    cond_inst: InstId,
+    cond_inst: Option<InstId>,
 }
 
-fn test_of(func: &Function, block: BlockId) -> Option<Test> {
+fn test_of(func: &Function, block: BlockId, allow_i256: bool) -> Option<Test> {
     let term = func.layout.last_inst_of(block)?;
     let br = func.dfg.downcast::<&Br>(term)?;
     let (nz, z) = (*br.nz_dest(), *br.z_dest());
-    let cond_inst = func.dfg.value_inst(*br.cond())?;
-    let (kind, value, constant) = match func.dfg.inst(cond_inst).kind() {
-        InstClassKind::Unary(UnaryInstKind::IsZero) => (
-            BinaryInstKind::Eq,
-            func.dfg.inst(cond_inst).collect_values()[0],
-            0,
-        ),
-        _ => {
-            let (_, kind, lhs, rhs) = compare_value(func, *br.cond())?;
-            // `k < v` is `v > k`.
-            match (func.dfg.value_imm(lhs), func.dfg.value_imm(rhs)) {
-                (None, Some(k)) => (kind, lhs, k.as_i256().to_u256().low_u64()),
-                (Some(k), None) => (mirror(kind), rhs, k.as_i256().to_u256().low_u64()),
-                _ => return None,
-            }
+    let cond_val = *br.cond();
+    let parsed = if let Some(cond_inst) = func.dfg.value_inst(cond_val) {
+        match func.dfg.inst(cond_inst).kind() {
+            InstClassKind::Unary(UnaryInstKind::IsZero) => Some((
+                BinaryInstKind::Eq,
+                func.dfg.inst(cond_inst).collect_values()[0],
+                U256::zero(),
+                Some(cond_inst),
+            )),
+            _ => compare_value(func, cond_val).and_then(|(_, kind, lhs, rhs)| {
+                // `k < v` is `v > k`.
+                match (func.dfg.value_imm(lhs), func.dfg.value_imm(rhs)) {
+                    (None, Some(k)) => Some((kind, lhs, k.as_i256().to_u256(), Some(cond_inst))),
+                    (Some(k), None) => {
+                        Some((mirror(kind), rhs, k.as_i256().to_u256(), Some(cond_inst)))
+                    }
+                    _ => None,
+                }
+            }),
         }
+    } else {
+        None
     };
-    let bits = match func.dfg.value_ty(value) {
+
+    let (kind, value, constant_u256, cond_inst) = match parsed {
+        Some(p) => p,
+        None if allow_i256 && !func.dfg.value_is_imm(cond_val) => {
+            // `br v nz z` directly tests `v != 0` when `BranchCanonicalize` folded `eq v 0`.
+            (BinaryInstKind::Ne, cond_val, U256::zero(), None)
+        }
+        None => return None,
+    };
+
+    let ty = func.dfg.value_ty(value);
+    let bits = match ty {
         Type::I8 => 8,
         Type::I16 => 16,
         Type::I32 => 32,
         Type::I64 => 64,
+        Type::I256 if allow_i256 => {
+            if !matches!(
+                kind,
+                BinaryInstKind::Eq
+                    | BinaryInstKind::Ne
+                    | BinaryInstKind::Lt
+                    | BinaryInstKind::Gt
+                    | BinaryInstKind::Le
+                    | BinaryInstKind::Ge
+            ) || constant_u256 >= U256::from(u64::MAX)
+            {
+                return None;
+            }
+            64
+        }
         _ => return None,
     };
+    let constant = constant_u256.low_u64();
     Some(Test {
         value,
         bits,
@@ -111,20 +158,23 @@ fn test_of(func: &Function, block: BlockId) -> Option<Test> {
 /// its condition, which only the branch uses.
 fn is_bare(func: &Function, block: BlockId, test: &Test) -> bool {
     let term = func.layout.last_inst_of(block).expect("terminated block");
-    let cond_in_block = func.layout.inst_block(test.cond_inst) == block;
+    let cond_in_block = test
+        .cond_inst
+        .is_some_and(|ci| func.layout.inst_block(ci) == block);
     func.layout
         .iter_inst(block)
-        .all(|inst| inst == term || (cond_in_block && inst == test.cond_inst))
+        .all(|inst| inst == term || (cond_in_block && Some(inst) == test.cond_inst))
         && (!cond_in_block
-            || func
-                .dfg
-                .inst_result(test.cond_inst)
-                .is_some_and(|cond| func.dfg.users_num(cond) == 1))
+            || test.cond_inst.is_some_and(|ci| {
+                func.dfg
+                    .inst_result(ci)
+                    .is_some_and(|cond| func.dfg.users_num(cond) == 1)
+            }))
 }
 
-fn form_switch(editor: &mut CfgEditor<'_>, root: BlockId) -> bool {
+fn form_switch(editor: &mut CfgEditor<'_>, root: BlockId, evm_dense: bool) -> bool {
     let func = editor.func();
-    let Some(root_test) = test_of(func, root) else {
+    let Some(root_test) = test_of(func, root, evm_dense) else {
         return false;
     };
     let (value, bits) = (root_test.value, root_test.bits);
@@ -137,7 +187,7 @@ fn form_switch(editor: &mut CfgEditor<'_>, root: BlockId) -> bool {
         if block == root || region.contains_key(&block) {
             continue;
         }
-        if let Some(test) = test_of(func, block)
+        if let Some(test) = test_of(func, block, evm_dense)
             && test.value == value
             && is_bare(func, block, &test)
         {
@@ -203,8 +253,13 @@ fn form_switch(editor: &mut CfgEditor<'_>, root: BlockId) -> bool {
     // The values that reach each region block, and those each edge out of
     // the region carries.
     let max = u64::MAX >> (64 - bits);
+    let root_max = if evm_dense {
+        known_u64_upper_bound(func, value, 4).map_or(max, |ub| ub.min(max))
+    } else {
+        max
+    };
     let mut reach = FxHashMap::default();
-    reach.insert(root, Values::range(0, max));
+    reach.insert(root, Values::range(0, root_max));
     let mut exits: Vec<(BlockId, BlockId, Values)> = Vec::new();
     for &block in post_order.iter().rev() {
         let test = region.get(&block).unwrap_or(&root_test);
@@ -266,10 +321,30 @@ fn form_switch(editor: &mut CfgEditor<'_>, root: BlockId) -> bool {
     }
 
     let ty = func.dfg.value_ty(value);
+    if ty == Type::I256 && root_max == u64::MAX && !targets[default].2.contains(u64::MAX) {
+        return false;
+    }
+    if evm_dense {
+        let max_entries = MAX_DENSE_ENTRIES as u64;
+        let reachable_targets = targets
+            .iter()
+            .filter(|(_, _, values)| !values.is_empty())
+            .count();
+        if keys > max_entries as u128
+            || !qualifies_for_dense_jump_table(func, value, keys as usize, tests, reachable_targets)
+            || targets
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| *idx != default)
+                .any(|(_, (_, _, values))| values.iter().any(|k| k >= max_entries))
+        {
+            return false;
+        }
+    }
     let conds: Vec<_> = region
         .values()
         .chain([&root_test])
-        .map(|test| test.cond_inst)
+        .filter_map(|test| test.cond_inst)
         .collect();
     let in_region = |block: BlockId| block == root || region.contains_key(&block);
     let dests: FxHashSet<_> = targets.iter().map(|(dest, _, _)| *dest).collect();
@@ -476,6 +551,10 @@ impl Values {
         self.0.is_empty()
     }
 
+    fn contains(&self, value: u64) -> bool {
+        self.0.iter().any(|&(lo, hi)| value >= lo && value <= hi)
+    }
+
     fn len(&self) -> u128 {
         self.0.iter().map(|&(lo, hi)| u128::from(hi - lo) + 1).sum()
     }
@@ -546,5 +625,121 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn evm_dense_forms_i256_bare_zero_switch_and_rejects_range_expansion() {
+        use super::SwitchFormation;
+        use crate::isa::evm::test_util::osaka_triple;
+        use sonatina_ir::{
+            Immediate, Linkage, Signature, Type,
+            builder::ModuleBuilder,
+            func_cursor::InstInserter,
+            inst::{
+                cmp::{Eq, Lt},
+                control_flow::{Br, BrTable, Return},
+                logic::And,
+            },
+            isa::{Isa, evm::EvmMachine},
+            module::ModuleCtx,
+        };
+
+        // 1) Bounded i256 chain with bare `br masked nz z` (case 0) + eq 1..4 -> forms BrTable.
+        let mb = ModuleBuilder::new(ModuleCtx::new(&EvmMachine::new(osaka_triple())));
+        let f = mb
+            .declare_function(Signature::new(
+                "dense",
+                Linkage::Public,
+                &[Type::I256],
+                &[Type::I256],
+            ))
+            .unwrap();
+        let mut fb = mb.func_builder::<InstInserter>(f);
+        let is = EvmMachine::new(osaka_triple()).inst_set();
+        let entry = fb.append_block();
+        let checks: Vec<_> = (0..4).map(|_| fb.append_block()).collect();
+        let arms: Vec<_> = (0..6).map(|_| fb.append_block()).collect();
+
+        fb.switch_to_block(entry);
+        let arg = fb.args()[0];
+        let c5 = fb.make_imm_value(Immediate::from(5u32));
+        let masked = fb.insert_inst(And::new(is, arg, c5), Type::I256);
+        fb.insert_inst_no_result(Br::new(is, masked, checks[0], arms[0]));
+
+        for idx in 0..4 {
+            fb.switch_to_block(checks[idx]);
+            let k = fb.make_imm_value(Immediate::from((idx + 1) as u32));
+            let cmp = fb.insert_inst(Eq::new(is, masked, k), Type::I256);
+            let next = if idx + 1 < 4 {
+                checks[idx + 1]
+            } else {
+                arms[5]
+            };
+            fb.insert_inst_no_result(Br::new(is, cmp, arms[idx + 1], next));
+        }
+        for (i, &arm) in arms.iter().enumerate() {
+            fb.switch_to_block(arm);
+            let val = fb.make_imm_value(Immediate::from((i * 10) as u32));
+            fb.insert_inst_no_result(Return::new_single(is, val));
+        }
+        fb.seal_all();
+        fb.finish();
+
+        let module = mb.build();
+        let changed = module
+            .func_store
+            .modify(f, |func| SwitchFormation::new().run_evm_dense(func));
+        assert!(changed);
+        module.func_store.view(f, |func| {
+            let term = func.layout.last_inst_of(entry).unwrap();
+            assert!(func.dfg.downcast::<&BrTable>(term).is_some());
+        });
+
+        // 2) 3-test range tree `v<8 ? (v<4?A:B) : (v<12?C:D)` expands to 12 keys
+        //    but only replaces 3 tests / 4 targets -> must NOT form a switch.
+        let mb2 = ModuleBuilder::new(ModuleCtx::new(&EvmMachine::new(osaka_triple())));
+        let f2 = mb2
+            .declare_function(Signature::new(
+                "range",
+                Linkage::Public,
+                &[Type::I256],
+                &[Type::I256],
+            ))
+            .unwrap();
+        let mut fb2 = mb2.func_builder::<InstInserter>(f2);
+        let root = fb2.append_block();
+        let lo = fb2.append_block();
+        let hi = fb2.append_block();
+        let leaves: Vec<_> = (0..4).map(|_| fb2.append_block()).collect();
+
+        fb2.switch_to_block(root);
+        let v = fb2.args()[0];
+        let c8 = fb2.make_imm_value(Immediate::from(8u32));
+        let lt8 = fb2.insert_inst(Lt::new(is, v, c8), Type::I256);
+        fb2.insert_inst_no_result(Br::new(is, lt8, lo, hi));
+
+        fb2.switch_to_block(lo);
+        let c4 = fb2.make_imm_value(Immediate::from(4u32));
+        let lt4 = fb2.insert_inst(Lt::new(is, v, c4), Type::I256);
+        fb2.insert_inst_no_result(Br::new(is, lt4, leaves[0], leaves[1]));
+
+        fb2.switch_to_block(hi);
+        let c12 = fb2.make_imm_value(Immediate::from(12u32));
+        let lt12 = fb2.insert_inst(Lt::new(is, v, c12), Type::I256);
+        fb2.insert_inst_no_result(Br::new(is, lt12, leaves[2], leaves[3]));
+
+        for (i, &leaf) in leaves.iter().enumerate() {
+            fb2.switch_to_block(leaf);
+            let val = fb2.make_imm_value(Immediate::from(i as u32));
+            fb2.insert_inst_no_result(Return::new_single(is, val));
+        }
+        fb2.seal_all();
+        fb2.finish();
+
+        let module2 = mb2.build();
+        let changed2 = module2
+            .func_store
+            .modify(f2, |func| SwitchFormation::new().run_evm_dense(func));
+        assert!(!changed2);
     }
 }

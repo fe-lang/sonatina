@@ -6,11 +6,12 @@ use crate::{
     optim::{
         pipeline::{Pass, run_function_pass_round},
         steps::StepRecorder,
+        switch_formation::SwitchFormation,
     },
 };
 
 use super::{
-    super::{LateCleanupProfile, SwitchLoweringStrategy},
+    super::{ImmediateMaterializationMode, LateCleanupProfile, SwitchLoweringStrategy},
     branch::canonicalize_machine_branch_conditions,
     copy::coalesce_machine_copies,
     switch::lower_switches,
@@ -33,6 +34,7 @@ pub(crate) fn run_machine_opt_pipeline(
     funcs: &[FuncRef],
     profile: LateCleanupProfile,
     switch_strategy: SwitchLoweringStrategy,
+    imm_mode: ImmediateMaterializationMode,
     reach_depth: u8,
     mut recorder: Option<&mut StepRecorder>,
 ) -> Result<(), String> {
@@ -55,10 +57,15 @@ pub(crate) fn run_machine_opt_pipeline(
         SwitchLoweringStrategy::Linear => false,
         SwitchLoweringStrategy::Tree => true,
     };
+    let use_jump_tables =
+        switch_strategy == SwitchLoweringStrategy::Auto && profile == LateCleanupProfile::Speed;
     if use_tree {
         let kind = (MachinePassKind::LowerSwitches, StepKind::LowerSwitches);
         StepRecorder::run_pass(recorder.as_deref_mut(), module, funcs, kind, |function| {
-            lower_switches(function, reach_depth)
+            if use_jump_tables {
+                SwitchFormation::new().run_evm_dense(function);
+            }
+            lower_switches(function, reach_depth, use_jump_tables, imm_mode);
         });
     }
     if profile == LateCleanupProfile::Size {

@@ -331,6 +331,10 @@ impl<'a, 'ctx, O: StackifyObserver> FunctionPlanner<'a, 'ctx, O> {
         );
     }
 
+    pub(super) fn mark_jump_table(&mut self, inst: InstId) {
+        self.alloc.jump_table_insts.insert(inst);
+    }
+
     pub(super) fn record_br_table_edge(
         &mut self,
         state: &mut BlockSimState,

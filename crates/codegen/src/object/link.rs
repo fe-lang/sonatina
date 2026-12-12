@@ -325,6 +325,10 @@ pub(crate) fn link_section(
                 {}
             }
 
+            layout
+                .validate_jump_tables()
+                .map_err(|error| LinkSectionError::Link(error.to_string()))?;
+
             let bytes = {
                 let _span = debug_span!(
                     "sonatina.codegen.link_section.emit_section_bytes",
@@ -784,7 +788,10 @@ fn classify_unmapped_reason<Op>(
 ) -> UnmappedReason {
     if matches!(
         func_layout.vcode().fixups.get(insn),
-        Some((_, VCodeFixup::Label(_) | VCodeFixup::Sym(_)))
+        Some((
+            _,
+            VCodeFixup::Label(_) | VCodeFixup::Sym(_) | VCodeFixup::JumpTable(_)
+        ))
     ) {
         UnmappedReason::LabelOrFixupOnly
     } else if is_block_head {

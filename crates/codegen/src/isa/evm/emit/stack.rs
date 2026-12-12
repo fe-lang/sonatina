@@ -13,7 +13,8 @@ use crate::{
 
 use super::super::{
     DYN_SP_SLOT, DynSpInitKind, DynamicFrameLayout, FREE_PTR_SLOT, FrameLocalWord,
-    ImmediateMaterializationPlan, OpCode, immediate_materialization_plan, u32_to_be, u256_to_be,
+    ImmediateMaterializationMode, ImmediateMaterializationPlan, OpCode,
+    immediate_materialization_plan_for_mode, u32_to_be, u256_to_be,
 };
 
 pub(crate) fn is_push_opcode(op: OpCode) -> bool {
@@ -457,6 +458,7 @@ pub(crate) fn perform_action(
     action: Action,
     frame_layout: Option<DynamicFrameLayout>,
     site: ActionSite,
+    imm_mode: ImmediateMaterializationMode,
 ) {
     match action {
         Action::StackDup(slot) => {
@@ -468,10 +470,16 @@ pub(crate) fn perform_action(
             ctx.push(swap_op(n));
         }
         Action::Push(imm) => {
-            emit_immediate_materialization(ctx, immediate_materialization_plan(imm));
+            emit_immediate_materialization(
+                ctx,
+                immediate_materialization_plan_for_mode(imm, imm_mode),
+            );
         }
         Action::LoadCalldata(offset) => {
-            emit_immediate_materialization(ctx, immediate_materialization_plan(offset));
+            emit_immediate_materialization(
+                ctx,
+                immediate_materialization_plan_for_mode(offset, imm_mode),
+            );
             ctx.push(OpCode::CALLDATALOAD);
         }
         Action::Pop => {
@@ -539,7 +547,7 @@ pub(crate) fn perform_action(
                 (SpillWord::Frame(slot), false) => Action::MemStoreFrameSlot(slot),
                 (SpillWord::Obj(_), _) => panic!("unplaced spill object"),
             };
-            perform_action(ctx, action, frame_layout, site);
+            perform_action(ctx, action, frame_layout, site, imm_mode);
         }
         Action::PushContinuationOffset => {
             panic!("handle PushContinuationOffset elsewhere");
@@ -552,10 +560,11 @@ pub(crate) fn perform_actions(
     actions: &[Action],
     frame_layout: Option<DynamicFrameLayout>,
     site: ActionSite,
+    imm_mode: ImmediateMaterializationMode,
 ) {
     let folded = fold_stack_actions(actions);
     for action in folded {
-        perform_action(ctx, action, frame_layout, site);
+        perform_action(ctx, action, frame_layout, site, imm_mode);
     }
 }
 

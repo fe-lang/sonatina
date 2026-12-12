@@ -1004,6 +1004,7 @@ fn prepare_machine_section_after_pipeline(
             &funcs,
             backend.late_cleanup_profile,
             backend.switch_lowering_strategy,
+            backend.immediate_materialization_mode,
             backend.stackify_reach_depth,
             recorder.as_mut(),
         )?;

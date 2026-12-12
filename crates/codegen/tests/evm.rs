@@ -2470,8 +2470,9 @@ fn evm_test_backend(opt_pipeline: EvmOptPipeline, stackify_reach_depth: u8) -> E
     })
     .with_immediate_materialization_mode(match opt_pipeline {
         EvmOptPipeline::Os => ImmediateMaterializationMode::Size,
-        EvmOptPipeline::O2 => ImmediateMaterializationMode::Balanced,
-        EvmOptPipeline::O0 | EvmOptPipeline::O1 => ImmediateMaterializationMode::Gas,
+        EvmOptPipeline::O0 | EvmOptPipeline::O1 | EvmOptPipeline::O2 => {
+            ImmediateMaterializationMode::Balanced
+        }
     })
 }
 

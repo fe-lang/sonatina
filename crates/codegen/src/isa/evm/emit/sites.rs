@@ -31,7 +31,13 @@ pub(crate) fn block_action_sites<'a, A: Allocator + ?Sized>(
         let before = !matches!(data, EvmMachineInstKind::Phi(_));
         let after = emits_after(alloc, inst, &data);
         let cases = match data {
-            EvmMachineInstKind::BrTable(br) => br.table().len(),
+            EvmMachineInstKind::BrTable(br) => {
+                if alloc.br_table_uses_jump_table(inst) {
+                    0
+                } else {
+                    br.table().len()
+                }
+            }
             _ => 0,
         };
         before
