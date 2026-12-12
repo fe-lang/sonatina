@@ -2601,4 +2601,262 @@ object @EmbedHost {
             "Os must keep size-mode common-tail outlining"
         );
     }
+    #[test]
+    fn compile_with_post_opt_rejects_fork_and_delegation_conflicts_before_hook() {
+        let wrong_fork = r#"
+target = "evm-ethereum-osaka"
+
+func public %entry() {
+block0:
+    evm_approve 0.i256 0.i256 3.i256;
+}
+
+object @Contract {
+    section runtime {
+        entry %entry;
+    }
+}
+"#;
+        let mut hook_calls = 0usize;
+        let mut compile =
+            EvmCompile::new(parse_test_module(wrong_fork)).with_opt_level(OptLevel::O2);
+        let errors = compile
+            .compile_with_post_opt(|_| {
+                hook_calls += 1;
+            })
+            .expect_err("evm_approve on Osaka must fail before optimization");
+        assert_eq!(hook_calls, 0);
+        assert!(
+            errors
+                .iter()
+                .any(|err| matches!(err, ObjectCompileError::UnsupportedTarget { .. })),
+            "expected UnsupportedTarget error, got {errors:?}"
+        );
+
+        let mixed_0xa7 = r#"
+target = "evm-ethereum-bogota"
+
+func public %entry(v0.i256) {
+block0:
+    v1.i1 = is_zero v0;
+    br v1 block1 block2;
+block1:
+    evm_set_self_delegate v0;
+block2:
+    v2.i256 = evm_set_code_from v0;
+    evm_sstore 0.i256 v2;
+    evm_stop;
+}
+
+object @Contract {
+    section runtime {
+        entry %entry;
+    }
+}
+"#;
+        let mut hook_calls = 0usize;
+        let mut compile =
+            EvmCompile::new(parse_test_module(mixed_0xa7)).with_opt_level(OptLevel::O2);
+        let errors = compile
+            .compile_with_post_opt(|_| {
+                hook_calls += 1;
+            })
+            .expect_err("mixing set_self_delegate and set_code_from must fail before optimization");
+        assert_eq!(hook_calls, 0);
+        assert!(
+            errors
+                .iter()
+                .any(|err| matches!(err, ObjectCompileError::UnsupportedTarget { .. })),
+            "expected UnsupportedTarget error, got {errors:?}"
+        );
+    }
+
+    #[test]
+    fn cost_policy_passes_preserve_approve_and_set_self_delegate_exits() {
+        use crate::{
+            isa::evm::{RunsTarget, opcode::OpCode},
+            optim::evm_cost::{FuncFreqMap, collect_runtime_sections},
+        };
+
+        // 1. Loop with sstore and early APPROVE / SETSELFDELEGATE exit under MaxRuntime.
+        for (name, exit_inst, expected_op) in [
+            (
+                "approve",
+                "evm_approve 0.i256 0.i256 3.i256;",
+                OpCode::APPROVE as u8,
+            ),
+            (
+                "set_self_delegate",
+                "evm_set_self_delegate v0;",
+                OpCode::SETSELFDELEGATE as u8,
+            ),
+        ] {
+            let src = format!(
+                r#"
+target = "evm-ethereum-bogota"
+
+func public %runtime() {{
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    jump block1;
+block1:
+    v1.i256 = phi (0.i256 block0) (v4 block3);
+    v2.i256 = evm_sload v1;
+    v3.i1 = eq v2 v0;
+    br v3 block2 block3;
+block2:
+    evm_sstore 99.i256 v1;
+    {exit_inst}
+block3:
+    v4.i256 = add v1 1.i256;
+    v5.i1 = lt v4 4.i256;
+    br v5 block1 block4;
+block4:
+    evm_revert 0.i256 0.i256;
+}}
+
+object @Contract {{
+    section runtime {{
+        entry %runtime;
+    }}
+}}
+"#
+            );
+
+            let module = parse_test_module(&src);
+            let sections = collect_runtime_sections(&module);
+            let freqs = FuncFreqMap::compute(&module, &sections);
+            let runtime_ref = module.funcs()[0];
+            assert!(
+                freqs.get(runtime_ref) > 0,
+                "{name}: committing exit must receive non-zero FuncFreqMap frequency"
+            );
+
+            let mut compile = EvmCompile::new(module)
+                .with_opt_level(OptLevel::O2)
+                .with_optimize_runs(Some(RunsTarget::MaxRuntime))
+                .with_geas(true);
+            let arts = compile
+                .compile_with_post_opt(|_| {})
+                .expect("loop with committing exit must compile under MaxRuntime");
+            let runtime = &arts[0].sections[0];
+            assert!(
+                runtime.bytes.contains(&(OpCode::SSTORE as u8)),
+                "{name}: SSTORE before committing exit must be preserved"
+            );
+            assert!(
+                runtime.bytes.contains(&expected_op),
+                "{name}: terminating opcode 0x{expected_op:02x} must be preserved"
+            );
+            assert!(
+                runtime.geas.is_some(),
+                "{name}: geas output must render for Bogota runtime"
+            );
+        }
+
+        // 2. Dense switch lowered with jump tables whose arms end in APPROVE and REVERT.
+        let switch_src = r#"
+target = "evm-ethereum-bogota"
+
+func public %runtime() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = and v0 7.i256;
+    br_table v1 block7 (0.i256 block1) (1.i256 block2) (2.i256 block3) (3.i256 block4) (4.i256 block5) (5.i256 block6);
+block1:
+    evm_sstore 0.i256 10.i256;
+    evm_approve 0.i256 0.i256 0.i256;
+block2:
+    evm_sstore 1.i256 11.i256;
+    evm_approve 0.i256 0.i256 1.i256;
+block3:
+    evm_sstore 2.i256 12.i256;
+    evm_approve 0.i256 0.i256 2.i256;
+block4:
+    evm_sstore 3.i256 13.i256;
+    evm_approve 0.i256 0.i256 3.i256;
+block5:
+    evm_sstore 4.i256 14.i256;
+    evm_approve 0.i256 0.i256 0.i256;
+block6:
+    evm_sstore 5.i256 15.i256;
+    evm_approve 0.i256 0.i256 1.i256;
+block7:
+    evm_revert 0.i256 0.i256;
+}
+
+object @Contract {
+    section runtime {
+        entry %runtime;
+    }
+}
+"#;
+        let switch_arts = EvmCompile::new(parse_test_module(switch_src))
+            .with_opt_level(OptLevel::O2)
+            .with_optimize_runs(Some(RunsTarget::MaxRuntime))
+            .with_geas(true)
+            .compile()
+            .expect("jump-table switch with APPROVE arms must compile");
+        let switch_runtime = &switch_arts[0].sections[0];
+        assert!(
+            switch_runtime.bytes.contains(&(OpCode::APPROVE as u8)),
+            "jump-table switch must preserve APPROVE arms"
+        );
+        assert!(
+            switch_runtime.geas.is_some(),
+            "jump-table switch with APPROVE arms must render geas"
+        );
+
+        // 3. Hot static alloca plus fixed-address APPROVE payload must reserve [0, 32)
+        //    so hot zero-word placement cannot collide with the approval payload.
+        let mut hot_src = String::from(
+            r#"target = "evm-ethereum-bogota"
+
+func public %runtime() {
+block0:
+    v0.*i256 = alloca i256;
+    v1.i256 = evm_calldata_load 0.i256;
+    mstore v0 v1 i256;
+"#,
+        );
+        let mut next_id = 2usize;
+        let mut prev_id = 1usize;
+        for _ in 0..40usize {
+            let load_id = next_id;
+            let add_id = next_id + 1;
+            next_id += 2;
+            hot_src.push_str(&format!(
+                "    v{load_id}.i256 = mload v0 i256;\n    v{add_id}.i256 = add v{load_id} v{prev_id};\n    mstore v0 v{add_id} i256;\n"
+            ));
+            prev_id = add_id;
+        }
+        hot_src.push_str(&format!(
+            r#"    mstore 0.i256 v{prev_id} i256;
+    evm_approve 0.i256 32.i256 3.i256;
+}}
+
+object @Contract {{
+    section runtime {{
+        entry %runtime;
+    }}
+}}
+"#
+        ));
+        let hot_module = parse_test_module(&hot_src);
+        let hot_backend = crate::isa::evm::EvmBackend::new(Evm::new(hot_module.ctx.triple));
+        let hot_funcs = hot_module.funcs();
+        let prepared = hot_backend
+            .prepare_section_for_codegen(crate::machinst::lower::SectionWorkModule::from_roots(
+                &hot_module,
+                hot_funcs[0],
+                &[],
+                &[],
+            ))
+            .unwrap_or_else(|_| panic!("section must prepare"));
+        assert!(
+            prepared.section_plan().arena_base >= 32,
+            "fixed-address evm_approve payload at [0, 32) must keep arena_base >= 32, got {}",
+            prepared.section_plan().arena_base
+        );
+    }
 }
