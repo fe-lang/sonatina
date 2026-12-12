@@ -8,10 +8,13 @@ use sonatina_ir::{InstId, Module, isa::evm::Evm, module::FuncRef};
 use sonatina_triple::{Architecture, EvmVersion, OperatingSystem, TargetTriple, Vendor};
 
 use crate::{
-    backend::{Backend, BackendOptions},
-    isa::evm::{EvmBackend, ImmediateMaterializationMode, LateCleanupProfile},
+    backend::{Backend, BackendOptions, SizeRetryAction},
+    isa::evm::{
+        EIP170_RUNTIME_LIMIT, EvmBackend, EvmCostPolicy, ImmediateMaterializationMode,
+        LateCleanupProfile, RunsTarget, is_runtime_section_name,
+    },
     object::{CompileOptions, ObjectArtifact, ObjectCompileError, compile_all_objects},
-    optim::Pipeline,
+    optim::{Pipeline, evm_cost::collect_embedded_sections, pipeline::PipelineRunReport},
     stackalloc::StackifySearchProfile,
     transform::aggregate::fold_fresh_aggregates,
 };
@@ -44,6 +47,9 @@ impl OptInstId {
 /// Generic shared-optimization and backend-codegen pipeline.
 pub struct Compile<B> {
     module: Module,
+    pre_opt_module: Option<Module>,
+    pre_growth_module: Option<Module>,
+    last_opt_report: PipelineRunReport,
     options: BackendOptions,
     backend: B,
     optimized: bool,
@@ -53,6 +59,9 @@ impl<B> Compile<B> {
     pub fn new(module: Module, backend: B) -> Self {
         Self {
             module,
+            pre_opt_module: None,
+            pre_growth_module: None,
+            last_opt_report: PipelineRunReport::default(),
             options: BackendOptions::default(),
             backend,
             optimized: false,
@@ -82,8 +91,31 @@ impl<B: Backend> Compile<B> {
     /// reference to the optimized module for inspection or IR dumping.
     pub fn optimize(&mut self) -> &Module {
         if !self.optimized {
-            fold_fresh_aggregates(&self.module);
-            self.backend.pipeline(&self.options).run(&mut self.module);
+            if let Some(budget) = self.backend.initial_size_budget(&self.options) {
+                let funcs = self.module.funcs();
+                self.pre_opt_module = Some(self.module.clone_for_funcs(&funcs));
+                fold_fresh_aggregates(&self.module);
+                if let Some(pre_growth) = self.backend.pre_growth_pipeline(&self.options) {
+                    pre_growth.run(&mut self.module);
+                    let pre_growth_funcs = self.module.funcs();
+                    self.pre_growth_module = Some(self.module.clone_for_funcs(&pre_growth_funcs));
+                    self.last_opt_report = self
+                        .backend
+                        .growth_pipeline(&self.options, budget)
+                        .run_with_report(&mut self.module);
+                } else {
+                    self.last_opt_report = self
+                        .backend
+                        .pipeline(&self.options)
+                        .run_with_report(&mut self.module);
+                }
+            } else {
+                fold_fresh_aggregates(&self.module);
+                self.last_opt_report = self
+                    .backend
+                    .pipeline(&self.options)
+                    .run_with_report(&mut self.module);
+            }
             self.optimized = true;
         }
         &self.module
@@ -147,11 +179,88 @@ impl<B: Backend> Compile<B> {
         }
     }
 
-    pub fn compile(mut self) -> Result<B::Artifact, Vec<B::Error>> {
+    /// Compile the optimized module into the backend artifact, keeping
+    /// `self.module` synchronized with the final optimized module (including
+    /// after any Tier 2/3 EIP-170 size-budget retry).
+    ///
+    /// `on_post_opt` runs after optimization on the initial attempt and after
+    /// each retry's re-optimization, immediately before backend codegen.
+    pub fn compile_with_post_opt(
+        &mut self,
+        mut on_post_opt: impl FnMut(&mut Self),
+    ) -> Result<B::Artifact, Vec<B::Error>> {
         self.optimize();
-        self.backend.compile_module(&self.module, &self.options)
+        on_post_opt(self);
+        let mut artifact = self.backend.compile_module(&self.module, &self.options)?;
+        if let Some(mut budget) = self.backend.initial_size_budget(&self.options) {
+            let pre_opt = self.pre_opt_module.take();
+            let pre_growth = self.pre_growth_module.take();
+            let mut attempt = 0usize;
+            while let Some(action) = self.backend.next_size_retry_after_compile(
+                &self.module,
+                &artifact,
+                budget,
+                self.last_opt_report,
+                attempt,
+            ) {
+                attempt += 1;
+                match action {
+                    SizeRetryAction::TightenGrowth { next_budget } => {
+                        budget = next_budget;
+                        if let Some(base) = pre_growth.as_ref() {
+                            let funcs = base.funcs();
+                            let mut retry_module = base.clone_for_funcs(&funcs);
+                            self.last_opt_report = self
+                                .backend
+                                .growth_pipeline(&self.options, budget)
+                                .run_with_report(&mut retry_module);
+                            self.module = retry_module;
+                        } else if let Some(base) = pre_opt.as_ref() {
+                            let funcs = base.funcs();
+                            let mut retry_module = base.clone_for_funcs(&funcs);
+                            fold_fresh_aggregates(&retry_module);
+                            self.last_opt_report = self
+                                .backend
+                                .growth_pipeline(&self.options, budget)
+                                .run_with_report(&mut retry_module);
+                            self.module = retry_module;
+                        } else {
+                            break;
+                        }
+                        on_post_opt(self);
+                        artifact = self.backend.compile_module(&self.module, &self.options)?;
+                    }
+                    SizeRetryAction::FullSizeFallback => {
+                        let Some(base) = pre_opt.as_ref() else {
+                            break;
+                        };
+                        let funcs = base.funcs();
+                        let mut retry_module = base.clone_for_funcs(&funcs);
+                        fold_fresh_aggregates(&retry_module);
+                        self.last_opt_report = self
+                            .backend
+                            .size_fallback_pipeline(&self.options)
+                            .run_with_report(&mut retry_module);
+                        self.module = retry_module;
+                        on_post_opt(self);
+                        artifact = self
+                            .backend
+                            .compile_module_size_fallback(&self.module, &self.options)?;
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(artifact)
+    }
+
+    pub fn compile(mut self) -> Result<B::Artifact, Vec<B::Error>> {
+        self.compile_with_post_opt(|_| {})
     }
 }
+
+/// Maximum Tier 2 pre-growth calibrated retries before falling back to Tier 3.
+const MAX_TIER2_GROWTH_RETRIES: usize = 2;
 
 /// EVM backend adapter for the generic compilation pipeline.
 #[derive(Debug, Clone, Copy, Default)]
@@ -159,6 +268,10 @@ pub struct EvmCompiler {
     emit_symbol_table: bool,
     emit_observability: bool,
     emit_lowering: bool,
+    cost_policy: Option<EvmCostPolicy>,
+    max_runtime_bytes_override: Option<Option<usize>>,
+    #[cfg(test)]
+    test_initial_runtime_budget: Option<usize>,
 }
 
 impl EvmCompiler {
@@ -176,6 +289,77 @@ impl EvmCompiler {
         self.emit_lowering = on;
         self
     }
+
+    /// Set a unified [`EvmCostPolicy`] driving both IR passes and backend
+    /// lowering. When `None` (the default), the compiler preserves its
+    /// existing `OptLevel` presets (with `-O2` enforcing EIP-170 via Tier 1
+    /// backend recovery by default).
+    pub fn with_cost_policy(mut self, policy: Option<EvmCostPolicy>) -> Self {
+        self.cost_policy = policy;
+        self
+    }
+
+    pub fn cost_policy(&self) -> Option<EvmCostPolicy> {
+        self.cost_policy
+    }
+
+    /// Convenience wrapper setting [`EvmCostPolicy::for_target`] from an
+    /// optional [`RunsTarget`] (`Finite(N)` or `MaxRuntime`).
+    pub fn with_optimize_runs(mut self, runs: Option<RunsTarget>) -> Self {
+        self.cost_policy = runs.map(EvmCostPolicy::for_target);
+        self
+    }
+
+    pub fn optimize_runs(&self) -> Option<RunsTarget> {
+        self.cost_policy.map(|p| p.target_runs)
+    }
+
+    /// Override the maximum runtime section byte cap (e.g. `Some(24_576)` for
+    /// EIP-170 or `None` to disable size recovery).
+    pub fn with_max_runtime_bytes(mut self, limit: Option<usize>) -> Self {
+        self.max_runtime_bytes_override = Some(limit);
+        self
+    }
+
+    fn effective_max_runtime_bytes(&self, opt_level: OptLevel) -> Option<usize> {
+        if let Some(override_limit) = self.max_runtime_bytes_override {
+            return override_limit;
+        }
+        if let Some(policy) = self.cost_policy {
+            return policy.max_runtime_bytes;
+        }
+        (opt_level == OptLevel::O2).then_some(EIP170_RUNTIME_LIMIT)
+    }
+
+    fn effective_cost_policy(&self, opt_level: OptLevel) -> Option<EvmCostPolicy> {
+        if opt_level == OptLevel::O0 {
+            return None;
+        }
+        self.cost_policy.map(|mut policy| {
+            if let Some(override_limit) = self.max_runtime_bytes_override {
+                policy.max_runtime_bytes = override_limit;
+            }
+            policy
+        })
+    }
+
+    fn initial_runtime_budget(&self, policy: EvmCostPolicy) -> usize {
+        #[cfg(test)]
+        if let Some(budget) = self.test_initial_runtime_budget {
+            return budget;
+        }
+        if policy.max_runtime_bytes.is_some() {
+            policy.proactive_runtime_budget()
+        } else {
+            usize::MAX
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_initial_runtime_budget(mut self, budget: usize) -> Self {
+        self.test_initial_runtime_budget = Some(budget);
+        self
+    }
 }
 
 impl Backend for EvmCompiler {
@@ -183,6 +367,9 @@ impl Backend for EvmCompiler {
     type Error = ObjectCompileError;
 
     fn pipeline(&self, options: &BackendOptions) -> Pipeline {
+        if let Some(policy) = self.effective_cost_policy(options.opt_level) {
+            return Pipeline::evm_for_policy(policy, self.initial_runtime_budget(policy));
+        }
         match options.opt_level {
             OptLevel::O0 => Pipeline::none(),
             OptLevel::O1 | OptLevel::O2 => Pipeline::speed(),
@@ -190,13 +377,120 @@ impl Backend for EvmCompiler {
         }
     }
 
+    fn initial_size_budget(&self, options: &BackendOptions) -> Option<usize> {
+        let policy = self.effective_cost_policy(options.opt_level)?;
+        policy
+            .max_runtime_bytes
+            .map(|_| self.initial_runtime_budget(policy))
+    }
+
+    fn pre_growth_pipeline(&self, options: &BackendOptions) -> Option<Pipeline> {
+        let policy = self.effective_cost_policy(options.opt_level)?;
+        Some(Pipeline::evm_pre_growth_for_policy(
+            policy,
+            self.initial_runtime_budget(policy),
+        ))
+    }
+
+    fn growth_pipeline(&self, options: &BackendOptions, runtime_size_budget: usize) -> Pipeline {
+        if let Some(policy) = self.effective_cost_policy(options.opt_level) {
+            return Pipeline::evm_growth_for_policy(policy, runtime_size_budget);
+        }
+        self.pipeline(options)
+    }
+
+    fn size_fallback_pipeline(&self, options: &BackendOptions) -> Pipeline {
+        let limit = self.effective_max_runtime_bytes(options.opt_level);
+        Pipeline::evm_for_policy(EvmCostPolicy::min_size().with_max_runtime_bytes(limit), 0)
+    }
+
+    fn next_size_retry_after_compile(
+        &self,
+        module: &Module,
+        artifact: &Self::Artifact,
+        current_budget: usize,
+        report: PipelineRunReport,
+        attempt: usize,
+    ) -> Option<SizeRetryAction> {
+        let policy = self.cost_policy?;
+        let limit = self
+            .max_runtime_bytes_override
+            .unwrap_or(policy.max_runtime_bytes)?;
+        let max_runtime = max_runtime_section_bytes(module, artifact)?;
+        if max_runtime <= limit {
+            return None;
+        }
+        // If unrolling didn't expand anything, jump straight to Tier 3 (size
+        // inliner + size backend) instead of wasting identical Tier 2 retries.
+        if report.unrolled_loops == 0 || attempt >= MAX_TIER2_GROWTH_RETRIES || current_budget == 0
+        {
+            if policy.is_min_size() {
+                return None;
+            }
+            tracing::debug!(
+                target: "sonatina.optim.cost_policy",
+                attempt = attempt + 1,
+                max_runtime_bytes = max_runtime,
+                limit,
+                unrolled_loops = report.unrolled_loops,
+                "Tier 3 fallback: retrying with size inliner and min-size backend"
+            );
+            return Some(SizeRetryAction::FullSizeFallback);
+        }
+
+        // Tier 2: calibrate budget from actual emitted bytes vs. limit.
+        let target_bytes = limit.saturating_sub(512).max(1);
+        let basis = if report.max_section_est_bytes > 0 {
+            report.max_section_est_bytes.min(current_budget)
+        } else {
+            current_budget.min(limit)
+        };
+        let calibrated =
+            ((basis as u128) * (target_bytes as u128) / (max_runtime as u128)) as usize;
+        let next_budget = calibrated.min(current_budget.saturating_sub(1_024));
+        if next_budget == 0 || next_budget >= current_budget {
+            return (!policy.is_min_size()).then_some(SizeRetryAction::FullSizeFallback);
+        }
+        tracing::debug!(
+            target: "sonatina.optim.cost_policy",
+            attempt = attempt + 1,
+            max_runtime_bytes = max_runtime,
+            limit,
+            prev_budget = current_budget,
+            next_budget,
+            unrolled_loops = report.unrolled_loops,
+            "Tier 2 retry: restoring pre-growth IR with calibrated tighter budget"
+        );
+        Some(SizeRetryAction::TightenGrowth { next_budget })
+    }
+
     fn compile_module(
         &self,
         module: &Module,
         options: &BackendOptions,
     ) -> Result<Self::Artifact, Vec<Self::Error>> {
-        let backend = evm_backend_for_module(module, options.opt_level)?
+        let policy = self.effective_cost_policy(options.opt_level);
+        let max_runtime_bytes = self.effective_max_runtime_bytes(options.opt_level);
+        let backend = evm_backend_for_module(module, options.opt_level, policy, max_runtime_bytes)?
             .with_lowering_record(self.emit_lowering);
+        let opts = CompileOptions {
+            emit_symtab: self.emit_symbol_table,
+            emit_observability: self.emit_observability,
+            emit_lowering: self.emit_lowering,
+            ..CompileOptions::default()
+        };
+        compile_all_objects(module, &backend, &opts)
+    }
+
+    fn compile_module_size_fallback(
+        &self,
+        module: &Module,
+        options: &BackendOptions,
+    ) -> Result<Self::Artifact, Vec<Self::Error>> {
+        let fallback_policy = EvmCostPolicy::min_size().with_max_runtime_bytes(None);
+        let backend =
+            evm_backend_for_module(module, options.opt_level, Some(fallback_policy), None)?
+                .with_lowering_record(self.emit_lowering);
         let opts = CompileOptions {
             emit_symtab: self.emit_symbol_table,
             emit_observability: self.emit_observability,
@@ -222,6 +516,37 @@ impl EvmCompile {
     pub fn with_opt_level(mut self, level: OptLevel) -> Self {
         self.inner = self.inner.with_opt_level(level);
         self
+    }
+
+    pub fn with_cost_policy(mut self, policy: Option<EvmCostPolicy>) -> Self {
+        self.inner.backend = self.inner.backend.with_cost_policy(policy);
+        self
+    }
+
+    pub fn cost_policy(&self) -> Option<EvmCostPolicy> {
+        self.inner.backend.cost_policy()
+    }
+
+    /// Optimize EVM bytecode for `runs` (`RunsTarget::Finite(N)` or
+    /// `RunsTarget::MaxRuntime`), trading deploy cost (200 gas/byte) against
+    /// runtime gas subject to EIP-170's 24,576-byte limit.
+    pub fn with_optimize_runs(mut self, runs: Option<RunsTarget>) -> Self {
+        self.inner.backend = self.inner.backend.with_optimize_runs(runs);
+        self
+    }
+
+    pub fn optimize_runs(&self) -> Option<RunsTarget> {
+        self.inner.backend.optimize_runs()
+    }
+
+    /// Override the maximum runtime section byte cap (`Some(bytes)` or `None`).
+    pub fn with_max_runtime_bytes(mut self, limit: Option<usize>) -> Self {
+        self.inner.backend = self.inner.backend.with_max_runtime_bytes(limit);
+        self
+    }
+
+    pub fn module(&self) -> &Module {
+        self.inner.module()
     }
 
     pub fn with_observability(mut self, on: bool) -> Self {
@@ -266,6 +591,13 @@ impl EvmCompile {
         self.inner.stamp_all_post_opt_provenance(f);
     }
 
+    pub fn compile_with_post_opt(
+        &mut self,
+        on_post_opt: impl FnMut(&mut Compile<EvmCompiler>),
+    ) -> Result<Vec<ObjectArtifact>, Vec<ObjectCompileError>> {
+        self.inner.compile_with_post_opt(on_post_opt)
+    }
+
     pub fn compile(self) -> Result<Vec<ObjectArtifact>, Vec<ObjectCompileError>> {
         self.inner.compile()
     }
@@ -298,9 +630,31 @@ impl OptLevel {
     }
 }
 
+fn max_runtime_section_bytes(module: &Module, artifacts: &[ObjectArtifact]) -> Option<usize> {
+    let embedded = collect_embedded_sections(module);
+    let mut max_bytes: Option<usize> = None;
+    for artifact in artifacts {
+        let obj_name = artifact.object.0.as_str();
+        let has_init = artifact
+            .sections
+            .keys()
+            .any(|name| name.0.as_str() == "init");
+        for (name, section) in &artifact.sections {
+            let is_embedded = embedded.contains(&(obj_name.to_string(), name.0.to_string()));
+            if is_runtime_section_name(name.0.as_str(), has_init, is_embedded) {
+                let len = section.bytes.len();
+                max_bytes = Some(max_bytes.map_or(len, |cur| cur.max(len)));
+            }
+        }
+    }
+    max_bytes
+}
+
 fn evm_backend_for_module(
     module: &Module,
     opt_level: OptLevel,
+    cost_policy: Option<EvmCostPolicy>,
+    max_runtime_bytes: Option<usize>,
 ) -> Result<EvmBackend, Vec<ObjectCompileError>> {
     let target = module.ctx.triple;
     if target != evm_osaka_triple() {
@@ -310,10 +664,36 @@ fn evm_backend_for_module(
         }]);
     }
 
-    Ok(EvmBackend::new(Evm::new(target))
-        .with_late_cleanup_profile(opt_level.late_cleanup_profile())
+    let (late_cleanup, imm_mode) = match (opt_level, cost_policy) {
+        (OptLevel::O0, _) => (LateCleanupProfile::Off, ImmediateMaterializationMode::Gas),
+        (_, Some(policy)) => {
+            let late = if policy.is_min_size() {
+                LateCleanupProfile::Size
+            } else {
+                LateCleanupProfile::Speed
+            };
+            let imm = match policy.target_runs {
+                RunsTarget::Finite(0..=50) => ImmediateMaterializationMode::Size,
+                RunsTarget::Finite(51..=1_000) => ImmediateMaterializationMode::Balanced,
+                RunsTarget::Finite(_) | RunsTarget::MaxRuntime => ImmediateMaterializationMode::Gas,
+            };
+            (late, imm)
+        }
+        (_, None) => (
+            opt_level.late_cleanup_profile(),
+            opt_level.immediate_materialization_mode(),
+        ),
+    };
+
+    let mut backend = EvmBackend::new(Evm::new(target))
+        .with_late_cleanup_profile(late_cleanup)
         .with_stackify_search_profile(opt_level.stackify_search_profile())
-        .with_immediate_materialization_mode(opt_level.immediate_materialization_mode()))
+        .with_immediate_materialization_mode(imm_mode);
+    if let Some(policy) = cost_policy {
+        backend = backend.with_cost_policy(policy);
+    }
+    backend = backend.with_max_runtime_bytes(max_runtime_bytes);
+    Ok(backend)
 }
 
 fn evm_osaka_triple() -> TargetTriple {
@@ -482,5 +862,450 @@ object @Contract {
             .compile()
             .unwrap();
         assert_eq!(level, OptLevel::O2);
+    }
+
+    fn parse_test_module(source: &str) -> Module {
+        parse_module(source).expect("fixture parses").module
+    }
+
+    fn rt_bytes(arts: &[crate::object::ObjectArtifact]) -> &[u8] {
+        &arts[0]
+            .sections
+            .iter()
+            .find(|(name, _)| name.0.as_str() == "runtime")
+            .unwrap()
+            .1
+            .bytes
+    }
+
+    fn loop_contract_source(trips: usize, body_muls: usize) -> String {
+        let mut extra = String::new();
+        let mut prev = "v2".to_string();
+        for idx in 0..body_muls {
+            let next = format!("v{}", 200 + idx);
+            let k = (idx % 13) + 3;
+            extra.push_str(&format!("        {next}.i256 = mul {prev} {k}.i256;\n"));
+            prev = next;
+        }
+        format!(
+            r#"
+target = "evm-ethereum-osaka"
+
+func public %runtime() {{
+    block0:
+        v0.i256 = evm_calldata_load 0.i256;
+        jump block1;
+
+    block1:
+        v1.i256 = phi (0.i256 block0) (v4 block1);
+        v2.i256 = phi (v0 block0) (v3 block1);
+{extra}        v3.i256 = add {prev} v1;
+        v4.i256 = add v1 1.i256;
+        v5.i1 = lt v4 {trips}.i256;
+        br v5 block1 block2;
+
+    block2:
+        mstore 0.i256 v3 i256;
+        evm_return 0.i256 32.i256;
+}}
+
+object @Contract {{
+  section runtime {{
+    entry %runtime;
+  }}
+}}
+"#
+        )
+    }
+
+    #[test]
+    fn optimize_runs_default_matches_o2_and_scales_across_zero_finite_and_max() {
+        use crate::isa::evm::RunsTarget;
+
+        let source = loop_contract_source(16, 4);
+        let default_o2 = EvmCompile::new(parse_test_module(&source))
+            .with_opt_level(OptLevel::O2)
+            .compile()
+            .expect("default O2 compiles");
+        let explicit_none = EvmCompile::new(parse_test_module(&source))
+            .with_opt_level(OptLevel::O2)
+            .with_optimize_runs(None)
+            .compile()
+            .expect("explicit None compiles");
+        let os_art = EvmCompile::new(parse_test_module(&source))
+            .with_opt_level(OptLevel::Os)
+            .compile()
+            .expect("Os compiles");
+        let runs_zero = EvmCompile::new(parse_test_module(&source))
+            .with_opt_level(OptLevel::O2)
+            .with_optimize_runs(Some(RunsTarget::Finite(0)))
+            .compile()
+            .expect("runs=0 compiles");
+        let runs_high = EvmCompile::new(parse_test_module(&source))
+            .with_opt_level(OptLevel::O2)
+            .with_optimize_runs(Some(RunsTarget::Finite(10_000)))
+            .compile()
+            .expect("runs=10_000 compiles");
+        let runs_max = EvmCompile::new(parse_test_module(&source))
+            .with_opt_level(OptLevel::O2)
+            .with_optimize_runs(Some(RunsTarget::MaxRuntime))
+            .compile()
+            .expect("runs=max compiles");
+
+        assert_eq!(rt_bytes(&default_o2), rt_bytes(&explicit_none));
+        assert!(
+            rt_bytes(&runs_zero).len() <= rt_bytes(&os_art).len() + 4,
+            "runs=0 must minimize size comparably to -Os (runs0={}, os={})",
+            rt_bytes(&runs_zero).len(),
+            rt_bytes(&os_art).len()
+        );
+        assert!(
+            rt_bytes(&runs_high).len() > rt_bytes(&runs_zero).len(),
+            "runs=10_000 should unroll over runs=0: zero={}, high={}",
+            rt_bytes(&runs_zero).len(),
+            rt_bytes(&runs_high).len()
+        );
+        assert!(
+            rt_bytes(&runs_max).len() > rt_bytes(&runs_zero).len(),
+            "runs=max should unroll over runs=0: zero={}, max={}",
+            rt_bytes(&runs_zero).len(),
+            rt_bytes(&runs_max).len()
+        );
+    }
+
+    #[test]
+    fn o2_enforces_max_runtime_bytes_via_tier1_backend_recovery() {
+        // Multi-case switch + duplicate return payloads: -O2 emits a binary
+        // search tree and un-outlined returns; Tier 1 size recovery switches
+        // to linear lowering + return outlining to shrink the section.
+        let src = r#"
+target = "evm-ethereum-osaka"
+
+func public %runtime() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    br_table v0 block9 (1.i256 block1) (2.i256 block2) (3.i256 block3) (4.i256 block4) (5.i256 block5) (6.i256 block6) (7.i256 block7) (8.i256 block8);
+block1:
+    mstore 0.i256 100.i256 i256;
+    mstore 32.i256 101.i256 i256;
+    evm_return 0.i256 64.i256;
+block2:
+    mstore 0.i256 200.i256 i256;
+    mstore 32.i256 201.i256 i256;
+    evm_return 0.i256 64.i256;
+block3:
+    mstore 0.i256 300.i256 i256;
+    mstore 32.i256 301.i256 i256;
+    evm_return 0.i256 64.i256;
+block4:
+    mstore 0.i256 400.i256 i256;
+    mstore 32.i256 401.i256 i256;
+    evm_return 0.i256 64.i256;
+block5:
+    mstore 0.i256 500.i256 i256;
+    mstore 32.i256 501.i256 i256;
+    evm_return 0.i256 64.i256;
+block6:
+    mstore 0.i256 600.i256 i256;
+    mstore 32.i256 601.i256 i256;
+    evm_return 0.i256 64.i256;
+block7:
+    mstore 0.i256 700.i256 i256;
+    mstore 32.i256 701.i256 i256;
+    evm_return 0.i256 64.i256;
+block8:
+    mstore 0.i256 800.i256 i256;
+    mstore 32.i256 801.i256 i256;
+    evm_return 0.i256 64.i256;
+block9:
+    evm_revert 0.i256 0.i256;
+}
+
+object @Contract {
+  section runtime {
+    entry %runtime;
+  }
+}
+"#;
+        let uncapped = EvmCompile::new(parse_test_module(src))
+            .with_opt_level(OptLevel::O2)
+            .with_max_runtime_bytes(None)
+            .compile()
+            .expect("uncapped O2 compiles");
+        let uncapped_len = rt_bytes(&uncapped).len();
+
+        // Force Tier 1 recovery by setting a tight runtime cap below uncapped_len.
+        let capped = EvmCompile::new(parse_test_module(src))
+            .with_opt_level(OptLevel::O2)
+            .with_max_runtime_bytes(Some(uncapped_len - 1))
+            .compile()
+            .expect("capped O2 compiles");
+        let capped_len = rt_bytes(&capped).len();
+
+        assert!(
+            capped_len < uncapped_len,
+            "Tier 1 backend recovery should shrink overflowing -O2 section (uncapped={uncapped_len} B, capped={capped_len} B)"
+        );
+    }
+
+    #[test]
+    fn max_runtime_enforces_eip170_proactively_and_via_tier2_pre_growth_retry() {
+        use crate::isa::evm::{EIP170_RUNTIME_LIMIT, RunsTarget};
+
+        let mut medium_ops = String::new();
+        let mut mprev = "v11".to_string();
+        for idx in 0..4 {
+            let off = (idx % 2) * 32;
+            let next = format!("v{}", 100 + idx);
+            medium_ops.push_str(&format!(
+                "        mstore {off}.i256 {mprev} i256;\n        {next}.i256 = evm_keccak256 0.i256 64.i256;\n"
+            ));
+            mprev = next;
+        }
+        let mut huge_ops = String::new();
+        let mut hprev = "v21".to_string();
+        for idx in 0..22 {
+            let off = (idx % 2) * 32;
+            let next = format!("v{}", 300 + idx);
+            huge_ops.push_str(&format!(
+                "        mstore {off}.i256 {hprev} i256;\n        {next}.i256 = evm_keccak256 0.i256 64.i256;\n"
+            ));
+            hprev = next;
+        }
+        let source = format!(
+            r#"
+target = "evm-ethereum-osaka"
+
+func public %runtime() {{
+    block0:
+        v0.i256 = evm_calldata_load 0.i256;
+        jump block1;
+
+    block1:
+        v10.i256 = phi (0.i256 block0) (v13 block1);
+        v11.i256 = phi (v0 block0) (v12 block1);
+{medium_ops}        v12.i256 = add {mprev} v10;
+        v13.i256 = add v10 1.i256;
+        v14.i1 = lt v13 32.i256;
+        br v14 block1 block2;
+
+    block2:
+        v20.i256 = phi (0.i256 block1) (v23 block2);
+        v21.i256 = phi (v12 block1) (v22 block2);
+{huge_ops}        v22.i256 = xor {hprev} v20;
+        v23.i256 = add v20 1.i256;
+        v24.i1 = lt v23 180.i256;
+        br v24 block2 block3;
+
+    block3:
+        mstore 0.i256 v22 i256;
+        evm_return 0.i256 32.i256;
+}}
+
+object @Contract {{
+  section runtime {{
+    entry %runtime;
+  }}
+}}
+"#
+        );
+
+        let baseline = EvmCompile::new(parse_test_module(&source))
+            .with_opt_level(OptLevel::O1)
+            .with_optimize_runs(Some(RunsTarget::Finite(0)))
+            .compile()
+            .expect("runs=0 baseline compiles");
+        let baseline_len = rt_bytes(&baseline).len();
+
+        let proactive = EvmCompile::new(parse_test_module(&source))
+            .with_opt_level(OptLevel::O1)
+            .with_optimize_runs(Some(RunsTarget::MaxRuntime))
+            .compile()
+            .expect("proactive runs=max compiles");
+        let proactive_len = rt_bytes(&proactive).len();
+        assert!(
+            proactive_len <= EIP170_RUNTIME_LIMIT,
+            "proactive EIP-170 cap exceeded: {proactive_len} > {EIP170_RUNTIME_LIMIT}"
+        );
+        assert!(
+            proactive_len > baseline_len + 500,
+            "smaller profitable loop should still unroll under EIP-170 cap (baseline={baseline_len} B, proactive={proactive_len} B)"
+        );
+
+        // Force an oversized initial IR budget (80 KB) so attempt 0 overflows
+        // EIP-170 and exercises Tier 2 pre-growth calibrated retry.
+        let mut hook_calls = 0usize;
+        let mut compile = Compile::new(
+            parse_test_module(&source),
+            EvmCompiler::default()
+                .with_optimize_runs(Some(RunsTarget::MaxRuntime))
+                .with_test_initial_runtime_budget(80_000),
+        )
+        .with_opt_level(OptLevel::O1);
+        let retried = compile
+            .compile_with_post_opt(|_| {
+                hook_calls += 1;
+            })
+            .expect("Tier 2 retry compiles");
+        let retried_len = rt_bytes(&retried).len();
+        assert!(
+            hook_calls >= 2,
+            "expected post-opt hook to run on initial attempt and Tier 2 retry, got {hook_calls}"
+        );
+        assert!(
+            retried_len <= EIP170_RUNTIME_LIMIT,
+            "Tier 2 retry failed to enforce EIP-170 cap: {retried_len} > {EIP170_RUNTIME_LIMIT}"
+        );
+        assert!(
+            retried_len > baseline_len + 500,
+            "Tier 2 retry should preserve smaller profitable loop (baseline={baseline_len} B, retried={retried_len} B)"
+        );
+    }
+
+    #[test]
+    fn const_loop_callee_specialization_checks_loop_control_dependence() {
+        use crate::isa::evm::RunsTarget;
+
+        // Constant argument `v1` is only XORed inside the loop; the loop bound
+        // `v2` is dynamic -> must NOT waive loop_penalty.
+        let unrelated_const_src = r#"
+target = "evm-ethereum-osaka"
+
+func private %helper(v0.i256, v1.i256, v2.i256) -> i256 {
+block0:
+    jump block1;
+block1:
+    v3.i256 = phi (0.i256 block0) (v7 block1);
+    v4.i256 = phi (v0 block0) (v6 block1);
+    mstore 0.i256 v4 i256;
+    v5.i256 = evm_keccak256 0.i256 32.i256;
+    v6.i256 = xor v5 v1;
+    v7.i256 = add v3 1.i256;
+    v8.i1 = lt v7 v2;
+    br v8 block1 block2;
+block2:
+    return v6;
+}
+
+func public %runtime() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = evm_calldata_load 32.i256;
+    v2.i256 = call %helper v0 3.i256 v1;
+    v3.i256 = call %helper v2 5.i256 v1;
+    v4.i256 = call %helper v3 7.i256 v1;
+    mstore 0.i256 v4 i256;
+    evm_return 0.i256 32.i256;
+}
+
+object @Contract {
+  section runtime {
+    entry %runtime;
+  }
+}
+"#;
+        let mut unrelated = EvmCompile::new(parse_test_module(unrelated_const_src))
+            .with_opt_level(OptLevel::O2)
+            .with_optimize_runs(Some(RunsTarget::Finite(10_000)));
+        unrelated.optimize();
+        assert_eq!(
+            unrelated.module().funcs().len(),
+            2,
+            "unrelated constant XOR salt must not trigger loop callee specialization"
+        );
+
+        // Constant argument `v2` IS the loop bound -> SHOULD waive loop_penalty
+        // so the helper is inlined and its constant-trip loops unroll.
+        let bound_const_src = r#"
+target = "evm-ethereum-osaka"
+
+func private %helper(v0.i256, v1.i256, v2.i256) -> i256 {
+block0:
+    jump block1;
+block1:
+    v3.i256 = phi (0.i256 block0) (v7 block1);
+    v4.i256 = phi (v0 block0) (v6 block1);
+    mstore 0.i256 v4 i256;
+    v5.i256 = evm_keccak256 0.i256 32.i256;
+    v6.i256 = xor v5 v1;
+    v7.i256 = add v3 1.i256;
+    v8.i1 = lt v7 v2;
+    br v8 block1 block2;
+block2:
+    return v6;
+}
+
+func public %runtime() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = evm_calldata_load 32.i256;
+    v2.i256 = call %helper v0 v1 4.i256;
+    v3.i256 = call %helper v2 v1 4.i256;
+    mstore 0.i256 v3 i256;
+    evm_return 0.i256 32.i256;
+}
+
+object @Contract {
+  section runtime {
+    entry %runtime;
+  }
+}
+"#;
+        let mut bound = EvmCompile::new(parse_test_module(bound_const_src))
+            .with_opt_level(OptLevel::O2)
+            .with_optimize_runs(Some(RunsTarget::Finite(10_000)));
+        bound.optimize();
+        assert_eq!(
+            bound.module().funcs().len(),
+            1,
+            "constant loop bound must specialize and inline private looped helper"
+        );
+    }
+
+    #[test]
+    fn size_retry_skips_tier2_when_no_loops_unrolled() {
+        use crate::{
+            backend::SizeRetryAction,
+            isa::evm::{EIP170_RUNTIME_LIMIT, RunsTarget},
+            optim::pipeline::PipelineRunReport,
+        };
+
+        let src = r#"
+target = "evm-ethereum-osaka"
+
+func public %runtime() {
+block0:
+    evm_return 0.i256 0.i256;
+}
+
+object @Contract {
+  section runtime {
+    entry %runtime;
+  }
+}
+"#;
+        let module = parse_test_module(src);
+        let mut arts = EvmCompile::new(parse_test_module(src))
+            .with_opt_level(OptLevel::O1)
+            .compile()
+            .expect("compiles");
+        arts[0].sections[0].bytes = vec![0u8; EIP170_RUNTIME_LIMIT + 500];
+
+        let compiler = EvmCompiler::default().with_optimize_runs(Some(RunsTarget::Finite(200)));
+        let action = compiler.next_size_retry_after_compile(
+            &module,
+            &arts,
+            23_000,
+            PipelineRunReport {
+                unrolled_loops: 0,
+                max_section_est_bytes: 25_000,
+            },
+            0,
+        );
+        assert_eq!(
+            action,
+            Some(SizeRetryAction::FullSizeFallback),
+            "when unrolled_loops == 0, recovery must skip Tier 2 and go straight to Tier 3"
+        );
     }
 }

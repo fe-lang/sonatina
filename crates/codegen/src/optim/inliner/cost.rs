@@ -8,7 +8,9 @@ use sonatina_ir::{
 
 use crate::{
     cfg_scc::has_cycle,
+    domtree::DomTree,
     isa::native::is_free_cast,
+    loop_analysis::LoopTree,
     module_analysis::ModuleInfo,
     optim::inst_size,
     transform::aggregate::{objref_element_ty, scalarize::AggregateScalarize, shape},
@@ -301,7 +303,14 @@ pub(super) fn decide_inline(
                 .is_leaf(&module.ctx, request.callee_ref)
         });
 
-    let threshold = if summary.has_loop || summary.calls > 0 {
+    let known_arg_bonus = compute_callsite_known_arg_bonus(module, callee, request, config);
+    let waive_loop_penalty = config.specialize_const_loop_callees
+        && summary.has_loop
+        && module.ctx.func_linkage(request.callee_ref) == Linkage::Private
+        && !ctx.known_args.is_empty()
+        && known_args_affect_loop_control(module, callee, request.callee_ref, ctx.known_args);
+
+    let threshold = if (summary.has_loop && !waive_loop_penalty) || summary.calls > 0 {
         config.inline_threshold_cold
     } else {
         config.inline_threshold
@@ -310,7 +319,7 @@ pub(super) fn decide_inline(
     let mut score = summary.base_cost - request.reconstruction_insts as i32;
     score += summary.phis as i32;
     score += summary.returns.saturating_sub(1) as i32;
-    if summary.has_loop {
+    if summary.has_loop && !waive_loop_penalty {
         score += config.loop_penalty;
     }
     if request.callee_call_count == 1 {
@@ -331,7 +340,7 @@ pub(super) fn decide_inline(
     }
     // Known actual arguments can expose constant branches, allocation sizes, and
     // return fields once the callee body is in the caller.
-    score -= compute_callsite_known_arg_bonus(module, callee, request, config);
+    score -= known_arg_bonus;
     if request.callee_call_count > 1 && summary.blocks > 1 {
         score += summary.blocks.saturating_sub(1) as i32 * config.duplicated_block_penalty;
     }
@@ -548,6 +557,74 @@ fn known_arg_use_score(func: &Function, known_arg_mask: u128) -> usize {
         })
         .map(|(_, &arg)| func.dfg.users_num(arg).min(4))
         .sum()
+}
+
+/// Returns whether any of `known_args` flows through pure/phi operations into a
+/// conditional branch or `br_table` inside a loop of `callee_ref`. This
+/// prevents `specialize_const_loop_callees` from bloating code when an
+/// immediate argument only feeds loop data (e.g. a salt or accumulator) without
+/// affecting loop control flow.
+fn known_args_affect_loop_control(
+    module: &Module,
+    callee: Option<&Function>,
+    callee_ref: FuncRef,
+    known_args: &[(usize, Immediate)],
+) -> bool {
+    let check = |func: &Function| -> bool {
+        let mut cfg = ControlFlowGraph::default();
+        cfg.compute(func);
+        let mut dom = DomTree::default();
+        dom.compute(&cfg);
+        let mut lpt = LoopTree::default();
+        lpt.compute(&cfg, &dom);
+
+        if lpt.loops().next().is_none() {
+            return false;
+        }
+
+        let mut seen: FxHashSet<sonatina_ir::ValueId> = FxHashSet::default();
+        let mut worklist: Vec<sonatina_ir::ValueId> = Vec::new();
+        for &(index, _) in known_args {
+            if let Some(&arg) = func.arg_values.get(index)
+                && seen.insert(arg)
+            {
+                worklist.push(arg);
+            }
+        }
+
+        while let Some(val) = worklist.pop() {
+            for &user in func.dfg.users(val) {
+                if !func.layout.is_inst_inserted(user) {
+                    continue;
+                }
+                let block = func.layout.inst_block(user);
+                if lpt.loop_of_block(block).is_some()
+                    && let Some(bi) = func.dfg.branch_info(user)
+                    && !matches!(bi.branch_kind(), control_flow::BranchKind::Jump(_))
+                {
+                    return true;
+                }
+                if func.dfg.is_phi(user) || func.dfg.has_value_semantics(user) {
+                    for &res in func.dfg.inst_results(user) {
+                        if seen.insert(res) {
+                            worklist.push(res);
+                        }
+                    }
+                }
+            }
+        }
+        false
+    };
+
+    callee.map_or_else(
+        || {
+            module
+                .func_store
+                .try_view(callee_ref, check)
+                .unwrap_or(false)
+        },
+        check,
+    )
 }
 
 fn get_inlinee_summary(

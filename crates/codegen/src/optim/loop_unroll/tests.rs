@@ -1231,3 +1231,67 @@ return v1;
     });
     assert_eq!(count_loops(&module, f), 1);
 }
+
+#[test]
+fn early_exit_loop_decays_back_edge_survival_probability() {
+    use sonatina_ir::module::FuncHints;
+
+    let unconditional_src = r#"
+target = "evm-ethereum-osaka"
+
+func public %f(v0.i256) -> i256 {
+block0:
+    jump block1;
+block1:
+    v1.i256 = phi (0.i256 block0) (v3 block1);
+    v2.i256 = phi (v0 block0) (v4 block1);
+    v4.i256 = add v2 v1;
+    v3.i256 = add v1 1.i256;
+    v5.i1 = lt v3 32.i256;
+    br v5 block1 block2;
+block2:
+    return v4;
+}
+"#;
+    let early_break_src = r#"
+target = "evm-ethereum-osaka"
+
+func public %f(v0.i256) -> i256 {
+block0:
+    jump block1;
+block1:
+    v1.i256 = phi (0.i256 block0) (v3 block3);
+    v2.i256 = phi (v0 block0) (v4 block3);
+    v4.i256 = add v2 v1;
+    v6.i1 = is_zero v4;
+    br v6 block2 block3;
+block3:
+    v3.i256 = add v1 1.i256;
+    v5.i1 = lt v3 32.i256;
+    br v5 block1 block2;
+block2:
+    return v4;
+}
+"#;
+
+    let uncond_mod = parse(unconditional_src);
+    let uncond_f = find_func(&uncond_mod, "f");
+    let uncond_est = uncond_mod.func_store.view(uncond_f, |f| {
+        super::estimate_loop_unroll_costs(f, FuncHints::empty())
+    })[0]
+        .1;
+
+    let break_mod = parse(early_break_src);
+    let break_f = find_func(&break_mod, "f");
+    let break_est = break_mod.func_store.view(break_f, |f| {
+        super::estimate_loop_unroll_costs(f, FuncHints::empty())
+    })[0]
+        .1;
+
+    assert!(
+        break_est.gas_saved_per_entry * 4 < uncond_est.gas_saved_per_entry,
+        "50%-per-iter dynamic early exit must decay survival probability (early={}, uncond={})",
+        break_est.gas_saved_per_entry,
+        uncond_est.gas_saved_per_entry
+    );
+}
