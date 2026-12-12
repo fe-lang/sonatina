@@ -1,5 +1,6 @@
 ---
 source: crates/codegen/tests/evm.rs
+assertion_line: 2835
 expression: "String::from_utf8(out).unwrap()"
 input_file: test_files/evm/fe_deposit_contract_unoptimized.sntn
 ---
@@ -20,7 +21,7 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=11 abs_words_end=0
 
 evm:
-  deploy: success reason=Return gas_used=1261998 gas_refunded=0 logs=0 output=create len=2353 addr=0xbd770416a3345f91e4b34576cb804a576fa48eb1
+  deploy: success reason=Return gas_used=1261926 gas_refunded=0 logs=0 output=create len=2353 addr=0xbd770416a3345f91e4b34576cb804a576fa48eb1
   case supports_interface_erc165: calldata_len=36 success reason=Return gas_used=21478 gas_refunded=0 logs=0 output=call len=32 tx_gas=21240 runtime_gas=238
   case supports_interface_deposit: calldata_len=36 success reason=Return gas_used=21508 gas_refunded=0 logs=0 output=call len=32 tx_gas=21240 runtime_gas=268
   case supports_interface_unknown: calldata_len=36 success reason=Return gas_used=21497 gas_refunded=0 logs=0 output=call len=32 tx_gas=21240 runtime_gas=257
@@ -362,31 +363,31 @@ contract_runtime_root_DepositContract:
     JUMP
   block38:
     JUMPDEST
-    PUSH1 0x20 (32)  // v200.i256 = add v133 32.i256;
+    PUSH1 0x20 (32)  // v201.i256 = add v133 32.i256;
     DUP9
     ADD
-    DUP1  // v201.i256 = evm_mload v200;
+    DUP1  // v202.i256 = evm_mload v201;
     MLOAD
-    PUSH2 0x100 (256)  // evm_mstore 256.i256 v201;
+    PUSH2 0x180 (384)  // evm_mstore 384.i256 v202;
     MSTORE
-    PUSH1 0x20 (32)  // v202.i256 = add v200 32.i256;
+    PUSH1 0x20 (32)  // v203.i256 = add v201 32.i256;
     DUP2
     ADD
-    SWAP1  // v203.i256 = lt v202 v200;
+    SWAP1  // v204.i256 = lt v203 v201;
     DUP2
     LT
-    PUSH1 __evm_shared_tail_1  // br v203 block39 block40;
+    PUSH1 __evm_shared_tail_1  // br v204 block39 block40;
     JUMPI
   block40:
-    MLOAD  // v204.i256 = evm_mload v202;
-    PUSH1 0x80 (128)  // v206.i256 = shr 128.i256 v204;
+    MLOAD  // v205.i256 = evm_mload v203;
+    PUSH1 0x80 (128)  // v207.i256 = shr 128.i256 v205;
     SHR
-    PUSH1 0x80 (128)  // v207.i256 = shl 128.i256 v206;
+    PUSH1 0x80 (128)  // v208.i256 = shl 128.i256 v207;
     SHL
-    PUSH2 0x120 (288)  // evm_mstore 288.i256 v207;
+    PUSH2 0x1a0 (416)  // evm_mstore 416.i256 v208;
     MSTORE
-    GAS  // v208.i256 = evm_gas;
-    PUSH2 0x100 (256)  // v209.i256 = evm_static_call v208 2.i256 256.i256 64.i256 256.i256 32.i256;
+    GAS  // v209.i256 = evm_gas;
+    PUSH2 0x180 (384)  // v210.i256 = evm_static_call v209 2.i256 384.i256 64.i256 384.i256 32.i256;
     PUSH1 0x40 (64)
     DUP2
     PUSH1 0x2 (2)
@@ -394,61 +395,61 @@ contract_runtime_root_DepositContract:
     SWAP5
     STATICCALL
     ISZERO
-    PUSH1 __evm_shared_tail_0  // br v209 block42 block41;
+    PUSH1 __evm_shared_tail_0  // br v210 block42 block41;
     JUMPI
   block42:
     JUMPDEST
-    RETURNDATASIZE  // v211.i256 = evm_return_data_size;
-    PUSH1 0x20 (32)  // v212.i256 = lt v211 32.i256;
+    RETURNDATASIZE  // v212.i256 = evm_return_data_size;
+    PUSH1 0x20 (32)  // v213.i256 = lt v212 32.i256;
     SWAP1
     LT
-    PUSH1 __evm_shared_tail_0  // br v212 block43 block44;
+    PUSH1 __evm_shared_tail_0  // br v213 block43 block44;
     JUMPI
   block44:
-    PUSH2 0x100 (256)  // v213.i256 = evm_mload 256.i256;
+    PUSH2 0x180 (384)  // v214.i256 = evm_mload 384.i256;
     MLOAD
-    PUSH1 0x20 (32)  // v214.i256 = add v139 32.i256;
+    PUSH1 0x20 (32)  // v215.i256 = add v139 32.i256;
     DUP7
     ADD
-    MLOAD  // v215.i256 = evm_mload v214;
-    PUSH7 0xff00ff00ff00ff (71777214294589695)  // v216.i256 = and v192 71777214294589695.i256;
+    MLOAD  // v216.i256 = evm_mload v215;
+    PUSH7 0xff00ff00ff00ff (71777214294589695)  // v217.i256 = and v192 71777214294589695.i256;
     DUP4
     AND
-    PUSH1 0x8 (8)  // v217.i256 = shl 8.i256 v216;
+    PUSH1 0x8 (8)  // v218.i256 = shl 8.i256 v217;
     SHL
-    SWAP3  // v218.i256 = shr 8.i256 v192;
+    SWAP3  // v219.i256 = shr 8.i256 v192;
     PUSH1 0x8 (8)
     SHR
-    PUSH7 0xff00ff00ff00ff (71777214294589695)  // v219.i256 = and v218 71777214294589695.i256;
+    PUSH7 0xff00ff00ff00ff (71777214294589695)  // v220.i256 = and v219 71777214294589695.i256;
     AND
-    SWAP1  // v220.i256 = or v217 v219;
+    SWAP1  // v221.i256 = or v218 v220;
     SWAP3
     OR
-    PUSH6 0xffff0000ffff (281470681808895)  // v221.i256 = and v220 281470681808895.i256;
+    PUSH6 0xffff0000ffff (281470681808895)  // v222.i256 = and v221 281470681808895.i256;
     DUP2
     AND
-    PUSH1 0x10 (16)  // v222.i256 = shl 16.i256 v221;
+    PUSH1 0x10 (16)  // v223.i256 = shl 16.i256 v222;
     SHL
-    SWAP1  // v223.i256 = shr 16.i256 v220;
+    SWAP1  // v224.i256 = shr 16.i256 v221;
     PUSH1 0x10 (16)
     SHR
-    PUSH6 0xffff0000ffff (281470681808895)  // v224.i256 = and v223 281470681808895.i256;
+    PUSH6 0xffff0000ffff (281470681808895)  // v225.i256 = and v224 281470681808895.i256;
     AND
-    OR  // v225.i256 = or v222 v224;
-    DUP1  // v226.i256 = shl 32.i256 v225;
+    OR  // v226.i256 = or v223 v225;
+    DUP1  // v227.i256 = shl 32.i256 v226;
     PUSH1 0x20 (32)
     SHL
-    SWAP1  // v227.i256 = shr 32.i256 v225;
+    SWAP1  // v228.i256 = shr 32.i256 v226;
     PUSH1 0x20 (32)
     SHR
-    OR  // v228.i256 = or v226 v227;
-    PUSH1 0xc0 (192)  // v229.i256 = shl 192.i256 v228;
+    OR  // v229.i256 = or v227 v228;
+    PUSH1 0xc0 (192)  // v230.i256 = shl 192.i256 v229;
     SHL
-    PUSH1 0x20 (32)  // v230.i256 = add v146 32.i256;
+    PUSH1 0x20 (32)  // v231.i256 = add v146 32.i256;
     DUP5
     ADD
-    GAS  // v232.i256 = evm_gas;
-    PUSH2 0x140 (320)  // v233.i256 = evm_static_call v232 2.i256 v230 64.i256 320.i256 32.i256;
+    GAS  // v233.i256 = evm_gas;
+    PUSH2 0x140 (320)  // v234.i256 = evm_static_call v233 2.i256 v231 64.i256 320.i256 32.i256;
     PUSH1 0x40 (64)
     DUP4
     PUSH1 0x2 (2)
@@ -456,36 +457,36 @@ contract_runtime_root_DepositContract:
     SWAP5
     STATICCALL
     ISZERO
-    PUSH1 __evm_shared_tail_0  // br v233 block46 block45;
+    PUSH1 __evm_shared_tail_0  // br v234 block46 block45;
     JUMPI
   block46:
-    RETURNDATASIZE  // v235.i256 = evm_return_data_size;
-    PUSH1 0x20 (32)  // v236.i256 = lt v235 32.i256;
+    RETURNDATASIZE  // v236.i256 = evm_return_data_size;
+    PUSH1 0x20 (32)  // v237.i256 = lt v236 32.i256;
     SWAP1
     LT
-    PUSH1 __evm_shared_tail_0  // br v236 block47 block48;
+    PUSH1 __evm_shared_tail_0  // br v237 block47 block48;
     JUMPI
   block48:
-    PUSH2 0x140 (320)  // v237.i256 = evm_mload 320.i256;
+    PUSH2 0x140 (320)  // v238.i256 = evm_mload 320.i256;
     MLOAD
-    PUSH1 0x40 (64)  // v238.i256 = add v230 64.i256;
+    PUSH1 0x40 (64)  // v239.i256 = add v231 64.i256;
     DUP3
     ADD
-    SWAP2  // v239.i256 = lt v238 v230;
+    SWAP2  // v240.i256 = lt v239 v231;
     DUP3
     LT
-    PUSH1 __evm_shared_tail_1  // br v239 block49 block50;
+    PUSH1 __evm_shared_tail_1  // br v240 block49 block50;
     JUMPI
   block50:
-    SWAP1  // v240.i256 = evm_mload v238;
+    SWAP1  // v241.i256 = evm_mload v239;
     MLOAD
-    PUSH2 0x140 (320)  // evm_mstore 320.i256 v240;
+    PUSH2 0x140 (320)  // evm_mstore 320.i256 v241;
     MSTORE
     PUSH0  // evm_mstore 352.i256 0.i256;
     PUSH2 0x160 (352)
     MSTORE
-    GAS  // v242.i256 = evm_gas;
-    PUSH2 0x140 (320)  // v243.i256 = evm_static_call v242 2.i256 320.i256 64.i256 320.i256 32.i256;
+    GAS  // v243.i256 = evm_gas;
+    PUSH2 0x140 (320)  // v244.i256 = evm_static_call v243 2.i256 320.i256 64.i256 320.i256 32.i256;
     PUSH1 0x40 (64)
     DUP2
     PUSH1 0x2 (2)
@@ -493,25 +494,25 @@ contract_runtime_root_DepositContract:
     SWAP5
     STATICCALL
     ISZERO
-    PUSH1 __evm_shared_tail_0  // br v243 block52 block51;
+    PUSH1 __evm_shared_tail_0  // br v244 block52 block51;
     JUMPI
   block52:
-    RETURNDATASIZE  // v245.i256 = evm_return_data_size;
-    PUSH1 0x20 (32)  // v246.i256 = lt v245 32.i256;
+    RETURNDATASIZE  // v246.i256 = evm_return_data_size;
+    PUSH1 0x20 (32)  // v247.i256 = lt v246 32.i256;
     SWAP1
     LT
-    PUSH1 __evm_shared_tail_0  // br v246 block53 block54;
+    PUSH1 __evm_shared_tail_0  // br v247 block53 block54;
     JUMPI
   block54:
-    PUSH2 0x140 (320)  // v247.i256 = evm_mload 320.i256;
+    PUSH2 0x140 (320)  // v248.i256 = evm_mload 320.i256;
     MLOAD
-    SWAP1  // evm_mstore 320.i256 v237;
+    SWAP1  // evm_mstore 320.i256 v238;
     PUSH2 0x140 (320)
     MSTORE
-    PUSH2 0x160 (352)  // evm_mstore 352.i256 v247;
+    PUSH2 0x160 (352)  // evm_mstore 352.i256 v248;
     MSTORE
-    GAS  // v248.i256 = evm_gas;
-    PUSH2 0x140 (320)  // v249.i256 = evm_static_call v248 2.i256 320.i256 64.i256 320.i256 32.i256;
+    GAS  // v249.i256 = evm_gas;
+    PUSH2 0x140 (320)  // v250.i256 = evm_static_call v249 2.i256 320.i256 64.i256 320.i256 32.i256;
     PUSH1 0x40 (64)
     DUP2
     PUSH1 0x2 (2)
@@ -519,26 +520,26 @@ contract_runtime_root_DepositContract:
     SWAP5
     STATICCALL
     ISZERO
-    PUSH1 __evm_shared_tail_0  // br v249 block56 block55;
+    PUSH1 __evm_shared_tail_0  // br v250 block56 block55;
     JUMPI
   block56:
-    RETURNDATASIZE  // v251.i256 = evm_return_data_size;
-    PUSH1 0x20 (32)  // v252.i256 = lt v251 32.i256;
+    RETURNDATASIZE  // v252.i256 = evm_return_data_size;
+    PUSH1 0x20 (32)  // v253.i256 = lt v252 32.i256;
     SWAP1
     LT
-    PUSH1 __evm_shared_tail_0  // br v252 block57 block58;
+    PUSH1 __evm_shared_tail_0  // br v253 block57 block58;
     JUMPI
   block58:
-    PUSH2 0x140 (320)  // v253.i256 = evm_mload 320.i256;
+    PUSH2 0x140 (320)  // v254.i256 = evm_mload 320.i256;
     MLOAD
-    SWAP2  // evm_mstore 384.i256 v213;
-    PUSH2 0x180 (384)
+    SWAP2  // evm_mstore 256.i256 v214;
+    PUSH2 0x100 (256)
     MSTORE
-    SWAP2  // evm_mstore 416.i256 v215;
-    PUSH2 0x1a0 (416)
+    SWAP2  // evm_mstore 288.i256 v216;
+    PUSH2 0x120 (288)
     MSTORE
     GAS  // v256.i256 = evm_gas;
-    PUSH2 0x180 (384)  // v257.i256 = evm_static_call v256 2.i256 384.i256 64.i256 384.i256 32.i256;
+    PUSH2 0x100 (256)  // v257.i256 = evm_static_call v256 2.i256 256.i256 64.i256 256.i256 32.i256;
     PUSH1 0x40 (64)
     DUP2
     PUSH1 0x2 (2)
@@ -556,16 +557,16 @@ contract_runtime_root_DepositContract:
     PUSH1 __evm_shared_tail_0  // br v260 block61 block62;
     JUMPI
   block62:
-    PUSH2 0x180 (384)  // v261.i256 = evm_mload 384.i256;
+    PUSH2 0x100 (256)  // v261.i256 = evm_mload 256.i256;
     MLOAD
-    DUP3  // evm_mstore 384.i256 v229;
-    PUSH2 0x180 (384)
+    DUP3  // evm_mstore 256.i256 v230;
+    PUSH2 0x100 (256)
     MSTORE
-    SWAP1  // evm_mstore 416.i256 v253;
-    PUSH2 0x1a0 (416)
+    SWAP1  // evm_mstore 288.i256 v254;
+    PUSH2 0x120 (288)
     MSTORE
     GAS  // v262.i256 = evm_gas;
-    PUSH2 0x180 (384)  // v263.i256 = evm_static_call v262 2.i256 384.i256 64.i256 384.i256 32.i256;
+    PUSH2 0x100 (256)  // v263.i256 = evm_static_call v262 2.i256 256.i256 64.i256 256.i256 32.i256;
     PUSH1 0x40 (64)
     DUP2
     PUSH1 0x2 (2)
@@ -583,15 +584,15 @@ contract_runtime_root_DepositContract:
     PUSH1 __evm_shared_tail_0  // br v266 block65 block66;
     JUMPI
   block66:
-    PUSH2 0x180 (384)  // v267.i256 = evm_mload 384.i256;
+    PUSH2 0x100 (256)  // v267.i256 = evm_mload 256.i256;
     MLOAD
-    SWAP1  // evm_mstore 384.i256 v261;
-    PUSH2 0x180 (384)
+    SWAP1  // evm_mstore 256.i256 v261;
+    PUSH2 0x100 (256)
     MSTORE
-    PUSH2 0x1a0 (416)  // evm_mstore 416.i256 v267;
+    PUSH2 0x120 (288)  // evm_mstore 288.i256 v267;
     MSTORE
     GAS  // v268.i256 = evm_gas;
-    PUSH2 0x180 (384)  // v269.i256 = evm_static_call v268 2.i256 384.i256 64.i256 384.i256 32.i256;
+    PUSH2 0x100 (256)  // v269.i256 = evm_static_call v268 2.i256 256.i256 64.i256 256.i256 32.i256;
     PUSH1 0x40 (64)
     DUP2
     PUSH1 0x2 (2)
@@ -609,7 +610,7 @@ contract_runtime_root_DepositContract:
     PUSH1 __evm_shared_tail_0  // br v272 block69 block70;
     JUMPI
   block70:
-    PUSH2 0x180 (384)  // v273.i256 = evm_mload 384.i256;
+    PUSH2 0x100 (256)  // v273.i256 = evm_mload 256.i256;
     MLOAD
     PUSH1 0x64 (100)  // v275.i256 = evm_calldata_load 100.i256;
     CALLDATALOAD
@@ -658,7 +659,7 @@ contract_runtime_root_DepositContract:
     PUSH1 0x20 (32)  // v288.i256 = add v286 32.i256;
     DUP2
     ADD
-    SWAP3  // evm_mstore v288 v229;
+    SWAP3  // evm_mstore v288 v230;
     SWAP1
     SWAP3
     MSTORE

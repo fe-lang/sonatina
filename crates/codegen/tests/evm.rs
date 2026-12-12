@@ -2533,10 +2533,35 @@ fn test_evm(fixture: Fixture<&str>) {
     let backend = evm_test_backend(opt_pipeline, stackify_reach_depth)
         .with_stackify_trace_capture(emit_stackify_trace);
 
-    let prepared = backend.prepare_section(SectionWorkModule::from_roots(
+    let reachable = sonatina_codegen::machinst::lower::build_section_membership(
         &parsed.module,
         func_order[0],
-        &func_order[1..],
+        &[],
+        &[],
+    );
+    let mut extra_includes: Vec<_> = parsed
+        .module
+        .objects
+        .values()
+        .flat_map(|obj| obj.sections.iter())
+        .flat_map(|sec| sec.directives.iter())
+        .filter_map(|dir| match dir {
+            sonatina_ir::object::Directive::Include(f) => Some(*f),
+            _ => None,
+        })
+        .filter(|f| *f != func_order[0] && func_order.contains(f))
+        .collect();
+    for &f in &func_order[1..] {
+        if !reachable.funcs.contains(&f) && !extra_includes.contains(&f) {
+            extra_includes.push(f);
+        }
+    }
+
+    let prepared = backend.prepare_section(SectionWorkModule::from_module_subset(
+        &parsed.module,
+        &func_order,
+        func_order[0],
+        &extra_includes,
         &[],
     ));
     if let Some(expected) = expected_error {

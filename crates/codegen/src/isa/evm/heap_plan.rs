@@ -466,6 +466,8 @@ mod tests {
             transient_mallocs: FxHashSet::default(),
             malloc_escape_kinds: FxHashMap::default(),
             return_escape_caller_abs_words: 0,
+            scratch_zero_word_weight: 0,
+            stable_zero_word_weight: 0,
         }
     }
 

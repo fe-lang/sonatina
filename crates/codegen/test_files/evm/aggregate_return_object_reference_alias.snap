@@ -1,6 +1,6 @@
 ---
 source: crates/codegen/tests/evm.rs
-assertion_line: 2136
+assertion_line: 2835
 expression: "String::from_utf8(out).unwrap()"
 input_file: test_files/evm/aggregate_return_object_reference_alias.sntn
 ---
@@ -20,4 +20,4 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
 
 evm:
-  case mutate_returned_reference: calldata_len=0 success reason=Return gas_used=21147 gas_refunded=0 logs=0 output=call len=32 tx_gas=21000 runtime_gas=147
+  case mutate_returned_reference: calldata_len=0 success reason=Return gas_used=21141 gas_refunded=0 logs=0 output=call len=32 tx_gas=21000 runtime_gas=141

@@ -1,43 +1,44 @@
 ---
 source: crates/codegen/tests/evm.rs
+assertion_line: 2835
 expression: "String::from_utf8(out).unwrap()"
 input_file: test_files/evm/final_spill_share_entry_loop.sntn
 ---
 evm.config: stack_reach=4 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false mem_plan_detail=true
 
 object: Contract
-  section runtime: 252 bytes
-  total: 252 bytes
+  section runtime: 240 bytes
+  total: 240 bytes
 
 functions:
-  mem: global_dyn_base=0x180 arena_base=0xa0 scratch_peak_words=2 stable_chain_peak_words=5
+  mem: global_dyn_base=0x120 arena_base=0x40 scratch_peak_words=2 stable_chain_peak_words=5
   entry: ir_blocks=1 ir_insts=9 vcode_ops=34 fixups=2 imm_bytes=7
-    mem: scratch_words=0 stable_words=1 stable_mode=StableAbs(base=0xe0) entry_abs_words=2 abs_words_end=3
+    mem: scratch_words=0 stable_words=1 stable_mode=StableAbs(base=0x80) entry_abs_words=2 abs_words_end=3
   spin: ir_blocks=4 ir_insts=40 vcode_ops=150 fixups=6 imm_bytes=28
-    mem: scratch_words=0 stable_words=4 stable_mode=StableAbs(base=0x100) entry_abs_words=3 abs_words_end=7
+    mem: scratch_words=0 stable_words=4 stable_mode=StableAbs(base=0xa0) entry_abs_words=3 abs_words_end=7
   one: ir_blocks=1 ir_insts=3 vcode_ops=8 fixups=0 imm_bytes=3
     mem: scratch_words=2 stable_words=0 stable_mode=None entry_abs_words=7 abs_words_end=2
 
 mem plan detail:
-evm mem plan: global_dyn_base=0x180 arena_base=0xa0 scratch_peak_words=2 stable_chain_peak_words=5
-evm mem plan: entry scratch_words=0 stable_words=1 stable_mode=StableAbs(base=0xe0) entry_abs_words=2 abs_words_end=3
-evm mem plan: spin scratch_words=0 stable_words=4 stable_mode=StableAbs(base=0x100) entry_abs_words=3 abs_words_end=7
+evm mem plan: global_dyn_base=0x120 arena_base=0x40 scratch_peak_words=2 stable_chain_peak_words=5
+evm mem plan: entry scratch_words=0 stable_words=1 stable_mode=StableAbs(base=0x80) entry_abs_words=2 abs_words_end=3
+evm mem plan: spin scratch_words=0 stable_words=4 stable_mode=StableAbs(base=0xa0) entry_abs_words=3 abs_words_end=7
   scratch_spill v0 slot=0 addr=0x0
   scratch_spill v1 slot=1 addr=0x20
   scratch_spill v18 slot=1 addr=0x20
   scratch_spill v20 slot=0 addr=0x0
-  spill v2 offset_words=0 loc=StableAbs(0) addr=0x100
-  spill v3 offset_words=1 loc=StableAbs(1) addr=0x120
-  spill v4 offset_words=2 loc=StableAbs(2) addr=0x140
-  spill v5 offset_words=3 loc=StableAbs(3) addr=0x160
-  spill v22 offset_words=0 loc=StableAbs(0) addr=0x100
-  spill v24 offset_words=1 loc=StableAbs(1) addr=0x120
-  spill v30 offset_words=2 loc=StableAbs(2) addr=0x140
+  spill v2 offset_words=0 loc=StableAbs(0) addr=0xa0
+  spill v3 offset_words=1 loc=StableAbs(1) addr=0xc0
+  spill v4 offset_words=2 loc=StableAbs(2) addr=0xe0
+  spill v5 offset_words=3 loc=StableAbs(3) addr=0x100
+  spill v22 offset_words=0 loc=StableAbs(0) addr=0xa0
+  spill v24 offset_words=1 loc=StableAbs(1) addr=0xc0
+  spill v30 offset_words=2 loc=StableAbs(2) addr=0xe0
 evm mem plan: one scratch_words=2 stable_words=0 stable_mode=None entry_abs_words=7 abs_words_end=2
 
 
 evm:
-  case ok: calldata_len=32 success reason=Return gas_used=22205 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=1065
+  case ok: calldata_len=32 success reason=Return gas_used=22196 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=1056
 
 
 --------------- DEBUG ---------------
@@ -48,7 +49,7 @@ entry:
     PUSH0  // v1.i256 = evm_calldata_load v0;
     CALLDATALOAD
     PUSH0  // evm_mstore v2 v0;
-    PUSH1 0xe0 (224)
+    PUSH1 0x80 (128)
     MSTORE
     PUSH1 0x1 (1)  // v4.i256 = add v1 v3;
     DUP2
@@ -63,7 +64,7 @@ entry:
     PUSH1 0x4 (4)
     ADD
     SWAP2  // v11.i256 = call %spin v2 v1 v4 v6 v8 v10;
-    PUSH1 0xe0 (224)
+    PUSH1 0x80 (128)
     SWAP4
     PUSH0
     CALLDATALOAD
@@ -91,16 +92,16 @@ spin:
     PUSH1 0x20 (32)
     MSTORE
     DUP3
-    PUSH2 0x100 (256)
+    PUSH1 0xa0 (160)
     MSTORE
     DUP4
-    PUSH2 0x120 (288)
+    PUSH1 0xc0 (192)
     MSTORE
     DUP5
-    PUSH2 0x140 (320)
+    PUSH1 0xe0 (224)
     MSTORE
     DUP6
-    PUSH2 0x160 (352)
+    PUSH2 0x100 (256)
     MSTORE
     POP  // jump block0;
     POP
@@ -117,16 +118,16 @@ spin:
     PUSH1 FuncRef(1)
     JUMP
     JUMPDEST
-    PUSH2 0x160 (352)  // v28.i256 = add v5 v7;
+    PUSH2 0x100 (256)  // v28.i256 = add v5 v7;
     MLOAD
     ADD
-    PUSH2 0x140 (320)  // v29.i256 = add v28 v4;
+    PUSH1 0xe0 (224)  // v29.i256 = add v28 v4;
     MLOAD
     ADD
-    PUSH2 0x120 (288)  // v30.i256 = add v29 v3;
+    PUSH1 0xc0 (192)  // v30.i256 = add v29 v3;
     MLOAD
     ADD
-    PUSH2 0x100 (256)  // v31.i256 = add v30 v2;
+    PUSH1 0xa0 (160)  // v31.i256 = add v30 v2;
     MLOAD
     ADD
     PUSH1 0x20 (32)  // v32.i256 = add v31 v1;
@@ -162,13 +163,13 @@ spin:
     DUP4
     ADD
     DUP1
-    PUSH2 0x100 (256)
+    PUSH1 0xa0 (160)
     MSTORE
     DUP4  // v21.i256 = add v15 v11;
     PUSH1 0x4 (4)
     ADD
     DUP1
-    PUSH2 0x120 (288)
+    PUSH1 0xc0 (192)
     MSTORE
     SWAP4  // v23.i256 = add v15 v22;
     DUP1
@@ -181,7 +182,7 @@ spin:
     DUP4
     ADD
     DUP1
-    PUSH2 0x140 (320)
+    PUSH1 0xe0 (224)
     MSTORE
     SWAP3  // v13.i256 = add v15 v12;
     PUSH1 0x8 (8)
@@ -196,17 +197,17 @@ spin:
     PUSH0  // v35.i256 = add v34 v19;
     MLOAD
     ADD
-    PUSH2 0x100 (256)  // v36.i256 = add v35 v10;
+    PUSH1 0xa0 (160)  // v36.i256 = add v35 v10;
     MLOAD
     ADD
-    PUSH2 0x120 (288)  // v37.i256 = add v36 v21;
+    PUSH1 0xc0 (192)  // v37.i256 = add v36 v21;
     MLOAD
     ADD
     DUP4  // v38.i256 = add v37 v23;
     ADD
     DUP3  // v39.i256 = add v38 v25;
     ADD
-    PUSH2 0x140 (320)  // v40.i256 = add v39 v27;
+    PUSH1 0xe0 (224)  // v40.i256 = add v39 v27;
     MLOAD
     ADD
     DUP2  // v41.i256 = add v40 v13;
@@ -242,9 +243,9 @@ one:
   block0:
     JUMPDEST
     PUSH1 0x1 (1)  // evm_mstore v0 v1;
-    PUSH1 0xa0 (160)
+    PUSH1 0x40 (64)
     MSTORE
-    PUSH1 0xa0 (160)  // v2.i256 = evm_mload v0;
+    PUSH1 0x40 (64)  // v2.i256 = evm_mload v0;
     MLOAD
     SWAP1  // return v2;
     JUMP

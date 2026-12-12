@@ -144,6 +144,21 @@ pub struct SemanticFuncPlan {
     pub transient_mallocs: FxHashSet<InstId>,
     pub malloc_escape_kinds: FxHashMap<InstId, MallocEscapeKind>,
     pub return_escape_caller_abs_words: u32,
+    pub(crate) scratch_zero_word_weight: u64,
+    pub(crate) stable_zero_word_weight: u64,
+}
+
+impl SemanticFuncPlan {
+    /// Highest access weight among non-empty static objects placed at absolute
+    /// word 0 of the arena in this function.
+    pub(crate) fn zero_word_object_weight(&self) -> u64 {
+        let stable = if matches!(self.stable_mode, StableMode::StableAbs { base_word: 0 }) {
+            self.stable_zero_word_weight
+        } else {
+            0
+        };
+        self.scratch_zero_word_weight.max(stable)
+    }
 }
 
 /// Frame-shape queries shared by the semantic and machine plans.
@@ -389,6 +404,8 @@ mod tests {
             transient_mallocs: FxHashSet::default(),
             malloc_escape_kinds: FxHashMap::default(),
             return_escape_caller_abs_words: 0,
+            scratch_zero_word_weight: 0,
+            stable_zero_word_weight: 0,
         }
     }
 
@@ -667,6 +684,23 @@ fn compute_program_memory_plan_from_stacks(
             alloca_loc.insert(*inst, loc);
         }
 
+        let mut scratch_zero_word_weight: u64 = 0;
+        let mut stable_zero_word_weight: u64 = 0;
+        for obj in &stack.objects {
+            if obj.size_words == 0 {
+                continue;
+            }
+            match obj_loc.get(&obj.id).copied() {
+                Some(ObjLoc::ScratchAbs(0)) => {
+                    scratch_zero_word_weight = scratch_zero_word_weight.max(obj.access_weight);
+                }
+                Some(ObjLoc::StableAbs(0)) => {
+                    stable_zero_word_weight = stable_zero_word_weight.max(obj.access_weight);
+                }
+                _ => {}
+            }
+        }
+
         funcs_plan.insert(
             func,
             SemanticFuncPlan {
@@ -682,6 +716,8 @@ fn compute_program_memory_plan_from_stacks(
                 transient_mallocs: FxHashSet::default(),
                 malloc_escape_kinds: FxHashMap::default(),
                 return_escape_caller_abs_words: 0,
+                scratch_zero_word_weight,
+                stable_zero_word_weight,
             },
         );
     }

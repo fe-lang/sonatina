@@ -74,10 +74,12 @@ pub(crate) fn allocation_addresses(
     module: &Module,
     funcs: &[FuncRef],
     entry: FuncRef,
+    includes: &[FuncRef],
     analyses: &FxHashMap<FuncRef, FuncPreAnalysis>,
 ) -> FxHashMap<FuncRef, BitSet<ValueId>> {
     let mut calls: Vec<(FuncRef, FuncRef, SmallVec<[ValueId; 8]>)> = Vec::new();
-    let mut unseen_callers = FxHashSet::from_iter([entry]);
+    let mut unseen_callers: FxHashSet<FuncRef> =
+        iter::once(entry).chain(includes.iter().copied()).collect();
     for &func in funcs {
         module.func_store.view(func, |function| {
             for inst in function.layout.iter_all_insts() {

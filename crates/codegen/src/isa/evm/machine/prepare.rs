@@ -103,6 +103,7 @@ pub(crate) fn prepare_machine_stackify_analyses(
                     &fixed_slots,
                     &slot_writes,
                     analysis_scratch_arena_effects,
+                    placement.preserve_hot_zero_word,
                     &mut search_cache,
                 )
             });
@@ -155,6 +156,7 @@ pub(crate) fn prepare_machine_stackify_analyses(
     Ok(analyses)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn prepare_machine_stackify_analysis(
     function: &mut sonatina_ir::Function,
     func: FuncRef,
@@ -162,6 +164,7 @@ fn prepare_machine_stackify_analysis(
     fixed_slots: &FixedSlotSummaries,
     slot_writes: &FxHashMap<FuncRef, SlotBytes>,
     scratch_arena_effects: &FxHashSet<FuncRef>,
+    preserve_hot_zero_word: bool,
     search_cache: &mut StackifySearchCache,
 ) -> Result<MachineStackifyAnalysis, String> {
     let _span = trace_span!("sonatina.codegen.evm.machine.prepare_stackify_func").entered();
@@ -209,9 +212,11 @@ fn prepare_machine_stackify_analysis(
         backend.stackify_reach_depth,
     )
     .with_search_profile(backend.stackify_search_profile)
-    .with_scratch_slots(barred)
     .with_hot_immediate_caching()
     .with_entry_stack_record(backend.record_lowering);
+    if !preserve_hot_zero_word {
+        builder = builder.with_scratch_slots(barred);
+    }
 
     if backend.immediate_materialization_mode == ImmediateMaterializationMode::Size {
         builder = builder

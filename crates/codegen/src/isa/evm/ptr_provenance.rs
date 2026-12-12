@@ -302,7 +302,7 @@ impl Provenance {
     /// An argument counts only if `arg_names_allocation` says every caller
     /// passes such an address.
     pub(crate) fn names_allocation(&self, arg_names_allocation: impl Fn(u32) -> bool) -> bool {
-        !self.is_empty()
+        self.may_hold_pointer()
             && !self.raw
             && !self.may_reference_unknown_local()
             && self.arg_memory.is_empty()
@@ -1402,8 +1402,18 @@ pub(crate) fn compute_provenance(
                     EvmInstKind::ExtractValue(ev) => {
                         let _ = next.union_with(&info.value[*ev.dest()]);
                     }
+                    EvmInstKind::Sub(sub) => {
+                        let lhs = &info.value[*sub.lhs()];
+                        let rhs = &info.value[*sub.rhs()];
+                        let _ = next.union_with(lhs);
+                        let _ = next.union_with(rhs);
+                        next.imprecise = true;
+                        // Subtracting a pointer (e.g. `p - q`) yields an
+                        // integer difference rather than a guaranteed
+                        // allocation address.
+                        next.raw = (lhs.raw && rhs.raw) || rhs.may_hold_pointer();
+                    }
                     EvmInstKind::Add(_)
-                    | EvmInstKind::Sub(_)
                     | EvmInstKind::Mul(_)
                     | EvmInstKind::And(_)
                     | EvmInstKind::Or(_)

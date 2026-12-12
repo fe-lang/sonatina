@@ -1,9 +1,9 @@
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use sonatina_ir::{
-    Function, InstId, InstSetExt, Type, Value, ValueId,
+    Function, InstId, InstSetExt, Module, Type, Value, ValueId,
     inst::evm::inst_set::EvmInstKind,
     isa::{Isa, evm::Evm},
-    module::ModuleCtx,
+    module::{FuncRef, ModuleCtx},
 };
 
 use super::{memory_plan::WORD_BYTES, prepare::value_imm_u32};
@@ -13,11 +13,79 @@ struct PrivateMallocUseInfo {
     requires_exact_heap_base: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PrivateOrigin {
+    Malloc(InstId),
+    Arg(ValueId),
+}
+
+#[derive(Clone, Copy)]
+enum AllocExtent {
+    Value(ValueId),
+    Bytes(u32),
+}
+
+impl AllocExtent {
+    fn bytes(self, function: &Function) -> Option<u32> {
+        match self {
+            Self::Value(value) => value_imm_u32(function, value),
+            Self::Bytes(bytes) => Some(bytes),
+        }
+    }
+
+    fn matches_value(self, value: ValueId) -> bool {
+        matches!(self, Self::Value(alloc_size) if alloc_size == value)
+    }
+}
+
+/// Memoized minimum required byte extent (or `None` if unbounded/escaping) for
+/// each `(callee, arg_idx)` pair analyzed by
+/// [`PrivateMallocUseAnalysis::analyze_bounded_private_address_uses_interprocedural`].
+#[derive(Default)]
+pub(crate) struct PrivateArgExtentCache {
+    cache: FxHashMap<(FuncRef, usize), Option<u32>>,
+}
+
+struct InterprocCtx<'a> {
+    module: &'a Module,
+    funcs: &'a FxHashSet<FuncRef>,
+    visiting: FxHashSet<(FuncRef, usize)>,
+    cache: &'a mut PrivateArgExtentCache,
+    hit_cycle: bool,
+}
+
+impl InterprocCtx<'_> {
+    fn callee_required_bytes(&mut self, callee: FuncRef, arg_idx: usize, isa: &Evm) -> Option<u32> {
+        if let Some(&cached) = self.cache.cache.get(&(callee, arg_idx)) {
+            return cached;
+        }
+        if !self.visiting.insert((callee, arg_idx)) {
+            self.hit_cycle = true;
+            return None;
+        }
+        let prev_hit_cycle = self.hit_cycle;
+        self.hit_cycle = false;
+        let result = self.module.func_store.view(callee, |callee_fn| {
+            let param = *callee_fn.arg_values.get(arg_idx)?;
+            let callee_uses =
+                PrivateMallocUseAnalysis::from_arg(callee_fn, &self.module.ctx, isa, param);
+            callee_uses.analyze_bounded_uses_impl(AllocExtent::Bytes(u32::MAX), false, Some(self))
+        });
+        self.visiting.remove(&(callee, arg_idx));
+        let cycle_in_subtree = self.hit_cycle;
+        self.hit_cycle |= prev_hit_cycle;
+        if !cycle_in_subtree {
+            self.cache.cache.insert((callee, arg_idx), result);
+        }
+        result
+    }
+}
+
 pub(crate) struct PrivateMallocUseAnalysis<'a> {
     function: &'a Function,
     module: &'a ModuleCtx,
     isa: &'a Evm,
-    pub(crate) malloc: InstId,
+    origin: PrivateOrigin,
     derived_values: FxHashSet<ValueId>,
 }
 
@@ -32,18 +100,36 @@ impl<'a> PrivateMallocUseAnalysis<'a> {
             function,
             module,
             isa,
-            malloc,
+            origin: PrivateOrigin::Malloc(malloc),
             derived_values: function.dfg.inst_results(malloc).iter().copied().collect(),
         };
         analysis.compute_derived_values();
         analysis
     }
 
+    fn from_arg(function: &'a Function, module: &'a ModuleCtx, isa: &'a Evm, arg: ValueId) -> Self {
+        let mut derived_values = FxHashSet::default();
+        derived_values.insert(arg);
+        let mut analysis = Self {
+            function,
+            module,
+            isa,
+            origin: PrivateOrigin::Arg(arg),
+            derived_values,
+        };
+        analysis.compute_derived_values();
+        analysis
+    }
+
+    pub(crate) fn is_origin_inst(&self, inst: InstId) -> bool {
+        matches!(self.origin, PrivateOrigin::Malloc(malloc) if malloc == inst)
+    }
+
     fn analyze_private_address_uses(&self) -> Option<PrivateMallocUseInfo> {
         let mut requires_exact_heap_base = false;
         for block in self.function.layout.iter_block() {
             for inst in self.function.layout.iter_inst(block) {
-                if inst != self.malloc && self.inst_uses_derived_value(inst) {
+                if !self.is_origin_inst(inst) && self.inst_uses_derived_value(inst) {
                     requires_exact_heap_base |= self.use_requires_exact_heap_base(inst)?;
                 }
             }
@@ -59,15 +145,54 @@ impl<'a> PrivateMallocUseAnalysis<'a> {
         alloc_size: ValueId,
         exact_heap_base: bool,
     ) -> Option<()> {
+        self.analyze_bounded_uses_impl(AllocExtent::Value(alloc_size), exact_heap_base, None)
+            .map(|_| ())
+    }
+
+    /// Like [`Self::analyze_bounded_private_address_uses`], additionally
+    /// allowing derived pointers to be passed as arguments to private callees
+    /// in `funcs` when every callee access stays within the remaining bytes of
+    /// the allocation and does not observe or escape the pointer.
+    pub(crate) fn analyze_bounded_private_address_uses_interprocedural(
+        &self,
+        module: &Module,
+        funcs: &FxHashSet<FuncRef>,
+        alloc_size: ValueId,
+        cache: &mut PrivateArgExtentCache,
+    ) -> Option<()> {
+        let mut interproc = InterprocCtx {
+            module,
+            funcs,
+            visiting: FxHashSet::default(),
+            cache,
+            hit_cycle: false,
+        };
+        self.analyze_bounded_uses_impl(AllocExtent::Value(alloc_size), false, Some(&mut interproc))
+            .map(|_| ())
+    }
+
+    fn analyze_bounded_uses_impl(
+        &self,
+        alloc_size: AllocExtent,
+        exact_heap_base: bool,
+        mut interproc: Option<&mut InterprocCtx<'_>>,
+    ) -> Option<u32> {
+        let mut max_end = 0u32;
         for block in self.function.layout.iter_block() {
             for inst in self.function.layout.iter_inst(block) {
-                if inst != self.malloc && self.inst_uses_derived_value(inst) {
-                    self.private_use_is_bounded(inst, alloc_size, exact_heap_base)?;
+                if !self.is_origin_inst(inst) && self.inst_uses_derived_value(inst) {
+                    let end = self.private_use_is_bounded(
+                        inst,
+                        alloc_size,
+                        exact_heap_base,
+                        interproc.as_deref_mut(),
+                    )?;
+                    max_end = max_end.max(end);
                 }
             }
         }
 
-        Some(())
+        Some(max_end)
     }
 
     fn compute_derived_values(&mut self) {
@@ -76,7 +201,7 @@ impl<'a> PrivateMallocUseAnalysis<'a> {
             changed = false;
             for block in self.function.layout.iter_block() {
                 for inst in self.function.layout.iter_inst(block) {
-                    if inst != self.malloc && self.inst_uses_derived_value(inst) {
+                    if !self.is_origin_inst(inst) && self.inst_uses_derived_value(inst) {
                         changed |= self.add_address_derived_results(inst);
                     }
                 }
@@ -145,16 +270,17 @@ impl<'a> PrivateMallocUseAnalysis<'a> {
     fn private_use_is_bounded(
         &self,
         inst: InstId,
-        alloc_size: ValueId,
+        alloc_size: AllocExtent,
         exact_heap_base: bool,
-    ) -> Option<()> {
+        interproc: Option<&mut InterprocCtx<'_>>,
+    ) -> Option<u32> {
         if self.inst_derives_address(inst) {
             if let Some(flag) = self.checked_overflow_flag(inst)
                 && self.value_is_used(flag)
             {
                 return None;
             }
-            return Some(());
+            return Some(0);
         }
 
         match self.resolve(inst) {
@@ -164,8 +290,9 @@ impl<'a> PrivateMallocUseAnalysis<'a> {
                 self.static_overflow_predicate_is_false(
                     *lt.lhs(),
                     *lt.rhs(),
-                    value_imm_u32(self.function, alloc_size)?,
+                    alloc_size.bytes(self.function)?,
                 )
+                .map(|()| 0)
             }
             EvmInstKind::Mload(mload) => {
                 self.typed_addr_range_within_alloc(*mload.addr(), *mload.ty(), alloc_size)
@@ -222,8 +349,11 @@ impl<'a> PrivateMallocUseAnalysis<'a> {
                 {
                     return None;
                 }
-                self.value_addr_range_within_alloc(*copy.dest(), *copy.len(), alloc_size)?;
-                self.value_addr_range_within_alloc(*copy.addr(), *copy.len(), alloc_size)
+                let dst_end =
+                    self.value_addr_range_within_alloc(*copy.dest(), *copy.len(), alloc_size)?;
+                let src_end =
+                    self.value_addr_range_within_alloc(*copy.addr(), *copy.len(), alloc_size)?;
+                Some(dst_end.max(src_end))
             }
             EvmInstKind::EvmLog0(log) if !self.derived_values.contains(log.len()) => {
                 self.value_addr_range_within_alloc(*log.addr(), *log.len(), alloc_size)
@@ -341,6 +471,29 @@ impl<'a> PrivateMallocUseAnalysis<'a> {
             EvmInstKind::EvmRevert(revert) if !self.derived_values.contains(revert.len()) => {
                 self.value_addr_range_within_alloc(*revert.addr(), *revert.len(), alloc_size)
             }
+            EvmInstKind::Call(call) => {
+                let interproc = interproc?;
+                let callee = *call.callee();
+                if !interproc.funcs.contains(&callee) {
+                    return None;
+                }
+                let total_bytes = alloc_size.bytes(self.function)?;
+                let mut max_end = 0u32;
+                for (arg_idx, &arg) in call.args().iter().enumerate() {
+                    if !self.derived_values.contains(&arg) {
+                        continue;
+                    }
+                    let offset = u32::try_from(self.derived_const_offset(arg)?).ok()?;
+                    let callee_required =
+                        interproc.callee_required_bytes(callee, arg_idx, self.isa)?;
+                    let end = offset.checked_add(callee_required)?;
+                    if end > total_bytes {
+                        return None;
+                    }
+                    max_end = max_end.max(end);
+                }
+                Some(max_end)
+            }
             _ => None,
         }
     }
@@ -351,43 +504,50 @@ impl<'a> PrivateMallocUseAnalysis<'a> {
         arg_len: ValueId,
         ret_addr: ValueId,
         ret_len: ValueId,
-        alloc_size: ValueId,
-    ) -> Option<()> {
+        alloc_size: AllocExtent,
+    ) -> Option<u32> {
         if self.derived_values.contains(&arg_addr)
             && !self.derived_values.contains(&ret_addr)
             && value_imm_u32(self.function, ret_len) != Some(0)
         {
             return None;
         }
-        self.value_addr_range_within_alloc(arg_addr, arg_len, alloc_size)?;
-        self.value_addr_range_within_alloc(ret_addr, ret_len, alloc_size)
+        let arg_end = self.value_addr_range_within_alloc(arg_addr, arg_len, alloc_size)?;
+        let ret_end = self.value_addr_range_within_alloc(ret_addr, ret_len, alloc_size)?;
+        Some(arg_end.max(ret_end))
     }
 
     fn typed_addr_range_within_alloc(
         &self,
         addr: ValueId,
         ty: Type,
-        alloc_size: ValueId,
-    ) -> Option<()> {
+        alloc_size: AllocExtent,
+    ) -> Option<u32> {
         let size = u32::try_from(self.module.size_of(ty).ok()?).ok()?;
         self.addr_range_within_alloc(addr, size, alloc_size)
     }
 
-    fn addr_range_within_alloc(&self, addr: ValueId, len: u32, alloc_size: ValueId) -> Option<()> {
+    fn addr_range_within_alloc(
+        &self,
+        addr: ValueId,
+        len: u32,
+        alloc_size: AllocExtent,
+    ) -> Option<u32> {
         if len == 0 || !self.derived_values.contains(&addr) {
-            return Some(());
+            return Some(0);
         }
 
         let offset = u32::try_from(self.derived_const_offset(addr)?).ok()?;
-        (offset.checked_add(len)? <= value_imm_u32(self.function, alloc_size)?).then_some(())
+        let end = offset.checked_add(len)?;
+        (end <= alloc_size.bytes(self.function)?).then_some(end)
     }
 
     fn value_addr_range_within_alloc(
         &self,
         addr: ValueId,
         len: ValueId,
-        alloc_size: ValueId,
-    ) -> Option<()> {
+        alloc_size: AllocExtent,
+    ) -> Option<u32> {
         if self.derived_values.contains(&len) {
             return None;
         }
@@ -395,13 +555,13 @@ impl<'a> PrivateMallocUseAnalysis<'a> {
             return self.addr_range_within_alloc(addr, bytes, alloc_size);
         }
         if !self.derived_values.contains(&addr) {
-            return Some(());
+            return Some(0);
         }
 
         // A dynamic or symbolic extent is bounded when it is exactly the
         // allocation's extent and the access starts at its base. Cyclic or
         // mixed-origin pointer phis cannot establish this exact base.
-        (len == alloc_size && self.derived_const_offset(addr) == Some(0)).then_some(())
+        (alloc_size.matches_value(len) && self.derived_const_offset(addr) == Some(0)).then_some(0)
     }
 
     fn derived_const_offset(&self, value: ValueId) -> Option<i64> {
@@ -417,59 +577,65 @@ impl<'a> PrivateMallocUseAnalysis<'a> {
             return None;
         }
 
-        let offset = match self.function.dfg.get_value(value)? {
-            Value::Inst {
-                inst, result_idx, ..
-            } if *inst == self.malloc && *result_idx == 0 => 0,
-            Value::Inst {
-                inst, result_idx, ..
-            } => match self.resolve(*inst) {
-                EvmInstKind::Bitcast(cast) => {
-                    self.derived_const_offset_impl(*cast.from(), visiting)?
-                }
-                EvmInstKind::IntToPtr(cast) => {
-                    self.derived_const_offset_impl(*cast.from(), visiting)?
-                }
-                EvmInstKind::PtrToInt(cast) => {
-                    self.derived_const_offset_impl(*cast.from(), visiting)?
-                }
-                EvmInstKind::Add(add) => self.add_const_offset(*add.lhs(), *add.rhs(), visiting)?,
-                EvmInstKind::Sub(sub) => {
-                    let lhs = self.derived_const_offset_impl(*sub.lhs(), visiting)?;
-                    let rhs = i64::from(value_imm_u32(self.function, *sub.rhs())?);
-                    lhs.checked_sub(rhs)?
-                }
-                EvmInstKind::Uaddo(add) if *result_idx == 0 => {
-                    self.add_const_offset(*add.lhs(), *add.rhs(), visiting)?
-                }
-                EvmInstKind::Saddo(add) if *result_idx == 0 => {
-                    self.add_const_offset(*add.lhs(), *add.rhs(), visiting)?
-                }
-                EvmInstKind::Usubo(sub) if *result_idx == 0 => {
-                    let lhs = self.derived_const_offset_impl(*sub.lhs(), visiting)?;
-                    let rhs = i64::from(value_imm_u32(self.function, *sub.rhs())?);
-                    lhs.checked_sub(rhs)?
-                }
-                EvmInstKind::Ssubo(sub) if *result_idx == 0 => {
-                    let lhs = self.derived_const_offset_impl(*sub.lhs(), visiting)?;
-                    let rhs = i64::from(value_imm_u32(self.function, *sub.rhs())?);
-                    lhs.checked_sub(rhs)?
-                }
-                EvmInstKind::Phi(phi) => {
-                    let mut args = phi.args().iter();
-                    let (first, _) = args.next()?;
-                    let first_offset = self.derived_const_offset_impl(*first, visiting)?;
-                    if args.all(|(arg, _)| {
-                        self.derived_const_offset_impl(*arg, visiting) == Some(first_offset)
-                    }) {
-                        first_offset
-                    } else {
-                        return None;
+        let offset = if matches!(self.origin, PrivateOrigin::Arg(arg) if arg == value) {
+            0
+        } else {
+            match self.function.dfg.get_value(value)? {
+                Value::Inst {
+                    inst, result_idx, ..
+                } if self.is_origin_inst(*inst) && *result_idx == 0 => 0,
+                Value::Inst {
+                    inst, result_idx, ..
+                } => match self.resolve(*inst) {
+                    EvmInstKind::Bitcast(cast) => {
+                        self.derived_const_offset_impl(*cast.from(), visiting)?
                     }
-                }
+                    EvmInstKind::IntToPtr(cast) => {
+                        self.derived_const_offset_impl(*cast.from(), visiting)?
+                    }
+                    EvmInstKind::PtrToInt(cast) => {
+                        self.derived_const_offset_impl(*cast.from(), visiting)?
+                    }
+                    EvmInstKind::Add(add) => {
+                        self.add_const_offset(*add.lhs(), *add.rhs(), visiting)?
+                    }
+                    EvmInstKind::Sub(sub) => {
+                        let lhs = self.derived_const_offset_impl(*sub.lhs(), visiting)?;
+                        let rhs = i64::from(value_imm_u32(self.function, *sub.rhs())?);
+                        lhs.checked_sub(rhs)?
+                    }
+                    EvmInstKind::Uaddo(add) if *result_idx == 0 => {
+                        self.add_const_offset(*add.lhs(), *add.rhs(), visiting)?
+                    }
+                    EvmInstKind::Saddo(add) if *result_idx == 0 => {
+                        self.add_const_offset(*add.lhs(), *add.rhs(), visiting)?
+                    }
+                    EvmInstKind::Usubo(sub) if *result_idx == 0 => {
+                        let lhs = self.derived_const_offset_impl(*sub.lhs(), visiting)?;
+                        let rhs = i64::from(value_imm_u32(self.function, *sub.rhs())?);
+                        lhs.checked_sub(rhs)?
+                    }
+                    EvmInstKind::Ssubo(sub) if *result_idx == 0 => {
+                        let lhs = self.derived_const_offset_impl(*sub.lhs(), visiting)?;
+                        let rhs = i64::from(value_imm_u32(self.function, *sub.rhs())?);
+                        lhs.checked_sub(rhs)?
+                    }
+                    EvmInstKind::Phi(phi) => {
+                        let mut args = phi.args().iter();
+                        let (first, _) = args.next()?;
+                        let first_offset = self.derived_const_offset_impl(*first, visiting)?;
+                        if args.all(|(arg, _)| {
+                            self.derived_const_offset_impl(*arg, visiting) == Some(first_offset)
+                        }) {
+                            first_offset
+                        } else {
+                            return None;
+                        }
+                    }
+                    _ => return None,
+                },
                 _ => return None,
-            },
-            _ => return None,
+            }
         };
         visiting.remove(&value);
         Some(offset)
