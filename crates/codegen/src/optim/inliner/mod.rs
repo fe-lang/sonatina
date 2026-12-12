@@ -183,9 +183,8 @@ pub struct InlinerConfig {
     pub loop_calls_skip_multi_use_penalty: bool,
     pub loop_penalty: i32,
     /// Waive `loop_penalty` for small private callees when a call site passes
-    /// known immediate arguments that actually flow into a loop header phi or
-    /// loop branch/switch condition, while still enforcing size, depth, and
-    /// growth budgets.
+    /// known immediate arguments that flow into a loop branch/switch condition,
+    /// while still enforcing size, depth, and growth budgets.
     pub specialize_const_loop_callees: bool,
     pub scalarization_bonus_cap: i32,
     pub scalarization_helper_cluster_bonus: i32,

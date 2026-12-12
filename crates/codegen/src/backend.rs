@@ -2,7 +2,7 @@ use sonatina_ir::Module;
 
 use crate::{
     compile::OptLevel,
-    optim::{Pipeline, pipeline::PipelineRunReport},
+    optim::{Pipeline, loop_unroll::RuntimeSizeBudget, pipeline::PipelineRunReport},
 };
 
 /// Options shared by the optimization pipeline and target backend.
@@ -11,15 +11,29 @@ pub struct BackendOptions {
     pub opt_level: OptLevel,
 }
 
-/// Action requested by a backend when a compiled artifact still exceeds a
-/// target runtime size limit after Tier 1 backend-only recovery.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// State passed to [`Backend::next_size_retry_after_compile`] after a
+/// compilation pass.
+#[derive(Debug, Clone, Copy)]
+pub struct SizeRetryContext<'a> {
+    pub options: &'a BackendOptions,
+    pub current_budget: &'a RuntimeSizeBudget,
+    pub report: &'a PipelineRunReport,
+    pub tier2_attempts: usize,
+    pub tier1_ran: bool,
+}
+
+/// Action requested by a backend when a compiled artifact exceeds a target
+/// runtime size limit.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SizeRetryAction {
     /// Tier 2: restore the pre-growth IR snapshot and re-run only the growth
-    /// phase with a calibrated tighter byte budget.
-    TightenGrowth { next_budget: usize },
+    /// phase with calibrated per-section tighter byte budgets.
+    TightenGrowth { next_budget: RuntimeSizeBudget },
+    /// Tier 1: re-lower overflowing runtime sections using the min-size backend
+    /// without altering the optimized IR.
+    BackendSizeRecovery,
     /// Tier 3: restore the pre-opt IR snapshot and re-run with full size
-    /// inlining and size backend recovery.
+    /// inlining and min-size backend recovery.
     FullSizeFallback,
 }
 
@@ -44,9 +58,20 @@ pub trait Backend {
         options: &BackendOptions,
     ) -> Result<Self::Artifact, Vec<Self::Error>>;
 
+    /// Compile a module with explicit control over whether Tier 1 backend-only
+    /// size recovery is enabled during this compilation pass.
+    fn compile_module_with_recovery(
+        &self,
+        module: &Module,
+        options: &BackendOptions,
+        _allow_backend_size_recovery: bool,
+    ) -> Result<Self::Artifact, Vec<Self::Error>> {
+        self.compile_module(module, options)
+    }
+
     /// Initial target size budget used when Tier 2/3 post-layout size-budget
     /// recovery is enabled, or `None` when not used by this backend.
-    fn initial_size_budget(&self, _options: &BackendOptions) -> Option<usize> {
+    fn initial_size_budget(&self, _options: &BackendOptions) -> Option<RuntimeSizeBudget> {
         None
     }
 
@@ -58,7 +83,11 @@ pub trait Backend {
 
     /// Growth and finalization portion of the optimization pipeline run after
     /// [`Self::pre_growth_pipeline`] and re-run during Tier 2 recovery.
-    fn growth_pipeline(&self, options: &BackendOptions, _runtime_size_budget: usize) -> Pipeline {
+    fn growth_pipeline(
+        &self,
+        options: &BackendOptions,
+        _runtime_size_budget: &RuntimeSizeBudget,
+    ) -> Pipeline {
         self.pipeline(options)
     }
 
@@ -76,17 +105,34 @@ pub trait Backend {
         self.compile_module(module, options)
     }
 
-    /// Inspect `artifact` after compilation (including Tier 1 backend recovery)
-    /// and return a Tier 2 or Tier 3 retry action if a runtime section still
-    /// exceeds its target size limit.
+    /// Whether the backend should defer Tier 1 backend size recovery on the
+    /// initial attempt so Tier 2 unroll-budget tightening can run first.
+    fn defer_backend_size_recovery(
+        &self,
+        _options: &BackendOptions,
+        _report: &PipelineRunReport,
+    ) -> bool {
+        false
+    }
+
+    /// Inspect `artifact` after compilation and return the next Tier 2, Tier 1,
+    /// or Tier 3 retry action if a runtime section still exceeds its size cap.
     fn next_size_retry_after_compile(
         &self,
         _module: &Module,
         _artifact: &Self::Artifact,
-        _current_budget: usize,
-        _report: PipelineRunReport,
-        _attempt: usize,
+        _ctx: &SizeRetryContext<'_>,
     ) -> Option<SizeRetryAction> {
         None
+    }
+
+    /// Emit diagnostics if any runtime section in `artifact` still exceeds the
+    /// configured size limit after all recovery tiers have completed.
+    fn report_size_overflow(
+        &self,
+        _module: &Module,
+        _options: &BackendOptions,
+        _artifact: &Self::Artifact,
+    ) {
     }
 }

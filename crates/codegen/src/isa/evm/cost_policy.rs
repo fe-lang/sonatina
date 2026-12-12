@@ -129,26 +129,6 @@ impl RunsTarget {
             Self::MaxRuntime => Self::Finite(COLD_FUNC_MAX_RUNTIME_RUNS),
         }
     }
-
-    /// Scales `self` by a fixed-point execution frequency `freq / freq_scale`.
-    /// Zero frequency always collapses to `Finite(0)` (pure deploy-size).
-    pub const fn scaled_by_freq(self, freq: u64, freq_scale: u64) -> Self {
-        if freq == 0 {
-            return Self::Finite(0);
-        }
-        match self {
-            Self::Finite(n) => {
-                let scaled = ((n as u128).saturating_mul(freq as u128)) / (freq_scale as u128);
-                let clamped = if scaled > u64::MAX as u128 {
-                    u64::MAX
-                } else {
-                    scaled as u64
-                };
-                Self::Finite(clamped)
-            }
-            Self::MaxRuntime => Self::MaxRuntime,
-        }
-    }
 }
 
 impl fmt::Display for RunsTarget {
@@ -247,10 +227,21 @@ impl EvmCostPolicy {
     }
 
     /// Proactive IR byte budget derived from `max_runtime_bytes`, reserving
-    /// [`INITIAL_RUNTIME_BUDGET_HEADROOM`] bytes for layout and stack routing.
+    /// [`INITIAL_RUNTIME_BUDGET_HEADROOM`] bytes for layout and stack routing
+    /// (or `limit / 8` when `limit <= INITIAL_RUNTIME_BUDGET_HEADROOM`, staying
+    /// at least 1 byte whenever `limit > 0`).
     pub const fn proactive_runtime_budget(&self) -> usize {
         match self.max_runtime_bytes {
-            Some(limit) => limit.saturating_sub(INITIAL_RUNTIME_BUDGET_HEADROOM),
+            Some(0) => 0,
+            Some(limit) => {
+                let headroom = if limit > INITIAL_RUNTIME_BUDGET_HEADROOM {
+                    INITIAL_RUNTIME_BUDGET_HEADROOM
+                } else {
+                    limit / 8
+                };
+                let budget = limit.saturating_sub(headroom);
+                if budget == 0 { 1 } else { budget }
+            }
             None => usize::MAX,
         }
     }
@@ -264,13 +255,13 @@ impl EvmCostPolicy {
     }
 }
 
-/// Returns the smallest `runs` value at which a positive-growth,
-/// positive-savings transformation becomes profitable
-/// (`gas_saved * runs > 200 * bytes_added`).
+/// Returns the smallest `runs` value at which a gas-saving transformation
+/// becomes profitable (`gas_saved * runs > 200 * bytes_added`).
 ///
 /// Returns `Some(0)` if the transformation shrinks code without losing gas,
-/// `Some(1)` if it saves gas with zero growth, and `None` if it never pays
-/// for positive `runs`.
+/// `Some(1)` if it saves gas with zero growth, and `None` when `gas_saved <= 0`
+/// (including size-saving transforms with negative `gas_saved`, which only pay
+/// *below* an upper-bound run count rather than above a minimum).
 pub fn breakeven_runs(gas_saved: i64, bytes_added: i64) -> Option<u64> {
     if bytes_added < 0 && gas_saved >= 0 {
         return Some(0);
@@ -393,6 +384,38 @@ mod tests {
         assert_eq!(
             RunsTarget::Finite(320).for_func_hints(FuncHints::empty()),
             RunsTarget::Finite(320)
+        );
+    }
+
+    #[test]
+    fn proactive_runtime_budget_handles_small_caps() {
+        assert_eq!(
+            EvmCostPolicy::balanced().proactive_runtime_budget(),
+            EIP170_RUNTIME_LIMIT - INITIAL_RUNTIME_BUDGET_HEADROOM
+        );
+        assert_eq!(
+            EvmCostPolicy::balanced()
+                .with_max_runtime_bytes(Some(500))
+                .proactive_runtime_budget(),
+            438
+        );
+        assert_eq!(
+            EvmCostPolicy::balanced()
+                .with_max_runtime_bytes(Some(1))
+                .proactive_runtime_budget(),
+            1
+        );
+        assert_eq!(
+            EvmCostPolicy::balanced()
+                .with_max_runtime_bytes(Some(0))
+                .proactive_runtime_budget(),
+            0
+        );
+        assert_eq!(
+            EvmCostPolicy::balanced()
+                .with_max_runtime_bytes(None)
+                .proactive_runtime_budget(),
+            usize::MAX
         );
     }
 }

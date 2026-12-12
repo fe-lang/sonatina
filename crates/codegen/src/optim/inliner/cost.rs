@@ -160,6 +160,7 @@ pub(super) type KnownArgs = SmallVec<[(usize, Immediate); 4]>;
 pub(super) struct SummaryCache {
     bodies: FxHashMap<SummaryKey, InlineeSummary>,
     bound: FxHashMap<SummaryKey, FxHashMap<KnownArgs, InlineeSummary>>,
+    loop_control_args: FxHashMap<SummaryKey, u128>,
 }
 
 impl SummaryCache {
@@ -167,6 +168,7 @@ impl SummaryCache {
     pub(super) fn invalidate(&mut self, key: SummaryKey) {
         self.bodies.remove(&key);
         self.bound.remove(&key);
+        self.loop_control_args.remove(&key);
     }
 }
 
@@ -307,8 +309,14 @@ pub(super) fn decide_inline(
     let waive_loop_penalty = config.specialize_const_loop_callees
         && summary.has_loop
         && module.ctx.func_linkage(request.callee_ref) == Linkage::Private
-        && !ctx.known_args.is_empty()
-        && known_args_affect_loop_control(module, callee, request.callee_ref, ctx.known_args);
+        && request.known_arg_mask != 0
+        && known_args_affect_loop_control(
+            module,
+            summary_cache,
+            callee,
+            request.callee_ref,
+            request.known_arg_mask,
+        );
 
     let threshold = if (summary.has_loop && !waive_loop_penalty) || summary.calls > 0 {
         config.inline_threshold_cold
@@ -559,72 +567,93 @@ fn known_arg_use_score(func: &Function, known_arg_mask: u128) -> usize {
         .sum()
 }
 
-/// Returns whether any of `known_args` flows through pure/phi operations into a
-/// conditional branch or `br_table` inside a loop of `callee_ref`. This
-/// prevents `specialize_const_loop_callees` from bloating code when an
+/// Returns whether any argument bit set in `known_arg_mask` flows through
+/// pure/phi operations into a conditional branch or `br_table` inside a loop
+/// of `callee_ref`. Cached per callee body in `summary_cache`.
+///
+/// This prevents `specialize_const_loop_callees` from bloating code when an
 /// immediate argument only feeds loop data (e.g. a salt or accumulator) without
 /// affecting loop control flow.
 fn known_args_affect_loop_control(
     module: &Module,
+    summary_cache: &mut SummaryCache,
     callee: Option<&Function>,
     callee_ref: FuncRef,
-    known_args: &[(usize, Immediate)],
+    known_arg_mask: u128,
 ) -> bool {
-    let check = |func: &Function| -> bool {
-        let mut cfg = ControlFlowGraph::default();
-        cfg.compute(func);
-        let mut dom = DomTree::default();
-        dom.compute(&cfg);
-        let mut lpt = LoopTree::default();
-        lpt.compute(&cfg, &dom);
+    let key = match callee {
+        Some(_) => SummaryKey::Snapshot(callee_ref),
+        None => SummaryKey::Live(callee_ref),
+    };
+    let mask = *summary_cache
+        .loop_control_args
+        .entry(key)
+        .or_insert_with(|| {
+            let compute = |func: &Function| -> u128 {
+                let mut cfg = ControlFlowGraph::default();
+                cfg.compute(func);
+                let mut dom = DomTree::default();
+                dom.compute(&cfg);
+                let mut lpt = LoopTree::default();
+                lpt.compute(&cfg, &dom);
 
-        if lpt.loops().next().is_none() {
-            return false;
-        }
-
-        let mut seen: FxHashSet<sonatina_ir::ValueId> = FxHashSet::default();
-        let mut worklist: Vec<sonatina_ir::ValueId> = Vec::new();
-        for &(index, _) in known_args {
-            if let Some(&arg) = func.arg_values.get(index)
-                && seen.insert(arg)
-            {
-                worklist.push(arg);
-            }
-        }
-
-        while let Some(val) = worklist.pop() {
-            for &user in func.dfg.users(val) {
-                if !func.layout.is_inst_inserted(user) {
-                    continue;
+                if lpt.loops().next().is_none() {
+                    return 0;
                 }
-                let block = func.layout.inst_block(user);
-                if lpt.loop_of_block(block).is_some()
-                    && let Some(bi) = func.dfg.branch_info(user)
-                    && !matches!(bi.branch_kind(), control_flow::BranchKind::Jump(_))
-                {
-                    return true;
-                }
-                if func.dfg.is_phi(user) || func.dfg.has_value_semantics(user) {
-                    for &res in func.dfg.inst_results(user) {
-                        if seen.insert(res) {
-                            worklist.push(res);
+
+                let mut seen: FxHashSet<sonatina_ir::ValueId> = FxHashSet::default();
+                let mut worklist: Vec<sonatina_ir::ValueId> = Vec::new();
+                for block in func.layout.iter_block() {
+                    if lpt.loop_of_block(block).is_none() {
+                        continue;
+                    }
+                    let Some(term) = func.layout.last_inst_of(block) else {
+                        continue;
+                    };
+                    let Some(bi) = func.dfg.branch_info(term) else {
+                        continue;
+                    };
+                    if matches!(bi.branch_kind(), control_flow::BranchKind::Jump(_)) {
+                        continue;
+                    }
+                    func.dfg.inst(term).for_each_value(&mut |val| {
+                        if seen.insert(val) {
+                            worklist.push(val);
                         }
+                    });
+                }
+
+                let mut arg_mask = 0u128;
+                while let Some(val) = worklist.pop() {
+                    match func.dfg.value(val) {
+                        sonatina_ir::Value::Arg { idx, .. } => {
+                            if *idx < u128::BITS as usize {
+                                arg_mask |= 1u128 << *idx;
+                            }
+                        }
+                        sonatina_ir::Value::Inst { inst, .. }
+                            if func.layout.is_inst_inserted(*inst)
+                                && (func.dfg.is_phi(*inst)
+                                    || func.dfg.has_value_semantics(*inst)) =>
+                        {
+                            func.dfg.inst(*inst).for_each_value(&mut |op| {
+                                if seen.insert(op) {
+                                    worklist.push(op);
+                                }
+                            });
+                        }
+                        _ => {}
                     }
                 }
-            }
-        }
-        false
-    };
+                arg_mask
+            };
 
-    callee.map_or_else(
-        || {
-            module
-                .func_store
-                .try_view(callee_ref, check)
-                .unwrap_or(false)
-        },
-        check,
-    )
+            callee.map_or_else(
+                || module.func_store.try_view(callee_ref, compute).unwrap_or(0),
+                compute,
+            )
+        });
+    (mask & known_arg_mask) != 0
 }
 
 fn get_inlinee_summary(
