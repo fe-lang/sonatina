@@ -5142,3 +5142,70 @@ func public %entry() {
         assert_eq!(result, Ok(IrU256::from(66u64)), "{level:?}");
     }
 }
+
+#[test]
+fn alloc_backed_dynamic_terminal_payload_compiles_and_runs() {
+    let src = r#"
+target = "evm-ethereum-osaka"
+func inline(never) private %maybe_store(v0.i1) {
+block0:
+    br v0 block1 block2;
+block1:
+    evm_sstore 99.i256 1.i256;
+    jump block2;
+block2:
+    return;
+}
+func public %entry() {
+block0:
+    v500.*[i256; 4] = alloca [i256; 4];
+    v501.i256 = ptr_to_int v500 i256;
+    v100.i256 = evm_calldata_load 0.i256;
+    v0.i256 = and v100 127.i256;
+    mstore 0.i256 v0 i256;
+    mstore 32.i256 v0 i256;
+    v101.i256 = evm_calldata_load 32.i256;
+    v1.i256 = add v101 1.i256;
+    v102.i256 = evm_calldata_load 64.i256;
+    v2.i256 = add v102 1.i256;
+    v103.i256 = evm_calldata_load 96.i256;
+    v3.i256 = add v103 1.i256;
+    v104.i256 = evm_calldata_load 128.i256;
+    v4.i256 = add v104 1.i256;
+    v204.i256 = add v0 v4;
+    v203.i256 = add v204 v3;
+    v202.i256 = add v203 v2;
+    v201.i256 = add v202 v1;
+    evm_calldata_copy v501 v201 v0;
+    call %maybe_store 0.i1;
+    evm_return v501 v0;
+}
+object @Contract {
+    section runtime {
+        entry %entry;
+    }
+}
+"#;
+    let parsed = parse_sona(src);
+    let backend = evm_test_backend(EvmOptPipeline::O2, 2);
+    let artifact = compile_object(
+        &parsed.module,
+        &backend,
+        "Contract",
+        &CompileOptions::default(),
+    )
+    .expect("alloc-backed dynamic terminal payload must compile");
+    let runtime = &artifact.sections.values().next().unwrap().bytes;
+
+    for len in [0u64, 1, 2] {
+        let mut harness = EvmHarness::from_runtime(runtime);
+        let result = harness.call(&calldata_words(&[len]));
+        match result {
+            ExecutionResult::Success {
+                output: Output::Call(bytes),
+                ..
+            } => assert_eq!(bytes.as_ref(), vec![0u8; len as usize].as_slice()),
+            other => panic!("unexpected result for len={len}: {other:?}"),
+        }
+    }
+}

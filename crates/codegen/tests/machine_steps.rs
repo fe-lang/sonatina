@@ -11,16 +11,17 @@ use rayon::ThreadPoolBuilder;
 use sonatina_codegen::{
     EvmCompile, OptLevel,
     analysis::known_bits::KnownBitsQuery,
+    isa::evm::LateCleanupProfile,
     object::{
         ObjectArtifact,
         lowering::{
-            FuncSnap, GvnOperand, GvnTerm, MachinePassKind, MachineSteps, SectionLowering,
-            StepFacts,
+            FuncSnap, GvnOperand, GvnTerm, MachinePassKind, MachineStep, MachineSteps,
+            SectionLowering, StepFacts, StepKind,
         },
     },
 };
 use sonatina_ir::{
-    Function, InstId, U256, ValueId,
+    Function, Immediate, InstId, U256, ValueId,
     inst::{BinaryInstKind, InstClassKind, UnaryInstKind, evm::EvmMstore8},
 };
 use sonatina_parser::parse_module;
@@ -119,9 +120,7 @@ fn check_snap(snap: &FuncSnap, defs: &mut BTreeMap<u32, u32>) {
 /// The arguments of a function's text and the values its instruction lines
 /// define.
 fn func_values(text: &str) -> BTreeSet<u32> {
-    let header = text.lines().next().unwrap();
-    let args = header.split_once('(').unwrap().1.split(')').next().unwrap();
-    let args = args.split(", ").filter_map(|arg| {
+    let args = func_params(text).into_iter().filter_map(|arg| {
         let arg = arg.rsplit(' ').next()?.strip_prefix('v')?;
         arg.split('.').next()?.parse().ok()
     });
@@ -428,12 +427,220 @@ fn check_demanded(name: &str, function: &Function, demanded: &BTreeMap<ValueId, 
     }
 }
 
+fn func_params(text: &str) -> Vec<&str> {
+    let header = text.lines().next().unwrap();
+    let after_name = header.split_once('%').unwrap().1;
+    let args = after_name
+        .split_once('(')
+        .unwrap()
+        .1
+        .split(')')
+        .next()
+        .unwrap();
+    if args.is_empty() {
+        Vec::new()
+    } else {
+        args.split(", ").collect()
+    }
+}
+
+fn call_args<'a>(line: &'a str, callee: &str) -> Option<Vec<&'a str>> {
+    let rhs = line
+        .split_once(" = ")
+        .map_or(line, |(_, rhs)| rhs)
+        .strip_suffix(';')?;
+    let rest = rhs.strip_prefix("call %")?;
+    let mut parts = rest.split(' ');
+    (parts.next()? == callee).then(|| parts.collect())
+}
+
+/// Checks the `StepKind::ConstCallArgs` contract against `current` (the step
+/// input) and `step` (the step output): one callee with non-empty `const_args`,
+/// empty facts on every other function, every input call passing each listed
+/// immediate at its index (except self-recursive passthroughs), those
+/// parameters removed from the callee's output signature with their uses
+/// replaced, and those arguments removed from every output call.
+fn check_const_call_args_step(current: &BTreeMap<&str, &FuncSnap>, step: &MachineStep) {
+    let mut specialized = step
+        .funcs
+        .iter()
+        .filter(|func| !func.facts.const_args.is_empty());
+    let callee_step = specialized
+        .next()
+        .expect("ConstCallArgs step must list one specialized callee with const_args");
+    assert!(
+        specialized.next().is_none(),
+        "ConstCallArgs step must specialize exactly one callee"
+    );
+    let expected_facts = StepFacts {
+        const_args: callee_step.facts.const_args.clone(),
+        ..Default::default()
+    };
+    assert_eq!(callee_step.facts, expected_facts);
+    for func in &step.funcs {
+        if func.out.func != callee_step.out.func {
+            assert_eq!(
+                func.facts,
+                StepFacts::default(),
+                "{}: caller in ConstCallArgs step must have empty facts",
+                func.out.func
+            );
+        }
+    }
+
+    let callee = callee_step.out.func.as_str();
+    let in_callee = current[callee];
+    let in_params = func_params(&in_callee.text);
+    let out_params = func_params(&callee_step.out.text);
+
+    let mut removed = BTreeMap::new();
+    let mut prev_idx: Option<usize> = None;
+    for &(idx, imm) in &callee_step.facts.const_args {
+        let idx = idx as usize;
+        assert!(
+            idx < in_params.len(),
+            "{callee}: const_args index {idx} out of range for {} params",
+            in_params.len()
+        );
+        assert!(
+            prev_idx.is_none_or(|prev| prev < idx),
+            "{callee}: const_args indices must be strictly increasing"
+        );
+        prev_idx = Some(idx);
+        let ty = match imm {
+            Immediate::I1(_) => "i1",
+            Immediate::I8(_) => "i8",
+            Immediate::I16(_) => "i16",
+            Immediate::I32(_) => "i32",
+            Immediate::I64(_) => "i64",
+            Immediate::I128(_) => "i128",
+            Immediate::I256(_) => "i256",
+            Immediate::EnumTag { .. } => unreachable!("machine IR has no enum tags"),
+        };
+        removed.insert(idx, format!("{imm}.{ty}"));
+    }
+
+    let expected_out_params: Vec<_> = in_params
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| !removed.contains_key(idx))
+        .map(|(_, &param)| param)
+        .collect();
+    assert_eq!(
+        out_params, expected_out_params,
+        "{callee}: output signature does not match removed const_args"
+    );
+
+    let param_names: Vec<&str> = in_params
+        .iter()
+        .map(|param| param.rsplit(' ').next().unwrap().split('.').next().unwrap())
+        .collect();
+    let removed_vals: BTreeMap<&str, &str> = removed
+        .iter()
+        .map(|(&idx, imm)| (param_names[idx], imm.as_str()))
+        .collect();
+    for (_, lines) in block_lines(&callee_step.out.text) {
+        for line in lines {
+            for token in line.split([' ', ',', ';', '(', ')']) {
+                assert!(
+                    !removed_vals.contains_key(token),
+                    "{callee}: removed parameter {token} still appears in `{line}`"
+                );
+            }
+        }
+    }
+
+    let out_map: BTreeMap<&str, &FuncSnap> = step
+        .funcs
+        .iter()
+        .map(|func| (func.out.func.as_str(), &func.out))
+        .collect();
+    let mut saw_imm: BTreeMap<usize, bool> = removed.keys().map(|&idx| (idx, false)).collect();
+
+    for (&func_name, &in_snap) in current {
+        let in_calls: Vec<_> = block_lines(&in_snap.text)
+            .into_iter()
+            .flat_map(|(_, lines)| lines)
+            .filter_map(|line| call_args(line, callee))
+            .collect();
+        if in_calls.is_empty() {
+            assert!(
+                func_name == callee || !out_map.contains_key(func_name),
+                "{func_name}: listed in ConstCallArgs step for {callee} without calling it"
+            );
+            continue;
+        }
+        let out_snap = out_map
+            .get(func_name)
+            .unwrap_or_else(|| panic!("{func_name}: calls {callee} but missing from step"));
+        let out_calls: Vec<_> = block_lines(&out_snap.text)
+            .into_iter()
+            .flat_map(|(_, lines)| lines)
+            .filter_map(|line| call_args(line, callee))
+            .collect();
+        assert_eq!(
+            in_calls.len(),
+            out_calls.len(),
+            "{func_name}: call count to {callee} changed"
+        );
+        for (in_args, out_args) in in_calls.iter().zip(&out_calls) {
+            assert_eq!(
+                in_args.len(),
+                in_params.len(),
+                "{func_name}: call to {callee} has wrong arity"
+            );
+            for (&idx, imm) in &removed {
+                let actual = in_args[idx];
+                if func_name == callee && actual == param_names[idx] {
+                    continue;
+                }
+                assert_eq!(
+                    actual, imm,
+                    "{func_name}: call to {callee} passed `{actual}` instead of `{imm}` at arg {idx}"
+                );
+                saw_imm.insert(idx, true);
+            }
+            let expected_out: Vec<&str> = in_args
+                .iter()
+                .enumerate()
+                .filter(|(idx, _)| !removed.contains_key(idx))
+                .map(|(_, &arg)| {
+                    if func_name == callee {
+                        removed_vals.get(arg).copied().unwrap_or(arg)
+                    } else {
+                        arg
+                    }
+                })
+                .collect();
+            assert_eq!(
+                *out_args, expected_out,
+                "{func_name}: output call to {callee} args mismatch"
+            );
+        }
+    }
+
+    for (idx, seen) in saw_imm {
+        assert!(
+            seen,
+            "{callee}: const_args index {idx} had no call passing the immediate"
+        );
+    }
+}
+
 /// Composing `lowered` with the steps gives the functions of `machine_ir`,
 /// every snapshot passes `check_snap`, the facts of each step pass
 /// `check_facts`, and the passes that read function behavior list it for
 /// every function of the section.
 fn check_steps(lowering: &SectionLowering) {
     let steps = &lowering.machine_steps;
+    assert_eq!(
+        steps
+            .passes
+            .iter()
+            .any(|pass| pass.kind == MachinePassKind::ConstCallArgs),
+        steps.profile == LateCleanupProfile::Speed,
+        "ConstCallArgs pass must be recorded iff profile is Speed"
+    );
     let mut current: BTreeMap<_, _> = steps
         .lowered
         .iter()
@@ -473,6 +680,9 @@ fn check_steps(lowering: &SectionLowering) {
         }
         for step in &pass.steps {
             assert!(!step.funcs.is_empty(), "{:?}: an empty step", pass.kind);
+            if step.kind == StepKind::ConstCallArgs {
+                check_const_call_args_step(&current, step);
+            }
             for func in &step.funcs {
                 let name = func.out.func.as_str();
                 let input = current.get_mut(name).expect("a function of the section");
@@ -590,4 +800,122 @@ fn demanded_bits_of_a_masked_byte_store_are_a_post_fixpoint() {
 #[should_panic(expected = "needs 0xff")]
 fn demanded_bits_without_the_arguments_are_not() {
     check_masked_byte_store([0, 0, 255]);
+}
+
+fn check_const_call_args_repro(source: &str, expected_steps: usize, empty_funcs: &[&str]) {
+    let plain = compile(source, OptLevel::O2, false).expect("compiles");
+    let recorded = compile(source, OptLevel::O2, true).expect("compiles");
+    let plain_sec = plain[0].sections.values().next().unwrap();
+    let rec_sec = recorded[0].sections.values().next().unwrap();
+    assert_eq!(plain_sec.bytes, rec_sec.bytes);
+    let lowering = rec_sec.lowering.as_ref().unwrap();
+    check_steps(lowering);
+    let pass = lowering
+        .machine_steps
+        .passes
+        .iter()
+        .find(|p| p.kind == MachinePassKind::ConstCallArgs)
+        .expect("ConstCallArgs pass recorded");
+    assert_eq!(pass.steps.len(), expected_steps);
+    let machine = func_texts(&lowering.machine_ir);
+    for &func in empty_funcs {
+        assert!(
+            func_params(&machine[func]).is_empty(),
+            "{func}: expected all parameters removed:\n{}",
+            machine[func]
+        );
+    }
+}
+
+#[test]
+fn const_call_args_steps_check_cycle2_and_remove_all_bindable_params() {
+    check_const_call_args_repro(
+        r#"
+target = "evm-ethereum-osaka"
+func inline(never) private %leaf(v0.i256) {
+block0:
+    v1.i256 = add v0 2.i256;
+    evm_sstore 5.i256 v1;
+    return;
+}
+func inline(never) private %middle(v0.i256, v1.i256) {
+block0:
+    v2.i1 = is_zero v1;
+    br v2 block1 block2;
+block1:
+    call %middle v1 v1;
+    return;
+block2:
+    v3.i1 = is_zero v0;
+    br v3 block3 block4;
+block3:
+    evm_sstore 7.i256 9.i256;
+    jump block4;
+block4:
+    call %leaf v0;
+    return;
+}
+func inline(never) private %outer(v0.i256) {
+block0:
+    v1.i1 = is_zero v0;
+    br v1 block1 block2;
+block1:
+    call %middle v0 3.i256;
+    return;
+block2:
+    return;
+}
+func public %entry() {
+block0:
+    call %middle 3.i256 3.i256;
+    evm_stop;
+}
+object @Contract {
+    section runtime {
+        entry %entry;
+    }
+}
+"#,
+        3,
+        &["middle", "leaf"],
+    );
+}
+
+#[test]
+fn const_call_args_steps_check_round_and_remove_all_bindable_params() {
+    check_const_call_args_repro(
+        r#"
+target = "evm-ethereum-osaka"
+func inline(never) private %middle(v0.i256, v1.i256) {
+block0:
+    v2.i1 = is_zero v1;
+    br v2 block1 block2;
+block1:
+    call %middle v1 v1;
+    return;
+block2:
+    v3.i1 = is_zero v0;
+    br v3 block3 block4;
+block3:
+    evm_sstore 7.i256 9.i256;
+    jump block4;
+block4:
+    v4.i256 = add v0 2.i256;
+    evm_sstore 5.i256 v4;
+    return;
+}
+func public %entry() {
+block0:
+    call %middle 3.i256 3.i256;
+    evm_stop;
+}
+object @Contract {
+    section runtime {
+        entry %entry;
+    }
+}
+"#,
+        2,
+        &["middle"],
+    );
 }
