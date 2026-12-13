@@ -539,17 +539,6 @@ fn check_const_call_args_step(current: &BTreeMap<&str, &FuncSnap>, step: &Machin
         .iter()
         .map(|(&idx, imm)| (param_names[idx], imm.as_str()))
         .collect();
-    for (_, lines) in block_lines(&callee_step.out.text) {
-        for line in lines {
-            for token in line.split([' ', ',', ';', '(', ')']) {
-                assert!(
-                    !removed_vals.contains_key(token),
-                    "{callee}: removed parameter {token} still appears in `{line}`"
-                );
-            }
-        }
-    }
-
     let out_map: BTreeMap<&str, &FuncSnap> = step
         .funcs
         .iter()
@@ -557,66 +546,87 @@ fn check_const_call_args_step(current: &BTreeMap<&str, &FuncSnap>, step: &Machin
         .collect();
     let mut saw_imm: BTreeMap<usize, bool> = removed.keys().map(|&idx| (idx, false)).collect();
 
+    // Replay the step on every input function: substitute the immediates for
+    // the removed parameters in the callee, and drop the removed arguments of
+    // every call to it. The output must be exactly that, instruction for
+    // instruction.
     for (&func_name, &in_snap) in current {
-        let in_calls: Vec<_> = block_lines(&in_snap.text)
+        let mut changed = func_name == callee;
+        let expected: Vec<(u32, Vec<String>)> = block_lines(&in_snap.text)
             .into_iter()
-            .flat_map(|(_, lines)| lines)
-            .filter_map(|line| call_args(line, callee))
+            .map(|(block, lines)| {
+                let lines = lines
+                    .into_iter()
+                    .map(|orig| {
+                        let line: String = if func_name == callee {
+                            orig.split_inclusive([' ', ',', ';', '(', ')'])
+                                .map(|piece| {
+                                    let token = piece.trim_end_matches([' ', ',', ';', '(', ')']);
+                                    removed_vals.get(token).map_or(piece.to_string(), |imm| {
+                                        format!("{imm}{}", &piece[token.len()..])
+                                    })
+                                })
+                                .collect()
+                        } else {
+                            orig.to_string()
+                        };
+                        let Some(args) = call_args(&line, callee) else {
+                            return line;
+                        };
+                        let orig_args = call_args(orig, callee).unwrap();
+                        assert_eq!(
+                            args.len(),
+                            in_params.len(),
+                            "{func_name}: call to {callee} has wrong arity"
+                        );
+                        for (&idx, imm) in &removed {
+                            let actual = orig_args[idx];
+                            if func_name == callee && actual == param_names[idx] {
+                                continue;
+                            }
+                            assert_eq!(
+                                actual, imm,
+                                "{func_name}: call to {callee} passed `{actual}` instead of `{imm}` at arg {idx}"
+                            );
+                            saw_imm.insert(idx, true);
+                        }
+                        changed = true;
+                        let kept: String = args
+                            .iter()
+                            .enumerate()
+                            .filter(|(idx, _)| !removed.contains_key(idx))
+                            .map(|(_, arg)| format!(" {arg}"))
+                            .collect();
+                        let head = &line[..line.find("call %").unwrap()];
+                        format!("{head}call %{callee}{kept};")
+                    })
+                    .collect();
+                (block, lines)
+            })
             .collect();
-        if in_calls.is_empty() {
+        let Some(out_snap) = out_map.get(func_name) else {
             assert!(
-                func_name == callee || !out_map.contains_key(func_name),
-                "{func_name}: listed in ConstCallArgs step for {callee} without calling it"
+                !changed,
+                "{func_name}: calls {callee} but missing from step"
             );
             continue;
-        }
-        let out_snap = out_map
-            .get(func_name)
-            .unwrap_or_else(|| panic!("{func_name}: calls {callee} but missing from step"));
-        let out_calls: Vec<_> = block_lines(&out_snap.text)
+        };
+        assert!(
+            changed,
+            "{func_name}: listed in ConstCallArgs step for {callee} without calling it"
+        );
+        let actual: Vec<(u32, Vec<String>)> = block_lines(&out_snap.text)
             .into_iter()
-            .flat_map(|(_, lines)| lines)
-            .filter_map(|line| call_args(line, callee))
+            .map(|(block, lines)| (block, lines.into_iter().map(str::to_string).collect()))
             .collect();
         assert_eq!(
-            in_calls.len(),
-            out_calls.len(),
-            "{func_name}: call count to {callee} changed"
+            actual, expected,
+            "{func_name}: step output is not the replay"
         );
-        for (in_args, out_args) in in_calls.iter().zip(&out_calls) {
-            assert_eq!(
-                in_args.len(),
-                in_params.len(),
-                "{func_name}: call to {callee} has wrong arity"
-            );
-            for (&idx, imm) in &removed {
-                let actual = in_args[idx];
-                if func_name == callee && actual == param_names[idx] {
-                    continue;
-                }
-                assert_eq!(
-                    actual, imm,
-                    "{func_name}: call to {callee} passed `{actual}` instead of `{imm}` at arg {idx}"
-                );
-                saw_imm.insert(idx, true);
-            }
-            let expected_out: Vec<&str> = in_args
-                .iter()
-                .enumerate()
-                .filter(|(idx, _)| !removed.contains_key(idx))
-                .map(|(_, &arg)| {
-                    if func_name == callee {
-                        removed_vals.get(arg).copied().unwrap_or(arg)
-                    } else {
-                        arg
-                    }
-                })
-                .collect();
-            assert_eq!(
-                *out_args, expected_out,
-                "{func_name}: output call to {callee} args mismatch"
-            );
-        }
+        assert_eq!(
+            out_snap.insts, in_snap.insts,
+            "{func_name}: instructions changed"
+        );
     }
 
     for (idx, seen) in saw_imm {
@@ -825,6 +835,50 @@ fn check_const_call_args_repro(source: &str, expected_steps: usize, empty_funcs:
             machine[func]
         );
     }
+}
+
+#[test]
+#[should_panic(expected = "step output is not the replay")]
+fn const_call_args_step_with_another_immediate_is_rejected() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+func inline(never) private %leaf(v0.i256, v1.i256) {
+block0:
+    v2.i256 = add v0 v1;
+    evm_sstore 5.i256 v2;
+    return;
+}
+func public %entry() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    call %leaf 3.i256 v0;
+    evm_stop;
+}
+object @Contract {
+    section runtime {
+        entry %entry;
+    }
+}
+"#;
+    let recorded = compile(source, OptLevel::O2, true).expect("compiles");
+    let steps = machine_steps(&recorded)[0];
+    let current = steps
+        .lowered
+        .iter()
+        .map(|snap| (snap.func.as_str(), snap))
+        .collect();
+    let pass = &steps.passes[0];
+    assert_eq!(pass.kind, MachinePassKind::ConstCallArgs);
+    let mut step = pass.steps[0].clone();
+    check_const_call_args_step(&current, &step);
+    let leaf = step
+        .funcs
+        .iter_mut()
+        .find(|func| func.out.func == "leaf")
+        .unwrap();
+    assert!(leaf.out.text.contains("add 3.i256"), "{}", leaf.out.text);
+    leaf.out.text = leaf.out.text.replace("add 3.i256", "add 4.i256");
+    check_const_call_args_step(&current, &step);
 }
 
 #[test]
