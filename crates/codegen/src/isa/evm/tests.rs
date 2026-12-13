@@ -2455,40 +2455,6 @@ object @Contract {
 }
 
 #[test]
-fn dynamic_terminal_payload_rejects_clobbered_spilled_length() {
-    // The computed `v0` cannot rematerialize and is used below 20 later values,
-    // so it is spilled, and the terminal
-    // would reload it after the copy overwrote its slot.
-    let loads: String = (0..=20)
-        .map(|i| {
-            let raw = 100 + i;
-            let offset = i * 32;
-            format!("    v{raw}.i256 = evm_calldata_load {offset}.i32;\n    v{i}.i256 = add v{raw} 1.i256;\n")
-        })
-        .collect();
-    let sums: String = (1..20)
-        .rev()
-        .map(|i| format!("    v{}.i256 = add v{} v{i};\n", 41 - i, 40 - i))
-        .collect();
-    let err = prepare_section_error(&format!(
-        r#"
-target = "evm-ethereum-osaka"
-func public %entry() {{
-block0:
-{loads}    v21.i256 = add v0 v20;
-{sums}    evm_code_copy 0.i256 v40 v0;
-    evm_return 0.i256 v0;
-}}
-object @Contract {{ section runtime {{ entry %entry; }} }}
-"#
-    ));
-    assert!(
-        err.contains("EVM terminal payload in %entry reloads its length"),
-        "{err}"
-    );
-}
-
-#[test]
 fn return_escape_clamp_uses_caller_transitive_clobber_bound() {
     let ctx = plan_test_ctx_from_src(
         r#"

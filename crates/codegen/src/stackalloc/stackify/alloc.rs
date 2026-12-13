@@ -77,11 +77,18 @@ impl StackifyAlloc {
         self.spill_storage[value]
     }
 
+    #[cfg(test)]
     pub(crate) fn spill_obj(&self, value: ValueId) -> Option<StackObjId> {
         match self.spill_storage[value] {
             Some(SpillStorage::Object(obj)) => Some(obj),
             _ => None,
         }
+    }
+
+    /// Appends `action` to the actions that run before `inst`.
+    #[cfg(test)]
+    pub(crate) fn push_pre_action_for_test(&mut self, inst: InstId, action: Action) {
+        self.pre_actions[inst].push(action);
     }
 
     pub(crate) fn scratch_slot(&self, value: ValueId) -> Option<u32> {

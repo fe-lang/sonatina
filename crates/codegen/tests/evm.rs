@@ -5051,3 +5051,256 @@ block0:\n\
         assert_eq!(result, Ok(IrU256::from(expected)), "{level:?}");
     }
 }
+
+/// Loads a length of at most 31 into `v0` and computes `v201` from it and three
+/// other calldata words, keeping enough values live that at reach depth 2 `v0`
+/// is spilled across the instruction that uses `v201`.
+const SPILLED_LENGTH_PRESSURE: &str = r#"
+    v100.i256 = evm_calldata_load 0.i256;
+    v0.i256 = and v100 31.i256;
+    mstore 0.i256 v0 i256;
+    mstore 32.i256 v0 i256;
+    v101.i256 = evm_calldata_load 32.i256;
+    v1.i256 = add v101 1.i256;
+    v102.i256 = evm_calldata_load 64.i256;
+    v2.i256 = add v102 1.i256;
+    v103.i256 = evm_calldata_load 96.i256;
+    v3.i256 = add v103 1.i256;
+    v203.i256 = add v0 v3;
+    v202.i256 = add v203 v2;
+    v201.i256 = add v202 v1;"#;
+
+/// The instructions that halt by `halt` with `v0` bytes copied to `addr` from
+/// offset `v201` of calldata, or for `evm_return_code`, of the code.
+fn payload_halt(halt: &str, addr: &str) -> String {
+    match halt {
+        "evm_return_code" => "evm_return_code v201 v0;".to_string(),
+        _ => format!("evm_calldata_copy {addr} v201 v0;\n    {halt} {addr} v0;"),
+    }
+}
+
+/// Compiles `funcs` as the runtime of `Contract` at O2 with stackify reach
+/// depth `reach`.
+fn compile_runtime_at_reach(funcs: &str, reach: u8) -> Result<Vec<u8>, String> {
+    let src = format!(
+        "target = \"evm-ethereum-osaka\"\n{funcs}\nobject @Contract {{ section runtime {{ entry %entry; }} }}\n"
+    );
+    let artifact = compile_object(
+        &parse_sona(&src).module,
+        &evm_test_backend(EvmOptPipeline::O2, reach),
+        "Contract",
+        &CompileOptions::default(),
+    )
+    .map_err(|err| format!("{err:?}"))?;
+    Ok(artifact.sections.values().next().unwrap().bytes.clone())
+}
+
+/// Runs `runtime` on `calldata` and checks that it halts by `halt` with the
+/// `len` bytes at `start` of calldata, or of the code for `evm_return_code`,
+/// zero past their end.
+fn assert_halt_payload(runtime: &[u8], halt: &str, calldata: &[u8], start: usize, len: usize) {
+    let source = if halt == "evm_return_code" {
+        runtime
+    } else {
+        calldata
+    };
+    let expected: Vec<u8> = (start..start + len)
+        .map(|idx| source.get(idx).copied().unwrap_or(0))
+        .collect();
+    let output = match EvmHarness::from_runtime(runtime).call(calldata) {
+        ExecutionResult::Success {
+            output: Output::Call(output),
+            ..
+        } if halt != "evm_revert" => output,
+        ExecutionResult::Revert { output, .. } if halt == "evm_revert" => output,
+        other => panic!("{halt}: unexpected result for len={len}: {other:?}"),
+    };
+    assert_eq!(output.as_ref(), &expected[..], "{halt} len={len}");
+}
+
+/// Runs `runtime`, whose payload starts at `len + w1 + w2 + w3 + 3` as
+/// `SPILLED_LENGTH_PRESSURE` computes `v201`, for lengths 0, 1 and 31.
+fn assert_pressure_payloads(runtime: &[u8], halt: &str) {
+    let pattern: Vec<u8> = (1..=32).collect();
+    for len in [0, 1, 31] {
+        // The fifth word of calldata, or offset 40 of the code.
+        let start = if halt == "evm_return_code" { 40 } else { 128 };
+        let mut calldata = calldata_words(&[len, start - len - 3, 0, 0]);
+        calldata.extend(&pattern);
+        assert_halt_payload(runtime, halt, &calldata, start as usize, len as usize);
+    }
+}
+
+/// A halt payload at a literal address whose length is spilled: stackify keeps
+/// a stack copy of the length for the halt, so it does not reload it from the
+/// memory the payload overwrites.
+#[test]
+fn literal_address_payload_with_spilled_length_runs() {
+    for halt in ["evm_return", "evm_revert", "evm_return_code"] {
+        let runtime = compile_runtime_at_reach(
+            &format!(
+                "func public %entry() {{\nblock0:{SPILLED_LENGTH_PRESSURE}\n    {}\n}}",
+                payload_halt(halt, "0.i256")
+            ),
+            2,
+        )
+        .unwrap_or_else(|err| panic!("{halt}: {err}"));
+        assert_pressure_payloads(&runtime, halt);
+    }
+}
+
+/// The same with a copy to a computed fixed-region address, which machine IR
+/// folds to a literal.
+#[test]
+fn computed_fixed_address_copy_before_halt_runs() {
+    for halt in ["evm_return", "evm_revert"] {
+        let runtime = compile_runtime_at_reach(
+            &format!(
+                r#"func public %entry() {{
+block0:
+    v500.*i256 = alloca i256;
+    v502.i256 = ptr_to_int v500 i256;
+    v503.i1 = eq v502 23.i256;
+    v501.i256 = zext v503 i256;{SPILLED_LENGTH_PRESSURE}
+    {}
+}}"#,
+                payload_halt(halt, "v501")
+            ),
+            2,
+        )
+        .unwrap_or_else(|err| panic!("{halt}: {err}"));
+        assert_pressure_payloads(&runtime, halt);
+    }
+}
+
+/// `%payload` loads the length and the second calldata word before a branch
+/// and the rest of `loads` words after it, then halts with their sum as the
+/// payload offset; `%entry` calls it with the branch condition true. With
+/// `folded`, there is no branch.
+fn split_block_payload(loads: usize, halt: &str, folded: bool) -> String {
+    let (param, branch, stop, arg) = if folded {
+        ("", "", "", "")
+    } else {
+        (
+            "v99.i1",
+            "    br v99 block1 block2;\nblock1:\n",
+            "block2:\n    evm_stop;\n",
+            " 1.i1",
+        )
+    };
+    let mut body = String::new();
+    for idx in 2..=loads {
+        body.push_str(&format!(
+            "    v{idx}.i256 = evm_calldata_load {}.i256;\n",
+            32 * idx
+        ));
+    }
+    let mut sum = 0;
+    for idx in (1..=loads).rev() {
+        let acc = 200 + idx;
+        let prev = if sum == 0 {
+            "v0".to_string()
+        } else {
+            format!("v{sum}")
+        };
+        body.push_str(&format!("    v{acc}.i256 = add {prev} v{idx};\n"));
+        sum = acc;
+    }
+    format!(
+        r#"func inline(never) private %payload({param}) {{
+block0:
+    v100.i256 = evm_calldata_load 0.i256;
+    v0.i256 = and v100 31.i256;
+    v1.i256 = evm_calldata_load 32.i256;
+{branch}{body}    {}
+{stop}}}
+func public %entry() {{
+block0:
+    call %payload{arg};
+    evm_stop;
+}}"#,
+        payload_halt(halt, "0.i256")
+    )
+}
+
+/// With the branch folded, the length is spilled across the payload copy; the
+/// halt still takes it from the stack.
+#[test]
+fn split_block_payload_with_spilled_length_runs() {
+    let pattern: Vec<u8> = (1..=32).collect();
+    for (loads, reach) in [(3, 2), (17, 16)] {
+        for halt in ["evm_return", "evm_revert", "evm_return_code"] {
+            for folded in [false, true] {
+                let runtime =
+                    compile_runtime_at_reach(&split_block_payload(loads, halt, folded), reach)
+                        .unwrap_or_else(|err| {
+                            panic!("{loads} loads, {halt}, folded {folded}: {err}")
+                        });
+                for len in [0u64, 1, 31] {
+                    // `v201` sums the words, so the payload starts at the
+                    // second word's value plus `len`: past the words, or at
+                    // offset 64 of the code.
+                    let start = if halt == "evm_return_code" {
+                        64
+                    } else {
+                        32 * (loads as u64 + 1)
+                    };
+                    let mut words = vec![0; loads + 1];
+                    words[0] = len;
+                    words[1] = start - len;
+                    let mut calldata = calldata_words(&words);
+                    calldata.extend(&pattern);
+                    assert_halt_payload(&runtime, halt, &calldata, start as usize, len as usize);
+                }
+            }
+        }
+    }
+}
+
+/// `v0` is computed, used below 20 later values and spilled at the default
+/// reach, and is the length of a code copy the halt returns.
+#[test]
+fn spilled_code_copy_length_runs() {
+    let loads: String = (0..=20)
+        .map(|i| {
+            let raw = 100 + i;
+            let offset = i * 32;
+            format!("    v{raw}.i256 = evm_calldata_load {offset}.i32;\n    v{i}.i256 = add v{raw} 1.i256;\n")
+        })
+        .collect();
+    let sums: String = (1..20)
+        .rev()
+        .map(|i| format!("    v{}.i256 = add v{} v{i};\n", 41 - i, 40 - i))
+        .collect();
+    let src = format!(
+        r#"
+target = "evm-ethereum-osaka"
+func public %entry() {{
+block0:
+{loads}    v21.i256 = add v0 v20;
+{sums}    evm_code_copy 0.i256 v40 v0;
+    evm_return 0.i256 v0;
+}}
+object @Contract {{ section runtime {{ entry %entry; }} }}
+"#
+    );
+    let artifact = compile_object(
+        &parse_sona(&src).module,
+        &EvmBackend::new(Evm::new(parse_sona(&src).module.ctx.triple)),
+        "Contract",
+        &CompileOptions::default(),
+    )
+    .unwrap();
+    let runtime = &artifact.sections.values().next().unwrap().bytes;
+    for len in [0usize, 1, 31] {
+        // `v0` is the first word plus one, wrapping for a length of 0, and
+        // `v40` is `v0` plus the other 20 values, each 1.
+        let mut calldata = if len == 0 {
+            vec![0xff; 32]
+        } else {
+            calldata_words(&[len as u64 - 1])
+        };
+        calldata.extend(calldata_words(&[0; 20]));
+        assert_halt_payload(runtime, "evm_return_code", &calldata, len + 20, len);
+    }
+}
