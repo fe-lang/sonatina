@@ -4,6 +4,7 @@ use tracing::debug_span;
 use crate::{
     object::lowering::{MachinePassKind, StepKind},
     optim::{
+        const_args::specialize_const_args,
         pipeline::{Pass, run_function_pass_round},
         steps::StepRecorder,
         switch_formation::SwitchFormation,
@@ -44,6 +45,7 @@ pub(crate) fn run_machine_opt_pipeline(
     run_machine_opt_pipeline_with_policy(
         module,
         funcs,
+        &[],
         profile,
         switch_strategy,
         imm_mode,
@@ -53,10 +55,13 @@ pub(crate) fn run_machine_opt_pipeline(
     )
 }
 
+/// Runs the machine passes on `funcs`, every function of the section's
+/// machine module, whose entry and includes are `roots`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_machine_opt_pipeline_with_policy(
     module: &Module,
     funcs: &[FuncRef],
+    roots: &[FuncRef],
     profile: LateCleanupProfile,
     switch_strategy: SwitchLoweringStrategy,
     imm_mode: ImmediateMaterializationMode,
@@ -70,6 +75,9 @@ pub(crate) fn run_machine_opt_pipeline_with_policy(
         passes = MACHINE_PASSES.len()
     )
     .entered();
+    if profile != LateCleanupProfile::Off {
+        specialize_const_args(module, funcs, roots, recorder.as_deref_mut());
+    }
     let mut func_behavior_dirty = true;
     run_function_pass_round(
         module,

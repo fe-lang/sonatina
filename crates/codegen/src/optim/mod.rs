@@ -9,6 +9,7 @@ pub mod checked_arith_elim;
 pub mod coalesce_object_copies;
 pub mod code_sink;
 pub mod compare_sub_fusion;
+pub(crate) mod const_args;
 pub(crate) mod const_eval;
 pub(crate) mod constref_specialize;
 pub mod dead_arg;

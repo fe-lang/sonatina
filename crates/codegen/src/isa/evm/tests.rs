@@ -5172,16 +5172,16 @@ block3:
     evm_return 0.i256 64.i256;
 }
 
-func public %main(v0.i1) {
+func public %main(v0.i1, v1.i1) {
 block0:
     br v0 block1 block2;
 
 block1:
-    call %a 1.i1;
+    call %a v1;
     return;
 
 block2:
-    call %b 1.i1;
+    call %b v1;
     return;
 }
 "#,

@@ -11,17 +11,19 @@ use rayon::ThreadPoolBuilder;
 use sonatina_codegen::{
     EvmCompile, OptLevel,
     analysis::known_bits::KnownBitsQuery,
+    isa::evm::{EvmCostPolicy, LateCleanupProfile},
     object::{
         ObjectArtifact,
         lowering::{
-            FuncSnap, GvnOperand, GvnTerm, MachinePassKind, MachineSteps, SectionLowering,
-            StepFacts,
+            FuncSnap, FuncStep, GvnOperand, GvnTerm, MachinePassKind, MachineStep, MachineSteps,
+            SectionLowering, StepFacts, StepKind,
         },
     },
 };
 use sonatina_ir::{
-    Function, InstId, U256, ValueId,
+    Function, Immediate, InstId, Type, U256, ValueId,
     inst::{BinaryInstKind, InstClassKind, UnaryInstKind, evm::EvmMstore8},
+    object::Directive,
 };
 use sonatina_parser::parse_module;
 
@@ -119,9 +121,7 @@ fn check_snap(snap: &FuncSnap, defs: &mut BTreeMap<u32, u32>) {
 /// The arguments of a function's text and the values its instruction lines
 /// define.
 fn func_values(text: &str) -> BTreeSet<u32> {
-    let header = text.lines().next().unwrap();
-    let args = header.split_once('(').unwrap().1.split(')').next().unwrap();
-    let args = args.split(", ").filter_map(|arg| {
+    let args = func_params(text).into_iter().filter_map(|arg| {
         let arg = arg.rsplit(' ').next()?.strip_prefix('v')?;
         arg.split('.').next()?.parse().ok()
     });
@@ -428,16 +428,273 @@ fn check_demanded(name: &str, function: &Function, demanded: &BTreeMap<ValueId, 
     }
 }
 
+/// The parameters of a function's text, as its header writes them.
+fn func_params(text: &str) -> Vec<&str> {
+    let header = text.lines().next().unwrap();
+    let args = header.split_once('%').unwrap().1.split_once('(').unwrap().1;
+    let args = args.split(')').next().unwrap();
+    if args.is_empty() {
+        Vec::new()
+    } else {
+        args.split(", ").collect()
+    }
+}
+
+/// The arguments of the instruction line `line` if it calls `callee`.
+fn call_args<'a>(line: &'a str, callee: &str) -> Option<Vec<&'a str>> {
+    let rhs = line.split_once(" = ").map_or(line, |(_, rhs)| rhs);
+    let mut parts = rhs.strip_suffix(';')?.strip_prefix("call %")?.split(' ');
+    (parts.next()? == callee).then(|| parts.collect())
+}
+
+/// Checks the `StepKind::ConstCallArgs` contract (`StepFacts::const_args`)
+/// of `step` against its input, `current`, the section's functions by name,
+/// and the section's `roots`: one private, unaddressed callee that is not a
+/// root has facts; every call to it in the input passes each listed
+/// immediate, or in the callee the parameter itself, with at least one
+/// immediate per index; and the output is exactly the input with those
+/// parameters substituted and removed and those arguments removed, listing
+/// the callee and every caller and nothing else.
+fn check_const_call_args_step(
+    current: &BTreeMap<&str, &FuncSnap>,
+    step: &MachineStep,
+    roots: &[String],
+) {
+    let names: Vec<_> = step
+        .funcs
+        .iter()
+        .map(|func| func.out.func.as_str())
+        .collect();
+    assert!(
+        names.iter().collect::<BTreeSet<_>>().len() == names.len(),
+        "a ConstCallArgs step lists a function twice"
+    );
+    let mut specialized = step
+        .funcs
+        .iter()
+        .filter(|func| !func.facts.const_args.is_empty());
+    let callee_step = specialized
+        .next()
+        .expect("a ConstCallArgs step has a callee with const_args");
+    assert!(
+        specialized.next().is_none(),
+        "a ConstCallArgs step specializes one callee"
+    );
+    let callee = callee_step.out.func.as_str();
+    for func in &step.funcs {
+        let facts = StepFacts {
+            const_args: func.facts.const_args.clone(),
+            ..Default::default()
+        };
+        assert_eq!(
+            func.facts, facts,
+            "{}: facts other than const_args",
+            func.out.func
+        );
+    }
+
+    let in_callee = current[callee];
+    let header = in_callee.text.lines().next().unwrap();
+    let (attrs, _) = header.split_once(&format!(" %{callee}(")).unwrap();
+    assert!(
+        attrs.split(' ').any(|word| word == "private"),
+        "{callee}: specialized but not private"
+    );
+    assert!(
+        !roots.iter().any(|root| root == callee),
+        "{callee}: specialized but a root of the section"
+    );
+    let address_refs = [
+        format!("get_function_ptr %{callee};"),
+        format!("sym_addr %{callee};"),
+    ];
+    for (name, snap) in current {
+        for (_, lines) in block_lines(&snap.text) {
+            for line in lines {
+                assert!(
+                    !address_refs
+                        .iter()
+                        .any(|addr| line.ends_with(addr.as_str())),
+                    "{name}: takes the address of {callee}: `{line}`"
+                );
+            }
+        }
+    }
+
+    let in_params = func_params(&in_callee.text);
+    let param_names: Vec<&str> = in_params
+        .iter()
+        .map(|param| param.rsplit(' ').next().unwrap().split('.').next().unwrap())
+        .collect();
+    let mut removed = BTreeMap::new();
+    for &(idx, imm) in &callee_step.facts.const_args {
+        let idx = idx as usize;
+        assert!(
+            idx < in_params.len(),
+            "{callee}: const_args index {idx} out of range for {} params",
+            in_params.len()
+        );
+        assert!(
+            removed.keys().next_back().is_none_or(|&prev| prev < idx),
+            "{callee}: const_args indices must be strictly increasing"
+        );
+        // The text names an integer type as the lowercase name of its `Type`.
+        let ty = in_params[idx].rsplit_once('.').unwrap().1;
+        let imm_ty = format!("{:?}", imm.ty()).to_lowercase();
+        assert_eq!(
+            imm_ty, ty,
+            "{callee}: the immediate at {idx} is of type {imm_ty}, not the parameter's {ty}"
+        );
+        removed.insert(idx, format!("{imm}.{ty}"));
+    }
+    let substitutes: BTreeMap<&str, &str> = removed
+        .iter()
+        .map(|(&idx, imm)| (param_names[idx], imm.as_str()))
+        .collect();
+
+    let kept_params: Vec<_> = in_params
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| !removed.contains_key(idx))
+        .map(|(_, &param)| param)
+        .collect();
+    let expected_header = header.replacen(&in_params.join(", "), &kept_params.join(", "), 1);
+    assert_eq!(
+        callee_step.out.text.lines().next().unwrap(),
+        expected_header,
+        "{callee}: the output header is not the input header without the removed parameters"
+    );
+
+    let out: BTreeMap<&str, &FuncSnap> = step
+        .funcs
+        .iter()
+        .map(|func| (func.out.func.as_str(), &func.out))
+        .collect();
+    let mut witnessed: BTreeSet<usize> = BTreeSet::new();
+    // Replay the step on every function of the input: substitute the
+    // immediates for the removed parameters in the callee, and drop the
+    // removed arguments of every call to it.
+    for (&name, &input) in current {
+        let mut changed = name == callee;
+        let expected: Vec<(u32, Vec<String>)> = block_lines(&input.text)
+            .into_iter()
+            .map(|(block, lines)| {
+                let lines = lines
+                    .into_iter()
+                    .map(|orig| {
+                        let line: String = if name == callee {
+                            orig.split_inclusive([' ', ',', ';', '(', ')'])
+                                .map(|piece| {
+                                    let token = piece.trim_end_matches([' ', ',', ';', '(', ')']);
+                                    substitutes.get(token).map_or(piece.to_string(), |imm| {
+                                        format!("{imm}{}", &piece[token.len()..])
+                                    })
+                                })
+                                .collect()
+                        } else {
+                            orig.to_string()
+                        };
+                        let Some(orig_args) = call_args(orig, callee) else {
+                            return line;
+                        };
+                        assert_eq!(
+                            orig_args.len(),
+                            in_params.len(),
+                            "{name}: a call to {callee} has the wrong arity"
+                        );
+                        for (&idx, imm) in &removed {
+                            let actual = orig_args[idx];
+                            if name == callee && actual == param_names[idx] {
+                                continue;
+                            }
+                            assert_eq!(
+                                actual, imm,
+                                "{name}: a call to {callee} passes `{actual}`, not `{imm}`, at {idx}"
+                            );
+                            witnessed.insert(idx);
+                        }
+                        changed = true;
+                        let kept: String = call_args(&line, callee)
+                            .unwrap()
+                            .iter()
+                            .enumerate()
+                            .filter(|(idx, _)| !removed.contains_key(idx))
+                            .map(|(_, arg)| format!(" {arg}"))
+                            .collect();
+                        let head = &line[..line.find("call %").unwrap()];
+                        format!("{head}call %{callee}{kept};")
+                    })
+                    .collect();
+                (block, lines)
+            })
+            .collect();
+        let Some(output) = out.get(name) else {
+            assert!(
+                !changed,
+                "{name}: calls {callee} but is missing from the step"
+            );
+            continue;
+        };
+        assert!(
+            changed,
+            "{name}: listed in the step for {callee} without calling it"
+        );
+        if name != callee {
+            assert_eq!(
+                output.text.lines().next(),
+                input.text.lines().next(),
+                "{name}: the header changed"
+            );
+        }
+        let actual: Vec<(u32, Vec<String>)> = block_lines(&output.text)
+            .into_iter()
+            .map(|(block, lines)| (block, lines.into_iter().map(str::to_string).collect()))
+            .collect();
+        assert_eq!(
+            actual, expected,
+            "{name}: the step output is not the replay"
+        );
+        assert_eq!(
+            output.insts, input.insts,
+            "{name}: the instructions changed"
+        );
+    }
+    assert!(
+        out.keys().all(|name| current.contains_key(name)),
+        "the step lists a function outside the section"
+    );
+    for idx in removed.keys() {
+        assert!(
+            witnessed.contains(idx),
+            "{callee}: no call passes the immediate at {idx}"
+        );
+    }
+}
+
 /// Composing `lowered` with the steps gives the functions of `machine_ir`,
 /// every snapshot passes `check_snap`, the facts of each step pass
 /// `check_facts`, and the passes that read function behavior list it for
 /// every function of the section.
 fn check_steps(lowering: &SectionLowering) {
     let steps = &lowering.machine_steps;
+    assert_eq!(
+        steps
+            .passes
+            .iter()
+            .any(|pass| pass.kind == MachinePassKind::ConstCallArgs),
+        steps.profile != LateCleanupProfile::Off,
+        "ConstCallArgs runs unless the profile is Off"
+    );
     let mut current: BTreeMap<_, _> = steps
         .lowered
         .iter()
         .map(|snap| (snap.func.as_str(), snap))
+        .collect();
+    let order: BTreeMap<_, _> = steps
+        .lowered
+        .iter()
+        .enumerate()
+        .map(|(idx, snap)| (snap.func.as_str(), idx))
         .collect();
     let mut defs: BTreeMap<_, BTreeMap<_, _>> = BTreeMap::new();
     for snap in &steps.lowered {
@@ -473,9 +730,39 @@ fn check_steps(lowering: &SectionLowering) {
         }
         for step in &pass.steps {
             assert!(!step.funcs.is_empty(), "{:?}: an empty step", pass.kind);
+            assert_eq!(
+                pass.kind == MachinePassKind::ConstCallArgs,
+                step.kind == StepKind::ConstCallArgs,
+                "{:?} has a {:?} step",
+                pass.kind,
+                step.kind
+            );
+            assert!(
+                step.funcs
+                    .windows(2)
+                    .all(|pair| order[pair[0].out.func.as_str()] < order[pair[1].out.func.as_str()]),
+                "{:?}: a step lists its functions out of section order",
+                step.kind
+            );
+            if step.kind == StepKind::ConstCallArgs {
+                check_const_call_args_step(&current, step, &lowering.roots);
+            } else {
+                for func in &step.funcs {
+                    assert!(
+                        func.facts.const_args.is_empty(),
+                        "{}: a {:?} step has const_args",
+                        func.out.func,
+                        step.kind
+                    );
+                }
+            }
             for func in &step.funcs {
                 let name = func.out.func.as_str();
                 let input = current.get_mut(name).expect("a function of the section");
+                assert_eq!(
+                    func.out.func_ref, input.func_ref,
+                    "{name}: the step changes its func_ref"
+                );
                 // A step that only renumbers instructions is a change too.
                 assert_ne!(
                     **input, func.out,
@@ -503,6 +790,36 @@ fn check_steps(lowering: &SectionLowering) {
     }
 }
 
+/// The entry, then the includes, of section `section` of object `object` of
+/// `source`, by name, as its directives list them.
+fn directive_roots(source: &str, object: &str, section: &str) -> Vec<String> {
+    let module = parse_module(source).unwrap().module;
+    let section = module.objects[object]
+        .sections
+        .iter()
+        .find(|candidate| candidate.name.0 == section)
+        .unwrap();
+    let entry = section
+        .directives
+        .iter()
+        .filter_map(|directive| match directive {
+            Directive::Entry(func) => Some(*func),
+            _ => None,
+        });
+    let mut includes = Vec::new();
+    for directive in &section.directives {
+        if let Directive::Include(func) = directive
+            && !includes.contains(func)
+        {
+            includes.push(*func);
+        }
+    }
+    entry
+        .chain(includes)
+        .map(|func| module.ctx.func_sig(func, |sig| sig.name().to_string()))
+        .collect()
+}
+
 /// The machine steps of each section of `artifacts`.
 fn machine_steps(artifacts: &[ObjectArtifact]) -> Vec<&MachineSteps> {
     artifacts
@@ -526,9 +843,15 @@ fn machine_steps_compose_to_the_machine_ir(fixture: Fixture<&str>) {
         };
         let recorded = compile(source, opt, true).expect("fixture compiles");
         for (plain, recorded) in plain.iter().zip(&recorded) {
-            for ((name, plain), (_, recorded)) in plain.sections.iter().zip(&recorded.sections) {
-                assert_eq!(plain.bytes, recorded.bytes, "{name:?} at {opt:?}");
-                check_steps(recorded.lowering.as_ref().unwrap());
+            for ((name, plain), (_, section)) in plain.sections.iter().zip(&recorded.sections) {
+                assert_eq!(plain.bytes, section.bytes, "{name:?} at {opt:?}");
+                let lowering = section.lowering.as_ref().unwrap();
+                assert_eq!(
+                    lowering.roots,
+                    directive_roots(source, &recorded.object.0, &name.0),
+                    "{name:?}: the roots are not the entry and includes"
+                );
+                check_steps(lowering);
             }
         }
         let again = one_thread
@@ -590,4 +913,476 @@ fn demanded_bits_of_a_masked_byte_store_are_a_post_fixpoint() {
 #[should_panic(expected = "needs 0xff")]
 fn demanded_bits_without_the_arguments_are_not() {
     check_masked_byte_store([0, 0, 255]);
+}
+
+/// The `ConstCallArgs` pass of the one section of `source` compiled at `opt`
+/// with `policy`, after checking the record of every section and that
+/// recording changes no byte.
+fn const_call_args_lowering(
+    source: &str,
+    opt: OptLevel,
+    policy: Option<EvmCostPolicy>,
+) -> Vec<SectionLowering> {
+    let compile = |record| {
+        EvmCompile::new(parse_module(source).expect("source parses").module)
+            .with_opt_level(opt)
+            .with_cost_policy(policy)
+            .with_lowering_record(record)
+            .compile()
+            .expect("compiles")
+    };
+    let (plain, recorded) = (compile(false), compile(true));
+    let mut lowerings = Vec::new();
+    for (plain, recorded) in plain.iter().zip(&recorded) {
+        for ((name, plain), (_, section)) in plain.sections.iter().zip(&recorded.sections) {
+            assert_eq!(plain.bytes, section.bytes, "{name:?}");
+            let lowering = section.lowering.clone().unwrap();
+            assert_eq!(
+                lowering.roots,
+                directive_roots(source, &recorded.object.0, &name.0)
+            );
+            check_steps(&lowering);
+            lowerings.push(lowering);
+        }
+    }
+    lowerings
+}
+
+fn const_call_args_steps(lowering: &SectionLowering) -> &[MachineStep] {
+    &lowering
+        .machine_steps
+        .passes
+        .iter()
+        .find(|pass| pass.kind == MachinePassKind::ConstCallArgs)
+        .expect("ConstCallArgs runs")
+        .steps
+}
+
+/// `%leaf` takes the address of an `alloca` of `%entry`, a pointer in the IR
+/// and a literal once placement lowers it, and a calldata word. `%other`
+/// takes only the word.
+const LEAF_SOURCE: &str = r#"
+target = "evm-ethereum-osaka"
+func inline(never) private %leaf(v0.i256, v1.i256) {
+block0:
+    v2.i256 = add v0 v1;
+    evm_sstore 5.i256 v2;
+    return;
+}
+func inline(never) private %other(v0.i256) {
+block0:
+    evm_sstore 6.i256 v0;
+    return;
+}
+func public %entry() {
+block0:
+    v0.*i256 = alloca i256;
+    v1.i256 = ptr_to_int v0 i256;
+    v2.i256 = evm_calldata_load 0.i256;
+    call %leaf v1 v2;
+    call %other v2;
+    evm_stop;
+}
+object @Contract {
+    section runtime {
+        entry %entry;
+    }
+}
+"#;
+
+/// The input of the first `ConstCallArgs` step of `LEAF_SOURCE`, the step,
+/// which specializes `%leaf`, and the section's roots, after checking it.
+fn leaf_step() -> (Vec<FuncSnap>, MachineStep, Vec<String>) {
+    let lowering = const_call_args_lowering(LEAF_SOURCE, OptLevel::O2, None).remove(0);
+    let steps = &lowering.machine_steps;
+    assert_eq!(steps.passes[0].kind, MachinePassKind::ConstCallArgs);
+    let step = steps.passes[0].steps[0].clone();
+    let current = steps
+        .lowered
+        .iter()
+        .map(|snap| (snap.func.as_str(), snap))
+        .collect();
+    check_const_call_args_step(&current, &step, &lowering.roots);
+    let leaf = step
+        .funcs
+        .iter()
+        .find(|func| func.out.func == "leaf")
+        .unwrap();
+    assert_eq!(leaf.facts.const_args.len(), 1);
+    assert_eq!(leaf.facts.const_args[0].0, 0);
+    (steps.lowered.clone(), step, lowering.roots)
+}
+
+fn check_leaf_step(lowered: &[FuncSnap], step: &MachineStep, roots: &[String]) {
+    let current = lowered
+        .iter()
+        .map(|snap| (snap.func.as_str(), snap))
+        .collect();
+    check_const_call_args_step(&current, step, roots);
+}
+
+#[test]
+#[should_panic(expected = "leaf: the step output is not the replay")]
+fn const_call_args_step_with_another_immediate_is_rejected() {
+    let (lowered, mut step, roots) = leaf_step();
+    let leaf = step
+        .funcs
+        .iter_mut()
+        .find(|func| func.out.func == "leaf")
+        .unwrap();
+    let imm = format!("add {}.i256 ", leaf.facts.const_args[0].1);
+    assert!(leaf.out.text.contains(&imm), "{}", leaf.out.text);
+    leaf.out.text = leaf.out.text.replace(&imm, "add 12345.i256 ");
+    check_leaf_step(&lowered, &step, &roots);
+}
+
+#[test]
+#[should_panic(expected = "entry: calls leaf but is missing from the step")]
+fn const_call_args_step_without_a_caller_is_rejected() {
+    let (lowered, mut step, roots) = leaf_step();
+    step.funcs.retain(|func| func.out.func != "entry");
+    check_leaf_step(&lowered, &step, &roots);
+}
+
+#[test]
+#[should_panic(expected = "other: listed in the step for leaf without calling it")]
+fn const_call_args_step_with_an_extra_function_is_rejected() {
+    let (lowered, mut step, roots) = leaf_step();
+    let other = lowered.iter().find(|snap| snap.func == "other").unwrap();
+    step.funcs.push(FuncStep {
+        out: other.clone(),
+        facts: StepFacts::default(),
+    });
+    check_leaf_step(&lowered, &step, &roots);
+}
+
+#[test]
+#[should_panic(expected = "leaf: specialized but a root of the section")]
+fn const_call_args_step_of_a_root_is_rejected() {
+    let (lowered, step, mut roots) = leaf_step();
+    roots.push("leaf".to_string());
+    check_leaf_step(&lowered, &step, &roots);
+}
+
+/// `%middle` passes its second parameter at both positions of its call to
+/// itself, so binding the second exposes the first, which `%leaf` takes.
+#[test]
+fn const_call_args_steps_check_a_self_call_and_its_callee() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+func inline(never) private %leaf(v0.i256) {
+block0:
+    v1.i256 = add v0 2.i256;
+    evm_sstore 5.i256 v1;
+    return;
+}
+func inline(never) private %middle(v0.i256, v1.i256) {
+block0:
+    v2.i1 = is_zero v1;
+    br v2 block1 block2;
+block1:
+    call %middle v1 v1;
+    return;
+block2:
+    v3.i1 = is_zero v0;
+    br v3 block3 block4;
+block3:
+    evm_sstore 7.i256 9.i256;
+    jump block4;
+block4:
+    call %leaf v0;
+    return;
+}
+func public %entry() {
+block0:
+    v0.*i256 = alloca i256;
+    v1.i256 = ptr_to_int v0 i256;
+    call %middle v1 v1;
+    evm_stop;
+}
+object @Contract {
+    section runtime {
+        entry %entry;
+    }
+}
+"#;
+    let lowering = const_call_args_lowering(source, OptLevel::O2, None).remove(0);
+    let callees: Vec<_> = const_call_args_steps(&lowering)
+        .iter()
+        .map(|step| {
+            let callee = step
+                .funcs
+                .iter()
+                .find(|func| !func.facts.const_args.is_empty())
+                .unwrap();
+            let indices: Vec<_> = callee
+                .facts
+                .const_args
+                .iter()
+                .map(|&(idx, _)| idx)
+                .collect();
+            (callee.out.func.as_str(), indices)
+        })
+        .collect();
+    assert_eq!(
+        callees,
+        [("middle", vec![1]), ("middle", vec![0]), ("leaf", vec![0])]
+    );
+    let machine = func_texts(&lowering.machine_ir);
+    for func in ["middle", "leaf"] {
+        assert!(func_params(&machine[func]).is_empty(), "{}", machine[func]);
+    }
+}
+
+/// The same self call, with no other callee: the second visit binds the
+/// first parameter.
+#[test]
+fn const_call_args_steps_check_a_second_visit() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+func inline(never) private %middle(v0.i256, v1.i256) {
+block0:
+    v2.i1 = is_zero v1;
+    br v2 block1 block2;
+block1:
+    call %middle v1 v1;
+    return;
+block2:
+    v3.i1 = is_zero v0;
+    br v3 block3 block4;
+block3:
+    evm_sstore 7.i256 9.i256;
+    jump block4;
+block4:
+    v4.i256 = add v0 2.i256;
+    evm_sstore 5.i256 v4;
+    return;
+}
+func public %entry() {
+block0:
+    v0.*i256 = alloca i256;
+    v1.i256 = ptr_to_int v0 i256;
+    call %middle v1 v1;
+    evm_stop;
+}
+object @Contract {
+    section runtime {
+        entry %entry;
+    }
+}
+"#;
+    let lowering = const_call_args_lowering(source, OptLevel::O2, None).remove(0);
+    assert_eq!(const_call_args_steps(&lowering).len(), 2);
+    let machine = func_texts(&lowering.machine_ir);
+    assert!(
+        func_params(&machine["middle"]).is_empty(),
+        "{}",
+        machine["middle"]
+    );
+}
+
+/// Each section specializes its own copy of `%helper` on the address of the
+/// `alloca` it passes, and `%shared`, an include of `init`, only in
+/// `runtime`.
+#[test]
+fn const_call_args_specialize_each_section_on_its_own() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+func inline(never) private %helper(v0.i256, v1.i256) {
+block0:
+    v2.i256 = add v0 v1;
+    evm_sstore 5.i256 v2;
+    return;
+}
+func inline(never) private %shared(v0.i256, v1.i256) {
+block0:
+    v2.i256 = add v0 v1;
+    evm_sstore 6.i256 v2;
+    return;
+}
+func public %init() {
+block0:
+    v0.*i256 = alloca i256;
+    v1.i256 = ptr_to_int v0 i256;
+    v2.*i256 = alloca i256;
+    v3.i256 = ptr_to_int v2 i256;
+    v4.i256 = evm_calldata_load 0.i256;
+    call %helper v3 v4;
+    call %shared v1 v4;
+    evm_stop;
+}
+func public %runtime() {
+block0:
+    v0.*i256 = alloca i256;
+    v1.i256 = ptr_to_int v0 i256;
+    v2.i256 = evm_calldata_load 0.i256;
+    call %helper v1 v2;
+    call %shared v1 v2;
+    evm_stop;
+}
+object @Contract {
+    section init {
+        entry %init;
+        include %shared;
+    }
+    section runtime {
+        entry %runtime;
+    }
+}
+"#;
+    let lowerings = const_call_args_lowering(source, OptLevel::O2, None);
+    let [init, runtime] = &lowerings[..] else {
+        panic!("two sections");
+    };
+    assert_eq!(init.roots, ["init", "shared"]);
+    let helper_imm = |lowering: &SectionLowering| {
+        const_call_args_steps(lowering)
+            .iter()
+            .flat_map(|step| &step.funcs)
+            .find(|func| func.out.func == "helper")
+            .map(|func| func.facts.const_args.clone())
+            .unwrap()
+    };
+    let (init_args, runtime_args) = (helper_imm(init), helper_imm(runtime));
+    assert_eq!(init_args.len(), 1);
+    assert_eq!(runtime_args.len(), 1);
+    assert_ne!(init_args, runtime_args);
+    let params = |lowering: &SectionLowering, func: &str| {
+        func_params(&func_texts(&lowering.machine_ir)[func]).len()
+    };
+    assert_eq!(params(init, "helper"), 1);
+    assert_eq!(params(runtime, "helper"), 1);
+    assert_eq!(params(init, "shared"), 2);
+    assert_eq!(params(runtime, "shared"), 1);
+}
+
+/// The pass runs under the Speed and Size profiles, the latter also when
+/// size recovery picks it for a runtime over its limit, and not under Off.
+#[test]
+fn const_call_args_run_unless_the_profile_is_off() {
+    let runs = |opt, policy| {
+        let lowering = const_call_args_lowering(LEAF_SOURCE, opt, policy).remove(0);
+        let steps = lowering
+            .machine_steps
+            .passes
+            .iter()
+            .find(|pass| pass.kind == MachinePassKind::ConstCallArgs)
+            .map(|pass| pass.steps.len());
+        (lowering.machine_steps.profile, steps)
+    };
+    assert_eq!(runs(OptLevel::O0, None), (LateCleanupProfile::Off, None));
+    assert_eq!(
+        runs(OptLevel::O1, None),
+        (LateCleanupProfile::Speed, Some(1))
+    );
+    assert_eq!(
+        runs(OptLevel::O2, None),
+        (LateCleanupProfile::Speed, Some(1))
+    );
+    assert_eq!(
+        runs(OptLevel::Os, None),
+        (LateCleanupProfile::Size, Some(1))
+    );
+    let recovery = EvmCostPolicy::for_runs(200).with_max_runtime_bytes(Some(1));
+    assert_eq!(
+        runs(OptLevel::O2, Some(recovery)),
+        (LateCleanupProfile::Size, Some(1))
+    );
+}
+
+/// The checked lowering of `LEAF_SOURCE` at O2.
+fn leaf_lowering() -> SectionLowering {
+    const_call_args_lowering(LEAF_SOURCE, OptLevel::O2, None).remove(0)
+}
+
+#[test]
+#[should_panic(expected = "leaf: the immediate at 0 is of type i64, not the parameter's i256")]
+fn const_call_args_step_with_an_immediate_of_another_type_is_rejected() {
+    let (lowered, mut step, roots) = leaf_step();
+    let leaf = step
+        .funcs
+        .iter_mut()
+        .find(|func| func.out.func == "leaf")
+        .unwrap();
+    let imm = &mut leaf.facts.const_args[0].1;
+    // The same number, so only the type tells them apart.
+    *imm = Immediate::from_i256(imm.as_i256(), Type::I64);
+    check_leaf_step(&lowered, &step, &roots);
+}
+
+#[test]
+#[should_panic(expected = "the step changes its func_ref")]
+fn step_with_another_func_ref_is_rejected() {
+    let mut lowering = leaf_lowering();
+    let other = lowering
+        .machine_steps
+        .lowered
+        .iter()
+        .find(|snap| snap.func == "other")
+        .unwrap()
+        .func_ref;
+    lowering.machine_steps.passes[0].steps[0].funcs[0]
+        .out
+        .func_ref = other;
+    check_steps(&lowering);
+}
+
+#[test]
+#[should_panic(expected = "ConstCallArgs: a step lists its functions out of section order")]
+fn step_out_of_section_order_is_rejected() {
+    let mut lowering = leaf_lowering();
+    let funcs = &mut lowering.machine_steps.passes[0].steps[0].funcs;
+    assert_eq!(funcs.len(), 2);
+    funcs.reverse();
+    check_steps(&lowering);
+}
+
+/// `%pick` branches on whether the address it takes is zero, which folds once
+/// `ConstCallArgs` substitutes the literal address.
+#[test]
+#[should_panic(expected = "has const_args")]
+fn const_args_in_another_step_kind_are_rejected() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+func inline(never) private %pick(v0.i256, v1.i256) {
+block0:
+    v2.i1 = eq v0 0.i256;
+    br v2 block1 block2;
+block1:
+    evm_sstore 1.i256 v1;
+    return;
+block2:
+    evm_sstore 2.i256 v1;
+    return;
+}
+func public %entry() {
+block0:
+    v0.*i256 = alloca i256;
+    v1.i256 = ptr_to_int v0 i256;
+    v2.i256 = evm_calldata_load 0.i256;
+    call %pick v1 v2;
+    evm_stop;
+}
+object @Contract {
+    section runtime {
+        entry %entry;
+    }
+}
+"#;
+    let mut lowering = const_call_args_lowering(source, OptLevel::O2, None).remove(0);
+    let const_args = lowering.machine_steps.passes[0].steps[0]
+        .funcs
+        .iter()
+        .find(|func| func.out.func == "pick")
+        .unwrap()
+        .facts
+        .const_args
+        .clone();
+    let step = lowering.machine_steps.passes[1..]
+        .iter_mut()
+        .flat_map(|pass| &mut pass.steps)
+        .next()
+        .expect("a later step");
+    step.funcs[0].facts.const_args = const_args;
+    check_steps(&lowering);
 }

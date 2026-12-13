@@ -6,18 +6,18 @@ input_file: test_files/evm/fe_vault_test_vault_multiuser_unoptimized.sntn
 evm.config: stack_reach=16 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false opt=2
 
 object: Contract
-  section runtime: 2730 bytes
-  total: 2730 bytes
+  section runtime: 2639 bytes
+  total: 2639 bytes
 
 object: Vault
-  section init: 656 bytes
-  section runtime: 638 bytes
-  total: 1294 bytes
+  section init: 628 bytes
+  section runtime: 610 bytes
+  total: 1238 bytes
 
 object: VaultUser
-  section init: 678 bytes
-  section runtime: 667 bytes
-  total: 1345 bytes
+  section init: 634 bytes
+  section runtime: 623 bytes
+  total: 1257 bytes
 
 functions:
   mem: global_dyn_base=0x160 arena_base=0xa0 scratch_peak_words=0 stable_chain_peak_words=6
@@ -53,7 +53,7 @@ functions:
     mem: scratch_words=0 stable_words=3 stable_mode=StableAbs(base=0xa0) entry_abs_words=0 abs_words_end=3
 
 evm:
-  case ok: calldata_len=0 success reason=Return gas_used=383318 gas_refunded=79600 logs=0 output=call len=32 tx_gas=21000 runtime_gas=362318
+  case ok: calldata_len=0 success reason=Return gas_used=367461 gas_refunded=79600 logs=0 output=call len=32 tx_gas=21000 runtime_gas=346461
 
 
 --------------- DEBUG ---------------

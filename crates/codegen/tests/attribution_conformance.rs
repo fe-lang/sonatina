@@ -102,14 +102,14 @@ block3:
     evm_return 0.i256 64.i256;
 }
 
-func public %main1(v0.i1) {
+func public %main1(v0.i1, v1.i1) {
 block0:
     br v0 block1 block2;
 block1:
-    call %a1 1.i1;
+    call %a1 v1;
     return;
 block2:
-    call %b1 1.i1;
+    call %b1 v1;
     return;
 }
 
@@ -143,14 +143,14 @@ block3:
     evm_return 0.i256 64.i256;
 }
 
-func public %main2(v0.i1) {
+func public %main2(v0.i1, v1.i1) {
 block0:
     br v0 block1 block2;
 block1:
-    call %a2 1.i1;
+    call %a2 v1;
     return;
 block2:
-    call %b2 1.i1;
+    call %b2 v1;
     return;
 }
 

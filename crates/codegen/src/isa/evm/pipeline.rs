@@ -1,5 +1,3 @@
-use std::iter;
-
 use tracing::{debug_span, info_span, trace_span};
 
 use crate::{
@@ -59,9 +57,7 @@ impl<'a> EvmPipeline<'a> {
             backend: self.backend,
             work,
             funcs: work.module().funcs(),
-            roots: iter::once(work.entry())
-                .chain(work.includes().iter().copied())
-                .collect(),
+            roots: work.roots(),
             func_behavior_dirty: true,
             ptr_escape: None,
         };

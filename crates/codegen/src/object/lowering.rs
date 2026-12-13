@@ -71,6 +71,11 @@ pub struct SectionLowering {
     pub symbols: Vec<(String, SymbolDef)>,
     /// How the machine stage turned the lowered machine IR into `machine_ir`.
     pub machine_steps: MachineSteps,
+    /// The functions code outside the section may enter: the section's entry,
+    /// then its includes, as the IR text names them. A `ConstCallArgs` step
+    /// relies on its callee not being one of them, so a consumer checks this
+    /// list against the object's `entry` and `include` directives.
+    pub roots: Vec<String>,
 }
 
 /// Each transformation of the machine stage, from the machine IR that
@@ -122,6 +127,7 @@ pub struct FuncSummary {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MachinePassKind {
+    ConstCallArgs,
     CfgCleanup,
     BranchCanonicalize,
     ScalarCanonicalize,
@@ -143,13 +149,16 @@ pub struct MachineStep {
 }
 
 /// A step of a machine pass. A pass of one step has a step of its own kind;
-/// `Sccp` runs `CfgCleanup`, `SccpPrune`, `SccpFold`, `CfgCleanup`, `Adce`
+/// `ConstCallArgs` runs one step per specialization of a callee, each with a
+/// phase of its own, in the order applied (`StepFacts::const_args`); `Sccp`
+/// runs `CfgCleanup`, `SccpPrune`, `SccpFold`, `CfgCleanup`, `Adce`
 /// rounds, `CfgCleanup` and `CfgCleanup`, `Gvn` runs `GvnPrune` and
 /// `GvnRewrite`, and `Adce` runs `Adce` rounds and `CfgCleanup`. A pass of
 /// `ScalarCanonicalize` or `KnownBitsSimplify` runs rounds of its step. A step
 /// of rounds is one round, the same round of each function it lists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StepKind {
+    ConstCallArgs,
     CfgCleanup,
     BranchCanonicalize,
     ScalarCanonicalize,
@@ -177,6 +186,27 @@ pub struct FuncStep {
 /// is unknown, except as `demanded_bits` says.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct StepFacts {
+    /// For `StepKind::ConstCallArgs`, of the callee the step specializes:
+    /// `(index, immediate)` for each parameter it removes, by strictly
+    /// increasing index in the callee's parameter list before the step. Every
+    /// other function of the step has no facts: it is a caller whose calls to
+    /// the callee changed, and the step lists every such caller once. In the
+    /// step input:
+    ///
+    /// - the callee is private, not one of `SectionLowering::roots`, and no
+    ///   function of the section takes its address, so the calls in the
+    ///   section are its only entries;
+    /// - every call to it has one argument per parameter, and at each listed
+    ///   index passes the listed immediate or, in a call inside the callee,
+    ///   the parameter at that index itself; at least one call passes the
+    ///   immediate.
+    ///
+    /// The step output is the input with each listed parameter replaced by
+    /// its immediate throughout the callee, those parameters removed from its
+    /// signature (the others keep their values, order and marks) and the
+    /// arguments at those indices removed from every call to it, the callee's
+    /// own included. Instructions keep their ids, and nothing else changes.
+    pub const_args: Vec<(u32, Immediate)>,
     /// `(value, known_zero, known_one)`: the bits of the value known to be
     /// zero and known to be one, for `KnownBitsSimplify`, `SccpPrune`,
     /// `SccpFold`, `GvnPrune` and `GvnRewrite`.

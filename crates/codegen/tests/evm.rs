@@ -5304,3 +5304,92 @@ object @Contract {{ section runtime {{ entry %entry; }} }}
         assert_halt_payload(runtime, "evm_return_code", &calldata, len + 20, len);
     }
 }
+
+/// A dynamic-length copy followed by `evm_return` of the same range, where
+/// the source module sees no halt payload: the copy's address is not a
+/// literal there, or a call separates the two. Specializing a callee on an
+/// allocation address and removing the call make the pair a payload in
+/// machine IR, with the length spilled above the copy's start; the halt takes
+/// the length from the stack, so each compiles and runs.
+#[test]
+fn specialized_copy_before_halt_compiles_and_runs() {
+    let cases = [
+        (
+            "allocation, call removed",
+            format!(
+                r#"
+func inline(never) private %maybe_store(v0.i1) {{
+block0:
+    br v0 block1 block2;
+block1:
+    evm_sstore 99.i256 1.i256;
+    jump block2;
+block2:
+    return;
+}}
+func public %entry() {{
+block0:
+    v500.*[i256; 4] = alloca [i256; 4];
+    v501.i256 = ptr_to_int v500 i256;{SPILLED_LENGTH_PRESSURE}
+    evm_calldata_copy v501 v201 v0;
+    call %maybe_store 0.i1;
+    evm_return v501 v0;
+}}"#
+            ),
+        ),
+        (
+            "masked pointer parameter",
+            format!(
+                r#"
+func inline(never) private %copy_aligned(v500.*i8) {{
+block0:
+    v502.i256 = ptr_to_int v500 i256;
+    v501.i256 = and v502 -32.i256;{SPILLED_LENGTH_PRESSURE}
+    evm_calldata_copy v501 v201 v0;
+    evm_return v501 v0;
+}}
+func public %entry() {{
+block0:
+    v0.*[i256; 4] = alloca [i256; 4];
+    v1.*i8 = bitcast v0 *i8;
+    call %copy_aligned v1;
+    evm_stop;
+}}"#
+            ),
+        ),
+        (
+            "address phi under a parameter",
+            format!(
+                r#"
+func inline(never) private %copy_selected(v500.i1) {{
+block0:
+    v502.*[i256; 4] = alloca [i256; 4];
+    v503.*[i256; 4] = alloca [i256; 4];{SPILLED_LENGTH_PRESSURE}
+    br v500 block1 block2;
+block1:
+    v504.i256 = ptr_to_int v502 i256;
+    evm_sstore 0.i256 1.i256;
+    jump block3;
+block2:
+    v505.i256 = ptr_to_int v503 i256;
+    evm_sstore 1.i256 2.i256;
+    jump block3;
+block3:
+    v501.i256 = phi (v504 block1) (v505 block2);
+    evm_calldata_copy v501 v201 v0;
+    evm_return v501 v0;
+}}
+func public %entry() {{
+block0:
+    call %copy_selected 1.i1;
+    evm_stop;
+}}"#
+            ),
+        ),
+    ];
+    for (name, funcs) in cases {
+        let runtime =
+            compile_runtime_at_reach(&funcs, 2).unwrap_or_else(|err| panic!("{name}: {err}"));
+        assert_pressure_payloads(&runtime, "evm_return");
+    }
+}
