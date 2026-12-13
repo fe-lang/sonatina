@@ -18,26 +18,20 @@ use crate::{
     },
 };
 
-use super::super::{
-    EvmCostPolicy, RunsTarget, fixed_slots::func_address_taken,
-    immediate_materialization_cost_i256_for_runs,
-};
+use super::super::fixed_slots::func_address_taken;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ConstArgState {
     Unseen,
-    Const { imm: Immediate, sites: i64 },
+    Const(Immediate),
     Varying,
 }
 
 impl ConstArgState {
     fn merge(&mut self, imm: Option<Immediate>) {
         *self = match (*self, imm) {
-            (Self::Unseen, Some(imm)) => Self::Const { imm, sites: 1 },
-            (Self::Const { imm: prev, sites }, Some(imm)) if prev == imm => Self::Const {
-                imm: prev,
-                sites: sites + 1,
-            },
+            (Self::Unseen, Some(imm)) => Self::Const(imm),
+            (Self::Const(prev), Some(imm)) if prev == imm => Self::Const(prev),
             _ => Self::Varying,
         };
     }
@@ -57,7 +51,6 @@ pub(crate) fn specialize_const_call_args(
     module: &Module,
     funcs: &[FuncRef],
     roots: &[FuncRef],
-    cost_policy: Option<EvmCostPolicy>,
     mut recorder: Option<&mut StepRecorder>,
 ) {
     let mut logs = recorder
@@ -159,18 +152,16 @@ pub(crate) fn specialize_const_call_args(
 
             if !callee_states
                 .iter()
-                .any(|state| matches!(state, ConstArgState::Const { .. }))
+                .any(|state| matches!(state, ConstArgState::Const(_)))
             {
                 continue;
             }
 
-            let runs_target =
-                cost_policy.map(|p| p.effective_runs_for_hints(module.ctx.func_hints(callee)));
             let mut keep_args = vec![true; arity];
             let mut applied: Vec<(u32, Immediate)> = Vec::new();
             module.func_store.view(callee, |func| {
                 for (idx, &state) in callee_states.iter().enumerate() {
-                    let ConstArgState::Const { imm, sites: n } = state else {
+                    let ConstArgState::Const(imm) = state else {
                         continue;
                     };
                     let arg_val = func.arg_values[idx];
@@ -178,43 +169,6 @@ pub(crate) fn specialize_const_call_args(
                         || feeds_dynamic_length_mem_op(func, arg_val)
                     {
                         continue;
-                    }
-                    if let Some(runs @ RunsTarget::Finite(_)) = runs_target {
-                        let pb = i64::from(
-                            immediate_materialization_cost_i256_for_runs(imm.as_i256(), runs).bytes,
-                        );
-                        let mut k = 0i64;
-                        for &user in func.dfg.users(arg_val) {
-                            if !func.dfg.has_inst(user) || !func.layout.is_inst_inserted(user) {
-                                continue;
-                            }
-                            if let Some(call) = func.dfg.cast_call(user)
-                                && *call.callee() == callee
-                            {
-                                k += call
-                                    .args()
-                                    .iter()
-                                    .enumerate()
-                                    .filter(|&(arg_idx, &op)| arg_idx != idx && op == arg_val)
-                                    .count() as i64;
-                                continue;
-                            }
-                            k += func
-                                .dfg
-                                .inst(user)
-                                .collect_values()
-                                .into_iter()
-                                .filter(|&op| op == arg_val)
-                                .count() as i64;
-                        }
-                        let bytes_added = if k == 0 {
-                            -n * pb - 1
-                        } else {
-                            (k - n) * pb - (k - 1)
-                        };
-                        if bytes_added > 0 {
-                            continue;
-                        }
                     }
                     keep_args[idx] = false;
                     applied.push((idx as u32, imm));

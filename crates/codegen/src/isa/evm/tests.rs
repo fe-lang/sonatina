@@ -5958,7 +5958,7 @@ block0:
 
     let entry = find_func(&parsed.module, "entry");
     let mismatch = find_func(&parsed.module, "mismatch");
-    specialize_const_call_args(&parsed.module, &[entry, mismatch], &[entry], None, None);
+    specialize_const_call_args(&parsed.module, &[entry, mismatch], &[entry], None);
 
     assert_eq!(
         parsed.module.ctx.func_sig(mismatch, |sig| sig.args().len()),
@@ -5968,7 +5968,7 @@ block0:
 }
 
 #[test]
-fn uniform_const_call_arg_respects_finite_runs_size_rule() {
+fn uniform_const_call_arg_ignores_runs_target() {
     let source = r#"
 target = "evm-ethereum-osaka"
 
@@ -5982,82 +5982,32 @@ block0:
     return;
 }
 
-func inline(never) private %single_use_wide(v0.i256, v1.i256) {
-block0:
-    v2.i256 = add v0 v1;
-    evm_sstore 3.i256 v2;
-    return;
-}
-
-func inline(never) private %unused_wide(v0.i256, v1.i256) {
-block0:
-    evm_sstore 4.i256 v1;
-    return;
-}
-
 func public %entry() {
 block0:
     v0.i256 = evm_calldata_load 0.i256;
     call %multi_use_wide 0x112233445566778899aabbccddeeff11.i256 v0;
-    call %single_use_wide 0x112233445566778899aabbccddeeff11.i256 v0;
-    call %unused_wide 0x112233445566778899aabbccddeeff11.i256 v0;
     evm_stop;
 }
 "#;
 
-    let parsed = parse_module(source).expect("module parses");
-    let entry = find_func(&parsed.module, "entry");
-    let multi = find_func(&parsed.module, "multi_use_wide");
-    let single = find_func(&parsed.module, "single_use_wide");
-    let unused = find_func(&parsed.module, "unused_wide");
-
-    // Finite runs=1: `multi_use_wide` has k=2, n=1, pb=17 -> bytes_added = 16 > 0 (skip);
-    // `single_use_wide` has k=1, n=1 -> bytes_added = 0 <= 0 (specialize);
-    // `unused_wide` has k=0, n=1 -> bytes_added = -18 <= 0 (specialize).
-    let finite_backend = osaka_backend()
-        .with_late_cleanup_profile(LateCleanupProfile::Speed)
-        .with_cost_policy(EvmCostPolicy::for_runs(1));
-    let finite = finite_backend
-        .prepare_section(work_module_with_entry(&parsed.module, &[entry], entry))
-        .expect("prepare succeeds");
-    assert_eq!(
-        finite.module().ctx.func_sig(multi, |sig| sig.args().len()),
-        2,
-        "finite runs must skip when bytes_added > 0"
-    );
-    assert_eq!(
-        finite.module().ctx.func_sig(single, |sig| sig.args().len()),
-        1,
-        "finite runs must specialize when bytes_added == 0"
-    );
-    assert_eq!(
-        finite.module().ctx.func_sig(unused, |sig| sig.args().len()),
-        1,
-        "finite runs must specialize unused uniform param (k=0)"
-    );
-
-    // MaxRuntime always specializes regardless of bytes_added.
-    let parsed_max = parse_module(source).expect("module parses");
-    let entry_max = find_func(&parsed_max.module, "entry");
-    let multi_max = find_func(&parsed_max.module, "multi_use_wide");
-    let max_backend = osaka_backend()
-        .with_late_cleanup_profile(LateCleanupProfile::Speed)
-        .with_cost_policy(EvmCostPolicy::max_runtime());
-    let max_prep = max_backend
-        .prepare_section(work_module_with_entry(
-            &parsed_max.module,
-            &[entry_max],
-            entry_max,
-        ))
-        .expect("prepare succeeds");
-    assert_eq!(
-        max_prep
-            .module()
-            .ctx
-            .func_sig(multi_max, |sig| sig.args().len()),
-        1,
-        "MaxRuntime must specialize even when bytes_added > 0"
-    );
+    for policy in [EvmCostPolicy::for_runs(1), EvmCostPolicy::max_runtime()] {
+        let parsed = parse_module(source).expect("module parses");
+        let entry = find_func(&parsed.module, "entry");
+        let multi = find_func(&parsed.module, "multi_use_wide");
+        let prepared = osaka_backend()
+            .with_late_cleanup_profile(LateCleanupProfile::Speed)
+            .with_cost_policy(policy)
+            .prepare_section(work_module_with_entry(&parsed.module, &[entry], entry))
+            .expect("prepare succeeds");
+        assert_eq!(
+            prepared
+                .module()
+                .ctx
+                .func_sig(multi, |sig| sig.args().len()),
+            1,
+            "{policy:?}"
+        );
+    }
 }
 
 #[test]

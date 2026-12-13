@@ -74,7 +74,7 @@ pub(crate) fn run_machine_opt_pipeline_with_policy(
     )
     .entered();
     if profile == LateCleanupProfile::Speed {
-        specialize_const_call_args(module, funcs, roots, cost_policy, recorder.as_deref_mut());
+        specialize_const_call_args(module, funcs, roots, recorder.as_deref_mut());
     }
     let mut func_behavior_dirty = true;
     run_function_pass_round(
