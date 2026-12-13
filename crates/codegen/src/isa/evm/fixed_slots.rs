@@ -6,11 +6,7 @@ use smallvec::SmallVec;
 use sonatina_ir::{
     AccessKind, AccessLoc, BlockId, ControlFlowGraph, Function, Immediate, InstId, MemoryAccess,
     Module, ValueId,
-    inst::{
-        control_flow::Call,
-        data::{GetFunctionPtr, SymAddr, SymbolRef},
-        evm::EvmMsize,
-    },
+    inst::{control_flow::Call, evm::EvmMsize},
     isa::evm::space::MEMORY,
     module::FuncRef,
 };
@@ -18,7 +14,7 @@ use tracing::debug_span;
 
 use crate::{
     bitset::BitSet, liveness::InstLiveness, module_analysis::CallGraphSchedule,
-    stackalloc::StackifyAlloc,
+    optim::signature_rewrite::func_address_taken, stackalloc::StackifyAlloc,
 };
 
 use super::{
@@ -231,16 +227,6 @@ pub(crate) fn machine_allocation_addresses(
         }
     }
     addrs
-}
-
-pub(crate) fn func_address_taken(function: &Function, inst: InstId) -> Option<FuncRef> {
-    if let Some(ptr) = function.dfg.downcast::<&GetFunctionPtr>(inst) {
-        return Some(*ptr.func());
-    }
-    match function.dfg.downcast::<&SymAddr>(inst)?.sym() {
-        SymbolRef::Func(func) => Some(*func),
-        _ => None,
-    }
 }
 
 /// What an instruction may do to the IR's bytes of the fixed slots.

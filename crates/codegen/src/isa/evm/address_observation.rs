@@ -12,8 +12,7 @@ use sonatina_ir::{
     module::FuncRef,
 };
 
-use super::fixed_slots::func_address_taken;
-use crate::bitset::BitSet;
+use crate::{bitset::BitSet, optim::signature_rewrite::func_address_taken};
 
 /// Whether the section may read an allocation's address as a number.
 ///
