@@ -5143,10 +5143,32 @@ func public %entry() {
     }
 }
 
+/// A dynamic-length copy followed by `evm_return` of the same range, where the
+/// source module does not see a terminal payload: the copy's address is not a
+/// literal there, or a call separates the two. Specialization and folding make
+/// the pair look like a payload in machine IR, with the length spilled above
+/// the copy's start. The copy is still bounded, so each must compile and run.
 #[test]
-fn alloc_backed_dynamic_terminal_payload_compiles_and_runs() {
-    let src = r#"
-target = "evm-ethereum-osaka"
+fn bounded_copy_before_halt_compiles_and_runs() {
+    // Loads the length into `v10` and keeps enough values live to spill it.
+    let pressure = r#"
+    v100.i256 = evm_calldata_load 0.i256;
+    v10.i256 = and v100 31.i256;
+    mstore 0.i256 v10 i256;
+    mstore 32.i256 v10 i256;
+    v101.i256 = evm_calldata_load 32.i256;
+    v11.i256 = add v101 1.i256;
+    v102.i256 = evm_calldata_load 64.i256;
+    v12.i256 = add v102 1.i256;
+    v103.i256 = evm_calldata_load 96.i256;
+    v13.i256 = add v103 1.i256;
+    v104.i256 = evm_calldata_load 128.i256;
+    v14.i256 = add v104 1.i256;
+    v204.i256 = add v10 v14;
+    v203.i256 = add v204 v13;
+    v202.i256 = add v203 v12;
+    v201.i256 = add v202 v11;"#;
+    let maybe_store = r#"
 func inline(never) private %maybe_store(v0.i1) {
 block0:
     br v0 block1 block2;
@@ -5155,57 +5177,116 @@ block1:
     jump block2;
 block2:
     return;
-}
-func public %entry() {
+}"#;
+    let cases = [
+        (
+            "allocation, call removed",
+            format!(
+                r#"{maybe_store}
+func public %entry() {{
 block0:
     v500.*[i256; 4] = alloca [i256; 4];
-    v501.i256 = ptr_to_int v500 i256;
-    v100.i256 = evm_calldata_load 0.i256;
-    v0.i256 = and v100 127.i256;
-    mstore 0.i256 v0 i256;
-    mstore 32.i256 v0 i256;
-    v101.i256 = evm_calldata_load 32.i256;
-    v1.i256 = add v101 1.i256;
-    v102.i256 = evm_calldata_load 64.i256;
-    v2.i256 = add v102 1.i256;
-    v103.i256 = evm_calldata_load 96.i256;
-    v3.i256 = add v103 1.i256;
-    v104.i256 = evm_calldata_load 128.i256;
-    v4.i256 = add v104 1.i256;
-    v204.i256 = add v0 v4;
-    v203.i256 = add v204 v3;
-    v202.i256 = add v203 v2;
-    v201.i256 = add v202 v1;
-    evm_calldata_copy v501 v201 v0;
+    v501.i256 = ptr_to_int v500 i256;{pressure}
+    evm_calldata_copy v501 v201 v10;
     call %maybe_store 0.i1;
-    evm_return v501 v0;
-}
-object @Contract {
-    section runtime {
+    evm_return v501 v10;
+}}"#
+            ),
+        ),
+        (
+            "fixed region, call removed",
+            format!(
+                r#"{maybe_store}
+func public %entry() {{
+block0:
+    v500.*i256 = alloca i256;
+    v502.i256 = ptr_to_int v500 i256;
+    v503.i1 = eq v502 23.i256;
+    v501.i256 = zext v503 i256;{pressure}
+    evm_calldata_copy v501 v201 v10;
+    call %maybe_store 0.i1;
+    evm_return v501 v10;
+}}"#
+            ),
+        ),
+        (
+            "masked pointer parameter",
+            format!(
+                r#"
+func inline(never) private %copy_aligned(v0.*i8) {{
+block0:
+    v2.i256 = ptr_to_int v0 i256;
+    v3.i256 = and v2 -32.i256;{pressure}
+    evm_calldata_copy v3 v201 v10;
+    evm_return v3 v10;
+}}
+func public %entry() {{
+block0:
+    v0.*[i256; 4] = alloca [i256; 4];
+    v1.*i8 = bitcast v0 *i8;
+    call %copy_aligned v1;
+    evm_stop;
+}}"#
+            ),
+        ),
+        (
+            "address phi under a parameter",
+            format!(
+                r#"
+func inline(never) private %copy_selected(v0.i1) {{
+block0:
+    v2.*[i256; 4] = alloca [i256; 4];
+    v3.*[i256; 4] = alloca [i256; 4];{pressure}
+    br v0 block1 block2;
+block1:
+    v4.i256 = ptr_to_int v2 i256;
+    evm_sstore 0.i256 1.i256;
+    jump block3;
+block2:
+    v5.i256 = ptr_to_int v3 i256;
+    evm_sstore 1.i256 2.i256;
+    jump block3;
+block3:
+    v6.i256 = phi (v4 block1) (v5 block2);
+    evm_calldata_copy v6 v201 v10;
+    evm_return v6 v10;
+}}
+func public %entry() {{
+block0:
+    call %copy_selected 1.i1;
+    evm_stop;
+}}"#
+            ),
+        ),
+    ];
+    for (name, funcs) in cases {
+        let src = format!(
+            r#"target = "evm-ethereum-osaka"{funcs}
+object @Contract {{
+    section runtime {{
         entry %entry;
-    }
-}
-"#;
-    let parsed = parse_sona(src);
-    let backend = evm_test_backend(EvmOptPipeline::O2, 2);
-    let artifact = compile_object(
-        &parsed.module,
-        &backend,
-        "Contract",
-        &CompileOptions::default(),
-    )
-    .expect("alloc-backed dynamic terminal payload must compile");
-    let runtime = &artifact.sections.values().next().unwrap().bytes;
-
-    for len in [0u64, 1, 2] {
-        let mut harness = EvmHarness::from_runtime(runtime);
-        let result = harness.call(&calldata_words(&[len]));
-        match result {
-            ExecutionResult::Success {
-                output: Output::Call(bytes),
-                ..
-            } => assert_eq!(bytes.as_ref(), vec![0u8; len as usize].as_slice()),
-            other => panic!("unexpected result for len={len}: {other:?}"),
+    }}
+}}
+"#
+        );
+        let parsed = parse_sona(&src);
+        let artifact = compile_object(
+            &parsed.module,
+            &evm_test_backend(EvmOptPipeline::O2, 2),
+            "Contract",
+            &CompileOptions::default(),
+        )
+        .unwrap_or_else(|err| panic!("{name}: {err:?}"));
+        let runtime = &artifact.sections.values().next().unwrap().bytes;
+        for len in [0u64, 1, 31] {
+            let result = EvmHarness::from_runtime(runtime).call(&calldata_words(&[len]));
+            match result {
+                ExecutionResult::Success {
+                    output: Output::Call(bytes),
+                    ..
+                } => assert_eq!(bytes.as_ref(), vec![0u8; len as usize], "{name}"),
+                other => panic!("{name}: unexpected result for len={len}: {other:?}"),
+            }
         }
     }
 }

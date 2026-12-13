@@ -1,12 +1,5 @@
 use rustc_hash::{FxHashMap, FxHashSet};
-use sonatina_ir::{
-    Function, Immediate, InstId, Linkage, Module, ValueId,
-    inst::evm::{
-        EvmCalldataCopy, EvmCodeCopy, EvmExtCodeCopy, EvmMcopy, EvmReturn, EvmReturnDataCopy,
-        EvmRevert,
-    },
-    module::FuncRef,
-};
+use sonatina_ir::{Immediate, Linkage, Module, module::FuncRef};
 
 use crate::{
     object::lowering::{MachinePassKind, StepFacts, StepKind},
@@ -165,9 +158,7 @@ pub(crate) fn specialize_const_call_args(
                         continue;
                     };
                     let arg_val = func.arg_values[idx];
-                    if func.dfg.value_ty(arg_val) != imm.ty()
-                        || feeds_dynamic_length_mem_op(func, arg_val)
-                    {
+                    if func.dfg.value_ty(arg_val) != imm.ty() {
                         continue;
                     }
                     keep_args[idx] = false;
@@ -247,79 +238,4 @@ pub(crate) fn specialize_const_call_args(
     if let (Some(rec), Some(logs)) = (recorder, logs) {
         rec.end_pass(logs);
     }
-}
-
-/// Legality guard (not pricing): refuses to turn a parameter into a literal if
-/// it (or a value derived from it) feeds the address or length operand of a
-/// dynamic-length copy/`evm_return`/`evm_revert`, or controls a terminator in a
-/// function containing one (where SCCP could fold an address phi to a literal).
-/// A literal address on a dynamic-length copy before `evm_return`/`evm_revert`
-/// matches `dynamic_terminal_payload`, which `validate_terminal_payload_spills`
-/// treats as an unbounded write.
-fn feeds_dynamic_length_mem_op(func: &Function, root: ValueId) -> bool {
-    let mut visited: FxHashSet<ValueId> = FxHashSet::default();
-    let mut worklist = vec![root];
-    let mut has_dyn_mem_op: Option<bool> = None;
-    visited.insert(root);
-
-    while let Some(val) = worklist.pop() {
-        for &user in func.dfg.users(val) {
-            if !func.dfg.has_inst(user) || !func.layout.is_inst_inserted(user) {
-                continue;
-            }
-            if let Some((addr, len)) = dynamic_length_mem_operands(func, user)
-                && (addr == val || len == val)
-            {
-                return true;
-            }
-            if func.dfg.is_terminator(user) {
-                if *has_dyn_mem_op.get_or_insert_with(|| {
-                    func.layout
-                        .iter_all_insts()
-                        .any(|inst| dynamic_length_mem_operands(func, inst).is_some())
-                }) {
-                    return true;
-                }
-                continue;
-            }
-            let effects = func.dfg.effects(user);
-            if func.dfg.is_phi(user)
-                || (func.dfg.call_info(user).is_none()
-                    && effects.accesses.is_empty()
-                    && effects.other.is_empty())
-            {
-                for &res in func.dfg.inst_results(user) {
-                    if visited.insert(res) {
-                        worklist.push(res);
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
-fn dynamic_length_mem_operands(func: &Function, inst: InstId) -> Option<(ValueId, ValueId)> {
-    if let Some(op) = func.dfg.downcast::<&EvmCalldataCopy>(inst) {
-        return (!func.dfg.value_is_imm(*op.len())).then_some((*op.dst_addr(), *op.len()));
-    }
-    if let Some(op) = func.dfg.downcast::<&EvmCodeCopy>(inst) {
-        return (!func.dfg.value_is_imm(*op.len())).then_some((*op.dst_addr(), *op.len()));
-    }
-    if let Some(op) = func.dfg.downcast::<&EvmExtCodeCopy>(inst) {
-        return (!func.dfg.value_is_imm(*op.len())).then_some((*op.dst_addr(), *op.len()));
-    }
-    if let Some(op) = func.dfg.downcast::<&EvmReturnDataCopy>(inst) {
-        return (!func.dfg.value_is_imm(*op.len())).then_some((*op.dst_addr(), *op.len()));
-    }
-    if let Some(op) = func.dfg.downcast::<&EvmMcopy>(inst) {
-        return (!func.dfg.value_is_imm(*op.len())).then_some((*op.dest(), *op.len()));
-    }
-    if let Some(op) = func.dfg.downcast::<&EvmReturn>(inst) {
-        return (!func.dfg.value_is_imm(*op.len())).then_some((*op.addr(), *op.len()));
-    }
-    if let Some(op) = func.dfg.downcast::<&EvmRevert>(inst) {
-        return (!func.dfg.value_is_imm(*op.len())).then_some((*op.addr(), *op.len()));
-    }
-    None
 }

@@ -1279,12 +1279,16 @@ fn validate_final_spills_disjoint_from_fixed_writes(
 /// reload clobbered bytes. Likewise the second store of an `evm_revert_word`
 /// expansion ([`revert_word_payload`]) needs its word after the first store
 /// overwrote `[0, 32)`, so the word must not be reloaded from there.
+///
+/// `bounded_writes` are the writes the source module did not treat as a terminal
+/// payload. Folding can make one look like a payload here, but it still writes
+/// only inside an allocation or a reserved range, so it is skipped.
 pub(crate) fn validate_terminal_payload_spills(
     func: FuncRef,
     function: &Function,
     alloc: &StackifyAlloc,
     mem_plan: &MachineFuncPlan,
-    alloc_backed_writes: &FxHashSet<InstId>,
+    bounded_writes: &FxHashSet<InstId>,
 ) -> Result<(), String> {
     for block in function.layout.iter_block() {
         let Some(terminal) = function.layout.last_inst_of(block) else {
@@ -1293,7 +1297,7 @@ pub(crate) fn validate_terminal_payload_spills(
         // The value the terminal still needs, and the bytes written before it.
         let (value, what, start, end) =
             if let Some(payload) = dynamic_terminal_payload(function, terminal) {
-                if alloc_backed_writes.contains(&payload.write) {
+                if bounded_writes.contains(&payload.write) {
                     continue;
                 }
                 (payload.len, "length", payload.start, None)

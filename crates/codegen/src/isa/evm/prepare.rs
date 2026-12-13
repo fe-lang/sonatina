@@ -1391,28 +1391,25 @@ fn prepare_machine_section_after_pipeline(
             for &func in &funcs {
                 let plan = expect_func_entry(&function_plans, func, "function plan");
                 let map = expect_func_entry(&machine.source_to_machine.funcs, func, "source map");
-                let func_alloc_addrs =
-                    expect_func_entry(&allocation_addrs, func, "allocation addresses");
-                let alloc_backed_writes: FxHashSet<InstId> =
+                // A source write that is not a terminal payload stays inside an
+                // allocation or a range the layout reserved, however its address
+                // and the code around it fold later.
+                let bounded_writes: FxHashSet<InstId> =
                     source_module.func_store.view(func, |source_func| {
+                        let payload = terminal_payload_insts(source_func);
                         source_func
                             .layout
                             .iter_all_insts()
-                            .filter_map(|source_inst| {
-                                let is_alloc_backed =
-                                    source_func.dfg.effects(source_inst).accesses.iter().any(
+                            .filter(|inst| {
+                                !payload.contains(inst)
+                                    && source_func.dfg.effects(*inst).accesses.iter().any(
                                         |access| {
                                             access.space == MEMORY
                                                 && access.kind == AccessKind::Write
-                                                && matches!(
-                                                    access.loc,
-                                                    AccessLoc::LinearRange { addr, .. }
-                                                        if func_alloc_addrs.contains(addr)
-                                                )
                                         },
-                                    );
-                                is_alloc_backed.then(|| map.insts[source_inst]).flatten()
+                                    )
                             })
+                            .filter_map(|inst| map.insts[inst])
                             .collect()
                     });
                 machine.work.module().func_store.view(func, |function| {
@@ -1421,7 +1418,7 @@ fn prepare_machine_section_after_pipeline(
                         function,
                         &plan.alloc,
                         &plan.mem_plan,
-                        &alloc_backed_writes,
+                        &bounded_writes,
                     )
                 })?;
             }
