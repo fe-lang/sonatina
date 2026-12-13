@@ -3,12 +3,12 @@ use tracing::{debug_span, info_span, trace_span};
 use crate::{
     machinst::lower::SectionWorkModule,
     optim::{
+        const_args::specialize_const_args,
         constref_specialize::specialize_private_constrefs,
         dead_arg::{DeadArgElimConfig, run_dead_arg_elim},
         dead_ret::{DeadRetElimConfig, run_dead_ret_elim},
         forwarded_ret::{ForwardedRetElimConfig, run_forwarded_ret_elim},
         pipeline::{Pass, run_function_pass_round},
-        uniform_const_arg::run_uniform_const_arg_binding,
     },
     transform::{
         aggregate::{
@@ -246,7 +246,7 @@ impl EvmPipelineContext<'_> {
             ],
         );
         self.run_pass_round(
-            "uniform_const_arg_canonicalize",
+            "const_args_canonicalize",
             &[
                 Pass::CfgCleanup,
                 Pass::ScalarCanonicalize,
@@ -255,7 +255,7 @@ impl EvmPipelineContext<'_> {
                 Pass::CfgCleanup,
             ],
         );
-        run_uniform_const_arg_binding(self.work.module(), &self.funcs);
+        specialize_const_args(self.work.module(), &self.funcs, &self.roots, None);
         run_dead_arg_elim(
             self.work.module(),
             &self.roots,

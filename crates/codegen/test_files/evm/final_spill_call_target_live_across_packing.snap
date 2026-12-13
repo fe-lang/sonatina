@@ -22,21 +22,21 @@ mem plan detail:
 evm mem plan: global_dyn_base=0x4c0 arena_base=0x320 scratch_peak_words=6 stable_chain_peak_words=7
 evm mem plan: entry scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=6 abs_words_end=0
 evm mem plan: call_sha_after_packing scratch_words=6 stable_words=7 stable_mode=StableAbs(base=0x3e0) entry_abs_words=6 abs_words_end=13
-  scratch_spill v5 slot=0 addr=0x0
-  scratch_spill v8 slot=1 addr=0x20
-  spill v11 offset_words=0 loc=ScratchAbs(0) addr=0x320
-  spill v14 offset_words=1 loc=ScratchAbs(1) addr=0x340
-  spill v17 offset_words=2 loc=ScratchAbs(2) addr=0x360
-  spill v20 offset_words=3 loc=ScratchAbs(3) addr=0x380
-  spill v23 offset_words=4 loc=ScratchAbs(4) addr=0x3a0
-  spill v26 offset_words=5 loc=ScratchAbs(5) addr=0x3c0
-  spill v29 offset_words=0 loc=StableAbs(0) addr=0x3e0
-  spill v32 offset_words=1 loc=StableAbs(1) addr=0x400
-  spill v35 offset_words=2 loc=StableAbs(2) addr=0x420
-  spill v38 offset_words=3 loc=StableAbs(3) addr=0x440
-  spill v41 offset_words=4 loc=StableAbs(4) addr=0x460
-  spill v44 offset_words=5 loc=StableAbs(5) addr=0x480
-  spill v47 offset_words=6 loc=StableAbs(6) addr=0x4a0
+  scratch_spill v4 slot=0 addr=0x0
+  scratch_spill v7 slot=1 addr=0x20
+  spill v10 offset_words=0 loc=ScratchAbs(0) addr=0x320
+  spill v13 offset_words=1 loc=ScratchAbs(1) addr=0x340
+  spill v16 offset_words=2 loc=ScratchAbs(2) addr=0x360
+  spill v19 offset_words=3 loc=ScratchAbs(3) addr=0x380
+  spill v22 offset_words=4 loc=ScratchAbs(4) addr=0x3a0
+  spill v25 offset_words=5 loc=ScratchAbs(5) addr=0x3c0
+  spill v28 offset_words=0 loc=StableAbs(0) addr=0x3e0
+  spill v31 offset_words=1 loc=StableAbs(1) addr=0x400
+  spill v34 offset_words=2 loc=StableAbs(2) addr=0x420
+  spill v37 offset_words=3 loc=StableAbs(3) addr=0x440
+  spill v40 offset_words=4 loc=StableAbs(4) addr=0x460
+  spill v43 offset_words=5 loc=StableAbs(5) addr=0x480
+  spill v46 offset_words=6 loc=StableAbs(6) addr=0x4a0
 evm mem plan: pack_words scratch_words=1 stable_words=0 stable_mode=None entry_abs_words=13 abs_words_end=1
   scratch_spill v5 slot=0 addr=0x0
   scratch_spill v6 slot=1 addr=0x20

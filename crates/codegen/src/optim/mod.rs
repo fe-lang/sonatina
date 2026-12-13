@@ -42,7 +42,6 @@ pub(crate) mod signature_rewrite;
 mod simplify_expr;
 pub(crate) mod steps;
 pub mod switch_formation;
-pub(crate) mod uniform_const_arg;
 
 pub use crate::isa::evm::{EIP170_RUNTIME_LIMIT, INITIAL_RUNTIME_BUDGET};
 pub use pipeline::{Pass, Pipeline, Step};

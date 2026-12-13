@@ -514,7 +514,7 @@ fn collect_planned_func_types<P: SignatureRewritePlan>(
         .collect()
 }
 
-pub(crate) fn collect_live_get_function_ptr_funcs(module: &Module) -> FxHashSet<FuncRef> {
+fn collect_live_get_function_ptr_funcs(module: &Module) -> FxHashSet<FuncRef> {
     let mut live = FxHashSet::default();
 
     for func in module.funcs() {
