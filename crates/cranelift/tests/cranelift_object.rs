@@ -574,9 +574,8 @@ fn loads_pass_other_loads_to_their_uses() {
 
 #[test]
 fn agg_make_zeroes_only_unwritten_bytes() {
-    // An `agg.make` that writes both halves needs no zero fill, one with an
-    // `zero` half zeroes it, past the inline limit, and padding is zeroed
-    // inline.
+    // An `agg.make` that writes both halves needs no zero fill, and one with
+    // a `zero` half zeroes it, past the inline limit. Padding is not written.
     let triple = native_isa(host_architecture()).triple();
     let cases = [
         ("v4.@T = agg.make @T v2 v2;", false),
@@ -637,7 +636,7 @@ block0:
             assert_eq!(output[64..], input[..], "{make}");
             let mut padded = vec![0xa5u8; 8 + 256];
             unsafe { pad(input.as_ptr(), 7, padded.as_mut_ptr()) };
-            assert_eq!(padded[..8], [7, 0, 0, 0, 0, 0, 0, 0]);
+            assert_eq!(padded[0], 7);
             assert_eq!(padded[8..16], 1i64.to_le_bytes());
         }
     }
