@@ -615,8 +615,14 @@ impl BuildCtx {
                     return None;
                 };
 
-                // TODO: Integer range check.
                 let inner = imm.as_i256();
+                if !integer_fits(inner, ty) {
+                    self.errors.push(Error::ImmediateOutOfRange {
+                        ty: ty.dump_string(&mb.ctx),
+                        span: init.span,
+                    });
+                    return None;
+                }
                 let imm = Immediate::from_i256(inner, ty);
                 Some(GvInitializer::Immediate(imm))
             }
@@ -736,6 +742,28 @@ impl BuildCtx {
 
 // TODO: Temporary stopgap solution.
 // We need to have a proper ISA builder in the near future.
+/// Returns true if `val` is representable in the integer type `ty`, either as a
+/// signed value (`-2^(n-1)..2^(n-1)`) or as an unsigned value (`0..2^n`), matching
+/// how function-body literals are accepted. Non-integer types are not checked here.
+fn integer_fits(val: I256, ty: Type) -> bool {
+    let bits: u32 = match ty {
+        Type::I1 => 1,
+        Type::I8 => 8,
+        Type::I16 => 16,
+        Type::I32 => 32,
+        Type::I64 => 64,
+        Type::I128 => 128,
+        _ => return true,
+    };
+    let one = ir::U256::one();
+    let half = one << (bits - 1);
+    if val.is_negative() {
+        val >= I256::make_negative(half)
+    } else {
+        val <= I256::from_u256((one << bits) - one)
+    }
+}
+
 fn module_ctx_from_triple(triple: TargetTriple) -> ModuleCtx {
     match triple.architecture {
         Architecture::Evm => {

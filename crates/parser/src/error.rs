@@ -40,6 +40,11 @@ pub enum Error {
         expected: String,
         span: Span,
     },
+
+    ImmediateOutOfRange {
+        ty: String,
+        span: Span,
+    },
 }
 
 #[derive(Debug)]
@@ -70,6 +75,7 @@ impl Error {
             Error::InstArgNumMismatch { span, .. } => *span,
             Error::UnsupportedInst { span, .. } => *span,
             Error::TypeError { span, .. } => *span,
+            Error::ImmediateOutOfRange { span, .. } => *span,
         }
     }
 
@@ -133,6 +139,10 @@ impl Error {
 
             Error::TypeError { expected, .. } => {
                 format!("type error: expected `{expected}` here")
+            }
+
+            Error::ImmediateOutOfRange { ty, .. } => {
+                format!("immediate value is out of range for `{ty}`")
             }
         };
         let snippet = Level::ERROR.primary_title("parse error").element(
