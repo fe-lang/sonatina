@@ -43,7 +43,7 @@ impl CodeSink {
         loop {
             let mut chains: SecondaryMap<BlockId, Option<InstId>> = SecondaryMap::new();
             let chain_moved =
-                is_evm && sink_switch_scrutinee_chains(func, domtree, &mut use_sites, &mut chains);
+                is_evm && sink_switch_scrutinee_chains(func, &mut use_sites, &mut chains);
 
             let mut worklist = SinkWorklist::new(func, &facts);
             let mut worklist_moved = false;
@@ -84,7 +84,6 @@ impl CodeSink {
 /// chain head in `chains` so subsequent end-of-block sinks land before it.
 fn sink_switch_scrutinee_chains(
     func: &mut Function,
-    domtree: &DomTree,
     use_sites: &mut Vec<UseSite>,
     chains: &mut SecondaryMap<BlockId, Option<InstId>>,
 ) -> bool {
@@ -163,10 +162,8 @@ fn sink_switch_scrutinee_chains(
                 break;
             }
 
+            // `def` moves down within its block, so its operands stay available.
             if func.layout.next_inst_of(def) != Some(head) {
-                if !operands_available_at(func, domtree, def, block, head) {
-                    break;
-                }
                 func.layout.remove_inst(def);
                 func.layout.insert_inst_before(def, head);
                 changed = true;
