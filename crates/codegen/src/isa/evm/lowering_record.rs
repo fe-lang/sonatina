@@ -274,5 +274,6 @@ pub(crate) fn record_section_lowering(
         redirects,
         symbols,
         machine_steps: lowering.machine_steps.clone(),
+        roots: prepared.roots().into_iter().map(name).collect(),
     })
 }

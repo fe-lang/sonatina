@@ -1,7 +1,6 @@
 use rustc_hash::{FxHashMap, FxHashSet};
-use smallvec::SmallVec;
 use sonatina_ir::{
-    Function, InstId, Type, Value, ValueId,
+    Function, InstId, Value, ValueId,
     inst::{control_flow, control_flow::BranchKind},
     module::{FuncRef, Module},
 };
@@ -11,8 +10,8 @@ use crate::{analysis::func_behavior, module_analysis::CallGraph};
 use super::{
     dead_func::collect_object_roots,
     signature_rewrite::{
-        SignatureRewritePlan, propagate_signature_rewrite_types, retain_higher_order_safe_plans,
-        rewrite_declared_signatures,
+        ArgRemovalPlan, propagate_signature_rewrite_types, retain_higher_order_safe_plans,
+        rewrite_call_args, rewrite_declared_signatures, rewrite_formals,
     },
 };
 
@@ -39,31 +38,6 @@ pub struct DeadArgElimStats {
     pub rewritten_calls: usize,
     pub blocked_higher_order_funcs: usize,
     pub rounds: usize,
-}
-
-#[derive(Clone)]
-struct FuncPlan {
-    keep_args: Vec<bool>,
-    new_arg_tys: SmallVec<[Type; 8]>,
-    new_ret_tys: SmallVec<[Type; 2]>,
-}
-
-impl SignatureRewritePlan for FuncPlan {
-    fn new_arg_tys(&self) -> &[Type] {
-        &self.new_arg_tys
-    }
-
-    fn new_ret_tys(&self) -> &[Type] {
-        &self.new_ret_tys
-    }
-
-    fn new_arg(&self, old: usize) -> Option<usize> {
-        self.keep_args[old].then(|| self.keep_args[..old].iter().filter(|&&keep| keep).count())
-    }
-
-    fn is_higher_order_compatible(&self, other: &Self) -> bool {
-        self.keep_args == other.keep_args && self.new_ret_tys == other.new_ret_tys
-    }
 }
 
 /// Preserve the arguments of explicit section roots and object entry/include directives.
@@ -132,7 +106,7 @@ pub fn run_dead_arg_elim(
         .map(|(&func_ref, plan)| {
             let removed = module
                 .func_store
-                .modify(func_ref, |function| rewrite_function(function, plan));
+                .modify(func_ref, |function| rewrite_formals(function, plan));
             (func_ref, removed)
         })
         .collect();
@@ -360,7 +334,7 @@ fn collect_plans(
     module: &Module,
     candidate: &FxHashSet<FuncRef>,
     live_args: &FxHashMap<FuncRef, Vec<bool>>,
-) -> FxHashMap<FuncRef, FuncPlan> {
+) -> FxHashMap<FuncRef, ArgRemovalPlan> {
     let mut plans = FxHashMap::default();
     for &func_ref in candidate {
         let Some(sig) = module.ctx.get_sig(func_ref) else {
@@ -372,76 +346,25 @@ fn collect_plans(
         if mask.iter().all(|live| *live) {
             continue;
         }
-        let new_arg_tys = sig
-            .args()
-            .iter()
-            .zip(mask.iter())
-            .filter_map(|(&ty, &keep)| keep.then_some(ty))
-            .collect();
-        plans.insert(
-            func_ref,
-            FuncPlan {
-                keep_args: mask.clone(),
-                new_arg_tys,
-                new_ret_tys: SmallVec::from_slice(sig.ret_tys()),
-            },
-        );
+        plans.insert(func_ref, ArgRemovalPlan::from_sig(&sig, mask.clone()));
     }
     plans
 }
 
-/// Rewrites `function`'s arguments by `plan` and returns the removed ones.
-fn rewrite_function(function: &mut Function, plan: &FuncPlan) -> Vec<ValueId> {
-    let old_args = function.arg_values.clone();
-    let old_arg_tys: Vec<_> = old_args
-        .iter()
-        .map(|&arg| function.dfg.value_ty(arg))
-        .collect();
-    let mut new_args = SmallVec::new();
-    let mut removed = Vec::new();
-    for ((&arg, &keep), ty) in old_args.iter().zip(plan.keep_args.iter()).zip(old_arg_tys) {
-        if keep {
-            let idx = new_args.len();
-            function.dfg.values[arg] = Value::Arg { ty, idx };
-            new_args.push(arg);
-        } else {
-            removed.push(arg);
-        }
-    }
-    function.arg_values = new_args;
-    removed
-}
-
-fn rewrite_calls(function: &mut Function, plans: &FxHashMap<FuncRef, FuncPlan>) -> usize {
+fn rewrite_calls(function: &mut Function, plans: &FxHashMap<FuncRef, ArgRemovalPlan>) -> usize {
     let mut rewritten = 0;
     let blocks: Vec<_> = function.layout.iter_block().collect();
     for block in blocks {
         let insts: Vec<_> = function.layout.iter_inst(block).collect();
         for inst in insts {
-            let Some(call) = function.dfg.cast_call(inst).cloned() else {
-                continue;
-            };
-            let Some(plan) = plans.get(call.callee()) else {
-                continue;
-            };
-            let new_args = call
-                .args()
-                .iter()
-                .zip(plan.keep_args.iter())
-                .filter_map(|(&arg, &keep)| keep.then_some(arg))
-                .collect();
-            function.dfg.replace_inst_preserving_results(
-                inst,
-                Box::new(control_flow::Call::new(
-                    function
-                        .inst_set()
-                        .has_call()
-                        .expect("target ISA must support `call`"),
-                    *call.callee(),
-                    new_args,
-                )),
-            );
-            rewritten += 1;
+            if let Some(plan) = function
+                .dfg
+                .cast_call(inst)
+                .and_then(|call| plans.get(call.callee()))
+            {
+                rewrite_call_args(function, inst, plan);
+                rewritten += 1;
+            }
         }
     }
     rewritten

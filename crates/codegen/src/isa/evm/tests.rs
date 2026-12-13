@@ -2455,40 +2455,6 @@ object @Contract {
 }
 
 #[test]
-fn dynamic_terminal_payload_rejects_clobbered_spilled_length() {
-    // The computed `v0` cannot rematerialize and is used below 20 later values,
-    // so it is spilled, and the terminal
-    // would reload it after the copy overwrote its slot.
-    let loads: String = (0..=20)
-        .map(|i| {
-            let raw = 100 + i;
-            let offset = i * 32;
-            format!("    v{raw}.i256 = evm_calldata_load {offset}.i32;\n    v{i}.i256 = add v{raw} 1.i256;\n")
-        })
-        .collect();
-    let sums: String = (1..20)
-        .rev()
-        .map(|i| format!("    v{}.i256 = add v{} v{i};\n", 41 - i, 40 - i))
-        .collect();
-    let err = prepare_section_error(&format!(
-        r#"
-target = "evm-ethereum-osaka"
-func public %entry() {{
-block0:
-{loads}    v21.i256 = add v0 v20;
-{sums}    evm_code_copy 0.i256 v40 v0;
-    evm_return 0.i256 v0;
-}}
-object @Contract {{ section runtime {{ entry %entry; }} }}
-"#
-    ));
-    assert!(
-        err.contains("EVM terminal payload in %entry reloads its length"),
-        "{err}"
-    );
-}
-
-#[test]
 fn return_escape_clamp_uses_caller_transitive_clobber_bound() {
     let ctx = plan_test_ctx_from_src(
         r#"
@@ -3685,7 +3651,7 @@ object @Contract {
 }
 
 #[test]
-fn prepare_section_binds_uniform_const_arg_before_late_dead_arg_elim() {
+fn prepare_section_specializes_const_args_before_late_dead_arg_elim() {
     let parsed = parse_module(
         r#"
 target = "evm-ethereum-osaka"
@@ -3745,7 +3711,7 @@ object @Contract {
     assert_eq!(
         helper_sig.args().len(),
         1,
-        "uniform const arg binding should expose removable helper arg"
+        "const arg specialization should remove the helper arg"
     );
     prepared
         .module()
@@ -3757,6 +3723,140 @@ object @Contract {
                 "entry callsites should drop the bound constant:\n{dumped}"
             );
         });
+}
+
+/// Prepares section `runtime` of `src` with entry `%entry` and the functions
+/// `includes` under the Speed profile, and returns the number of parameters
+/// `%helper` has after preparation.
+fn helper_params_after_prepare(src: &str, includes: &[&str]) -> usize {
+    let parsed = parse_module(src).unwrap();
+    let includes: Vec<_> = includes
+        .iter()
+        .map(|name| find_func(&parsed.module, name))
+        .collect();
+    let prepared = osaka_backend()
+        .with_late_cleanup_profile(LateCleanupProfile::Speed)
+        .prepare_section(SectionWorkModule::from_roots(
+            &parsed.module,
+            find_func(&parsed.module, "entry"),
+            &includes,
+            &[],
+        ))
+        .expect("prepare should succeed");
+    let helper = find_func(&parsed.module, "helper");
+    prepared
+        .module()
+        .ctx
+        .func_sig(helper, |sig| sig.args().len())
+}
+
+/// `%helper` is private, and both calls pass `5` first, but it is an include
+/// of the section, so code outside the section may enter it.
+#[test]
+fn prepare_section_keeps_const_args_of_a_root() {
+    let src = r#"
+target = "evm-ethereum-osaka"
+func inline(never) private %helper(v0.i256, v1.i256) -> i256 {
+block0:
+    v2.i256 = add v0 v1;
+    v3.i256 = evm_sload v2;
+    return v3;
+}
+func public %entry() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = call %helper 5.i256 v0;
+    v2.i256 = evm_calldata_load 32.i256;
+    v3.i256 = call %helper 5.i256 v2;
+    v4.i256 = add v1 v3;
+    mstore 0.i256 v4 i256;
+    evm_return 0.i256 32.i256;
+}
+"#;
+    assert_eq!(helper_params_after_prepare(src, &["helper"]), 2);
+    assert_eq!(helper_params_after_prepare(src, &[]), 1);
+}
+
+/// Taking the address of `%helper`, by `sym_addr` or `get_function_ptr`, keeps
+/// its parameters. The addresses are stored: cleanup before the pass removes
+/// an unused one, after which the calls are the only entries.
+#[test]
+fn prepare_section_keeps_const_args_of_an_addressed_function() {
+    let src = |address: &str| {
+        format!(
+            r#"
+target = "evm-ethereum-osaka"
+func inline(never) private %helper(v0.i256, v1.i256) -> i256 {{
+block0:
+    v2.i256 = add v0 v1;
+    v3.i256 = evm_sload v2;
+    return v3;
+}}
+func public %entry() {{
+block0:
+    {address}
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = call %helper 5.i256 v0;
+    v2.i256 = evm_calldata_load 32.i256;
+    v3.i256 = call %helper 5.i256 v2;
+    v4.i256 = add v1 v3;
+    mstore 0.i256 v4 i256;
+    evm_return 0.i256 32.i256;
+}}
+"#
+        )
+    };
+    for address in [
+        "v10.i256 = sym_addr %helper;\n    evm_sstore 0.i256 v10;",
+        "v10.*(i256, i256) -> i256 = get_function_ptr %helper;\n    v11.i256 = ptr_to_int v10 i256;\n    evm_sstore 0.i256 v11;",
+    ] {
+        assert_eq!(
+            helper_params_after_prepare(&src(address), &[]),
+            2,
+            "{address}"
+        );
+    }
+}
+
+/// Binding the one call's address `0` before memory planning makes the
+/// keccak of `[0, v0)` in `%hash` a literal-address dynamic-length access,
+/// which reservation rejects.
+#[test]
+fn prepare_section_rejects_specialized_literal_dynamic_length_access() {
+    let parsed = parse_module(
+        r#"
+target = "evm-ethereum-osaka"
+func inline(never) private %hash(v0.i256, v1.i256) -> i256 {
+block0:
+    mstore v0 7.i256 i256;
+    v2.i256 = evm_keccak256 v0 v1;
+    return v2;
+}
+func public %entry() {
+block0:
+    v100.i256 = evm_calldata_load 0.i256;
+    v0.i256 = and v100 31.i256;
+    v1.i256 = call %hash 0.i256 v0;
+    mstore 0.i256 v1 i256;
+    evm_return 0.i256 32.i256;
+}
+"#,
+    )
+    .unwrap();
+    let err = osaka_backend()
+        .with_late_cleanup_profile(LateCleanupProfile::Speed)
+        .prepare_section(SectionWorkModule::from_roots(
+            &parsed.module,
+            find_func(&parsed.module, "entry"),
+            &[],
+            &[],
+        ))
+        .err()
+        .expect("prepare should fail");
+    assert!(
+        err.contains("EVM memory access at fixed address 0x0 in %hash has a dynamic length"),
+        "{err}"
+    );
 }
 
 #[test]
@@ -5206,16 +5306,16 @@ block3:
     evm_return 0.i256 64.i256;
 }
 
-func public %main(v0.i1) {
+func public %main(v0.i1, v1.i1) {
 block0:
     br v0 block1 block2;
 
 block1:
-    call %a 1.i1;
+    call %a v1;
     return;
 
 block2:
-    call %b 1.i1;
+    call %b v1;
     return;
 }
 "#,

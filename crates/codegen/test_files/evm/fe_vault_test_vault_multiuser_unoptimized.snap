@@ -6,18 +6,18 @@ input_file: test_files/evm/fe_vault_test_vault_multiuser_unoptimized.sntn
 evm.config: stack_reach=16 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false opt=2
 
 object: Contract
-  section runtime: 2730 bytes
-  total: 2730 bytes
+  section runtime: 2631 bytes
+  total: 2631 bytes
 
 object: Vault
-  section init: 656 bytes
-  section runtime: 638 bytes
-  total: 1294 bytes
+  section init: 620 bytes
+  section runtime: 602 bytes
+  total: 1222 bytes
 
 object: VaultUser
-  section init: 678 bytes
-  section runtime: 667 bytes
-  total: 1345 bytes
+  section init: 634 bytes
+  section runtime: 623 bytes
+  total: 1257 bytes
 
 functions:
   mem: global_dyn_base=0x160 arena_base=0xa0 scratch_peak_words=0 stable_chain_peak_words=6
@@ -37,23 +37,23 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
   __VaultUser_runtime: ir_blocks=7 ir_insts=24 vcode_ops=102 fixups=23 imm_bytes=16
     mem: scratch_words=0 stable_words=3 stable_mode=StableAbs(base=0xa0) entry_abs_words=0 abs_words_end=3
-  evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor_arg0_root_stor__Deposit_h19f638fdcaab3cd__dbfe67dc81c33b5b: ir_blocks=14 ir_insts=34 vcode_ops=109 fixups=10 imm_bytes=14
+  evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor_arg0_root_stor__Deposit_h19f638fdcaab3cd__dbfe67dc81c33b5b: ir_blocks=14 ir_insts=34 vcode_ops=106 fixups=10 imm_bytes=13
     mem: scratch_words=0 stable_words=3 stable_mode=StableAbs(base=0x100) entry_abs_words=3 abs_words_end=6
-  evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor_arg0_root_stor__Withdraw_h97c67fe0f317b1b0__d9e92202bb8b3b1d: ir_blocks=14 ir_insts=34 vcode_ops=109 fixups=10 imm_bytes=14
+  evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor_arg0_root_stor__Withdraw_h97c67fe0f317b1b0__d9e92202bb8b3b1d: ir_blocks=14 ir_insts=34 vcode_ops=106 fixups=10 imm_bytes=13
     mem: scratch_words=0 stable_words=3 stable_mode=StableAbs(base=0x100) entry_abs_words=3 abs_words_end=6
-  evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor_arg0_root_stor__GetMyShares_h4b85c900112aeed6__1df2a8280dde4872: ir_blocks=12 ir_insts=29 vcode_ops=91 fixups=9 imm_bytes=13
+  evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor_arg0_root_stor__GetMyShares_h4b85c900112aeed6__1df2a8280dde4872: ir_blocks=12 ir_insts=29 vcode_ops=88 fixups=9 imm_bytes=12
     mem: scratch_words=0 stable_words=3 stable_mode=StableAbs(base=0x100) entry_abs_words=3 abs_words_end=6
-  evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor_arg0_root_stor__GetTotalAssets_h830b2520704d49fc__947e7051a757f184: ir_blocks=12 ir_insts=29 vcode_ops=91 fixups=9 imm_bytes=13
+  evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor_arg0_root_stor__GetTotalAssets_h830b2520704d49fc__947e7051a757f184: ir_blocks=12 ir_insts=29 vcode_ops=88 fixups=9 imm_bytes=12
     mem: scratch_words=0 stable_words=3 stable_mode=StableAbs(base=0x100) entry_abs_words=3 abs_words_end=6
-  evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor_arg0_root_stor__GetTotalShares_hbe2278c3233da528__5145d089cb2da672: ir_blocks=12 ir_insts=29 vcode_ops=91 fixups=9 imm_bytes=13
+  evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor_arg0_root_stor__GetTotalShares_hbe2278c3233da528__5145d089cb2da672: ir_blocks=12 ir_insts=29 vcode_ops=88 fixups=9 imm_bytes=12
     mem: scratch_words=0 stable_words=3 stable_mode=StableAbs(base=0x100) entry_abs_words=3 abs_words_end=6
-  evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor_arg0_root_stor__ProxyWithdraw_h1ed1c85115544221__ae5519407fcbbd72: ir_blocks=16 ir_insts=42 vcode_ops=128 fixups=11 imm_bytes=16
+  evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor_arg0_root_stor__ProxyWithdraw_h1ed1c85115544221__ae5519407fcbbd72: ir_blocks=16 ir_insts=42 vcode_ops=125 fixups=11 imm_bytes=15
     mem: scratch_words=0 stable_words=3 stable_mode=StableAbs(base=0x100) entry_abs_words=3 abs_words_end=6
   entry: ir_blocks=86 ir_insts=201 vcode_ops=624 fixups=77 imm_bytes=95
     mem: scratch_words=0 stable_words=3 stable_mode=StableAbs(base=0xa0) entry_abs_words=0 abs_words_end=3
 
 evm:
-  case ok: calldata_len=0 success reason=Return gas_used=383318 gas_refunded=79600 logs=0 output=call len=32 tx_gas=21000 runtime_gas=362318
+  case ok: calldata_len=0 success reason=Return gas_used=365556 gas_refunded=79600 logs=0 output=call len=32 tx_gas=21000 runtime_gas=344556
 
 
 --------------- DEBUG ---------------
@@ -839,10 +839,7 @@ __VaultUser_runtime:
 evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor_arg0_root_stor__Deposit_h19f638fdcaab3cd__dbfe67dc81c33b5b:
   block0:
     JUMPDEST
-    SWAP2  // call %solencoder_h1b9228b90dad6928_new v6;
-    POP
-    POP
-    PUSH1 `pc + (4)`
+    PUSH1 `pc + (4)`  // call %solencoder_h1b9228b90dad6928_new v6;
     PUSH2 0x100 (256)
     PUSH1 FuncRef(81)
     JUMP
@@ -869,82 +866,79 @@ evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor_arg0_root_stor__Deposit_h
     JUMPI
   block2:
     JUMPDEST
-    SWAP2  // evm_mstore v13 v3;
-    DUP3
+    SWAP4  // evm_mstore v13 v3;
+    DUP5
     MSTORE
     PUSH1 0x20 (32)  // v17.i256 = add v13 v16;
-    DUP3
+    DUP5
     ADD
-    SWAP1  // v22.i256 = lt v17 v13;
-    SWAP2
+    SWAP4  // v22.i256 = lt v17 v13;
     SWAP1
+    SWAP4
     LT
     PUSH1 __evm_shared_tail_0  // br v22 block3 block4;
     JUMPI
   block4:
-    PUSH2 0x100 (256)  // v34.i256 = evm_mload v6;
+    PUSH2 0x100 (256)  // v33.i256 = evm_mload v6;
     MLOAD
     PUSH2 0x140 (320)  // v18.i256 = evm_mload 320.i256;
     MLOAD
-    DUP2  // v20.i256 = lt v18 v34;
-    DUP3  // v19.i256 = sub v18 v34;
+    DUP2  // v20.i256 = lt v18 v33;
+    DUP3  // v19.i256 = sub v18 v33;
     DUP3
     SUB
-    SWAP2  // v20.i256 = lt v18 v34;
+    SWAP2  // v20.i256 = lt v18 v33;
     LT
     PUSH1 __evm_shared_tail_0  // br v20 block5 block6;
     JUMPI
   block6:
-    PUSH0  // v35.i256 = evm_call 100000.i256 v0 v15 v34 v19 v15 v15;
-    SWAP2
-    PUSH0
+    SWAP2  // v21.i256 = evm_call v1 v0 v2 v33 v19 v15 v15;
+    SWAP3
     PUSH0
     SWAP5
-    PUSH3 0x186a0 (100000)
+    PUSH0
+    SWAP5
     CALL
-    RETURNDATASIZE  // v23.i256 = evm_return_data_size;
-    PUSH1 0x40 (64)  // v24.i256 = evm_mload 64.i256;
+    RETURNDATASIZE  // v34.i256 = evm_return_data_size;
+    PUSH1 0x40 (64)  // v23.i256 = evm_mload 64.i256;
     MLOAD
-    PUSH2 0x15f (351)  // v27.i256 = gt v24 351.i256;
+    PUSH2 0x15f (351)  // v26.i256 = gt v23 351.i256;
     DUP2
     GT
-    PUSH1 block13  // br v27 block14 block12;
+    PUSH1 block13  // br v26 block14 block12;
     JUMPI
   block12:
     POP  // jump block13;
     PUSH2 0x160 (352)
   block13:
     JUMPDEST
-    DUP2  // evm_return_data_copy v28 v15 v23;
+    DUP2  // evm_return_data_copy v27 v15 v34;
     PUSH0
     DUP3
     RETURNDATACOPY
-    SWAP2  // br v35 block8 block7;
+    SWAP2  // br v21 block8 block7;
     PUSH1 block8
     JUMPI
   block7:
-    SWAP1  // evm_revert v28 v23;
+    SWAP1  // evm_revert v27 v34;
     REVERT
   block8:
     JUMPDEST
-    PUSH1 0x20 (32)  // v30.i256 = lt v23 v16;
+    PUSH1 0x20 (32)  // v29.i256 = lt v34 v16;
     SWAP1
     LT
-    PUSH1 __evm_shared_tail_0  // br v30 block9 block10;
+    PUSH1 __evm_shared_tail_0  // br v29 block9 block10;
     JUMPI
   block10:
-    MLOAD  // v31.i256 = evm_mload v28;
-    SWAP1  // return v31;
+    MLOAD  // v30.i256 = evm_mload v27;
+    SWAP1  // return v30;
     JUMP
 
 // func private %evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor_arg0_root_stor__Withdraw_h97c67fe0f317b1b0__d9e92202bb8b3b1d(v0.i256, v1.i256, v2.i256, v3.i256) -> i256
 evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor_arg0_root_stor__Withdraw_h97c67fe0f317b1b0__d9e92202bb8b3b1d:
   block0:
     JUMPDEST
-    SWAP2  // call %solencoder_h1b9228b90dad6928_new v6;
-    POP
-    POP
-    PUSH1 `pc + (4)`
+    PUSH1 `pc + (4)`  // call %solencoder_h1b9228b90dad6928_new v6;
     PUSH2 0x100 (256)
     PUSH1 FuncRef(81)
     JUMP
@@ -971,82 +965,79 @@ evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor_arg0_root_stor__Withdraw_
     JUMPI
   block2:
     JUMPDEST
-    SWAP2  // evm_mstore v13 v3;
-    DUP3
+    SWAP4  // evm_mstore v13 v3;
+    DUP5
     MSTORE
     PUSH1 0x20 (32)  // v17.i256 = add v13 v16;
-    DUP3
+    DUP5
     ADD
-    SWAP1  // v22.i256 = lt v17 v13;
-    SWAP2
+    SWAP4  // v22.i256 = lt v17 v13;
     SWAP1
+    SWAP4
     LT
     PUSH1 __evm_shared_tail_0  // br v22 block3 block4;
     JUMPI
   block4:
-    PUSH2 0x100 (256)  // v34.i256 = evm_mload v6;
+    PUSH2 0x100 (256)  // v33.i256 = evm_mload v6;
     MLOAD
     PUSH2 0x140 (320)  // v18.i256 = evm_mload 320.i256;
     MLOAD
-    DUP2  // v20.i256 = lt v18 v34;
-    DUP3  // v19.i256 = sub v18 v34;
+    DUP2  // v20.i256 = lt v18 v33;
+    DUP3  // v19.i256 = sub v18 v33;
     DUP3
     SUB
-    SWAP2  // v20.i256 = lt v18 v34;
+    SWAP2  // v20.i256 = lt v18 v33;
     LT
     PUSH1 __evm_shared_tail_0  // br v20 block5 block6;
     JUMPI
   block6:
-    PUSH0  // v35.i256 = evm_call 100000.i256 v0 v15 v34 v19 v15 v15;
-    SWAP2
-    PUSH0
+    SWAP2  // v21.i256 = evm_call v1 v0 v2 v33 v19 v15 v15;
+    SWAP3
     PUSH0
     SWAP5
-    PUSH3 0x186a0 (100000)
+    PUSH0
+    SWAP5
     CALL
-    RETURNDATASIZE  // v23.i256 = evm_return_data_size;
-    PUSH1 0x40 (64)  // v24.i256 = evm_mload 64.i256;
+    RETURNDATASIZE  // v34.i256 = evm_return_data_size;
+    PUSH1 0x40 (64)  // v23.i256 = evm_mload 64.i256;
     MLOAD
-    PUSH2 0x15f (351)  // v27.i256 = gt v24 351.i256;
+    PUSH2 0x15f (351)  // v26.i256 = gt v23 351.i256;
     DUP2
     GT
-    PUSH1 block13  // br v27 block14 block12;
+    PUSH1 block13  // br v26 block14 block12;
     JUMPI
   block12:
     POP  // jump block13;
     PUSH2 0x160 (352)
   block13:
     JUMPDEST
-    DUP2  // evm_return_data_copy v28 v15 v23;
+    DUP2  // evm_return_data_copy v27 v15 v34;
     PUSH0
     DUP3
     RETURNDATACOPY
-    SWAP2  // br v35 block8 block7;
+    SWAP2  // br v21 block8 block7;
     PUSH1 block8
     JUMPI
   block7:
-    SWAP1  // evm_revert v28 v23;
+    SWAP1  // evm_revert v27 v34;
     REVERT
   block8:
     JUMPDEST
-    PUSH1 0x20 (32)  // v30.i256 = lt v23 v16;
+    PUSH1 0x20 (32)  // v29.i256 = lt v34 v16;
     SWAP1
     LT
-    PUSH1 __evm_shared_tail_0  // br v30 block9 block10;
+    PUSH1 __evm_shared_tail_0  // br v29 block9 block10;
     JUMPI
   block10:
-    MLOAD  // v31.i256 = evm_mload v28;
-    SWAP1  // return v31;
+    MLOAD  // v30.i256 = evm_mload v27;
+    SWAP1  // return v30;
     JUMP
 
 // func private %evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor_arg0_root_stor__GetMyShares_h4b85c900112aeed6__1df2a8280dde4872(v0.i256, v1.i256, v2.i256) -> i256
 evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor_arg0_root_stor__GetMyShares_h4b85c900112aeed6__1df2a8280dde4872:
   block0:
     JUMPDEST
-    SWAP2  // call %solencoder_h1b9228b90dad6928_new v6;
-    POP
-    POP
-    PUSH1 `pc + (4)`
+    PUSH1 `pc + (4)`  // call %solencoder_h1b9228b90dad6928_new v6;
     PUSH2 0x100 (256)
     PUSH1 FuncRef(81)
     JUMP
@@ -1075,65 +1066,62 @@ evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor_arg0_root_stor__GetMyShar
     MLOAD
     PUSH2 0x140 (320)  // v22.i256 = evm_mload 320.i256;
     MLOAD
-    DUP2  // v31.i256 = lt v22 v15;
-    DUP3  // v30.i256 = sub v22 v15;
+    DUP2  // v30.i256 = lt v22 v15;
+    DUP3  // v29.i256 = sub v22 v15;
     DUP3
     SUB
-    SWAP2  // v31.i256 = lt v22 v15;
+    SWAP2  // v30.i256 = lt v22 v15;
     LT
-    PUSH1 __evm_shared_tail_0  // br v31 block3 block4;
+    PUSH1 __evm_shared_tail_0  // br v30 block3 block4;
     JUMPI
   block4:
-    PUSH0  // v17.i256 = evm_call 100000.i256 v0 v14 v15 v30 v14 v14;
-    SWAP2
-    PUSH0
+    SWAP2  // v31.i256 = evm_call v1 v0 v2 v15 v29 v14 v14;
+    SWAP4
     PUSH0
     SWAP5
-    PUSH3 0x186a0 (100000)
+    PUSH0
+    SWAP5
     CALL
-    RETURNDATASIZE  // v18.i256 = evm_return_data_size;
-    PUSH1 0x40 (64)  // v19.i256 = evm_mload v16;
+    RETURNDATASIZE  // v17.i256 = evm_return_data_size;
+    PUSH1 0x40 (64)  // v18.i256 = evm_mload v16;
     MLOAD
-    PUSH2 0x15f (351)  // v32.i256 = gt v19 351.i256;
+    PUSH2 0x15f (351)  // v21.i256 = gt v18 351.i256;
     DUP2
     GT
-    PUSH1 block11  // br v32 block12 block10;
+    PUSH1 block11  // br v21 block12 block10;
     JUMPI
   block10:
     POP  // jump block11;
     PUSH2 0x160 (352)
   block11:
     JUMPDEST
-    DUP2  // evm_return_data_copy v23 v14 v18;
+    DUP2  // evm_return_data_copy v32 v14 v17;
     PUSH0
     DUP3
     RETURNDATACOPY
-    SWAP2  // br v17 block6 block5;
+    SWAP2  // br v31 block6 block5;
     PUSH1 block6
     JUMPI
   block5:
-    SWAP1  // evm_revert v23 v18;
+    SWAP1  // evm_revert v32 v17;
     REVERT
   block6:
     JUMPDEST
-    PUSH1 0x20 (32)  // v26.i256 = lt v18 32.i256;
+    PUSH1 0x20 (32)  // v25.i256 = lt v17 32.i256;
     SWAP1
     LT
-    PUSH1 __evm_shared_tail_0  // br v26 block7 block8;
+    PUSH1 __evm_shared_tail_0  // br v25 block7 block8;
     JUMPI
   block8:
-    MLOAD  // v27.i256 = evm_mload v23;
-    SWAP1  // return v27;
+    MLOAD  // v26.i256 = evm_mload v32;
+    SWAP1  // return v26;
     JUMP
 
 // func private %evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor_arg0_root_stor__GetTotalAssets_h830b2520704d49fc__947e7051a757f184(v0.i256, v1.i256, v2.i256) -> i256
 evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor_arg0_root_stor__GetTotalAssets_h830b2520704d49fc__947e7051a757f184:
   block0:
     JUMPDEST
-    SWAP2  // call %solencoder_h1b9228b90dad6928_new v6;
-    POP
-    POP
-    PUSH1 `pc + (4)`
+    PUSH1 `pc + (4)`  // call %solencoder_h1b9228b90dad6928_new v6;
     PUSH2 0x100 (256)
     PUSH1 FuncRef(81)
     JUMP
@@ -1162,65 +1150,62 @@ evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor_arg0_root_stor__GetTotalA
     MLOAD
     PUSH2 0x140 (320)  // v22.i256 = evm_mload 320.i256;
     MLOAD
-    DUP2  // v31.i256 = lt v22 v15;
-    DUP3  // v30.i256 = sub v22 v15;
+    DUP2  // v30.i256 = lt v22 v15;
+    DUP3  // v29.i256 = sub v22 v15;
     DUP3
     SUB
-    SWAP2  // v31.i256 = lt v22 v15;
+    SWAP2  // v30.i256 = lt v22 v15;
     LT
-    PUSH1 __evm_shared_tail_0  // br v31 block3 block4;
+    PUSH1 __evm_shared_tail_0  // br v30 block3 block4;
     JUMPI
   block4:
-    PUSH0  // v17.i256 = evm_call 100000.i256 v0 v14 v15 v30 v14 v14;
-    SWAP2
-    PUSH0
+    SWAP2  // v31.i256 = evm_call v1 v0 v2 v15 v29 v14 v14;
+    SWAP4
     PUSH0
     SWAP5
-    PUSH3 0x186a0 (100000)
+    PUSH0
+    SWAP5
     CALL
-    RETURNDATASIZE  // v18.i256 = evm_return_data_size;
-    PUSH1 0x40 (64)  // v19.i256 = evm_mload v16;
+    RETURNDATASIZE  // v17.i256 = evm_return_data_size;
+    PUSH1 0x40 (64)  // v18.i256 = evm_mload v16;
     MLOAD
-    PUSH2 0x15f (351)  // v32.i256 = gt v19 351.i256;
+    PUSH2 0x15f (351)  // v21.i256 = gt v18 351.i256;
     DUP2
     GT
-    PUSH1 block11  // br v32 block12 block10;
+    PUSH1 block11  // br v21 block12 block10;
     JUMPI
   block10:
     POP  // jump block11;
     PUSH2 0x160 (352)
   block11:
     JUMPDEST
-    DUP2  // evm_return_data_copy v23 v14 v18;
+    DUP2  // evm_return_data_copy v32 v14 v17;
     PUSH0
     DUP3
     RETURNDATACOPY
-    SWAP2  // br v17 block6 block5;
+    SWAP2  // br v31 block6 block5;
     PUSH1 block6
     JUMPI
   block5:
-    SWAP1  // evm_revert v23 v18;
+    SWAP1  // evm_revert v32 v17;
     REVERT
   block6:
     JUMPDEST
-    PUSH1 0x20 (32)  // v26.i256 = lt v18 32.i256;
+    PUSH1 0x20 (32)  // v25.i256 = lt v17 32.i256;
     SWAP1
     LT
-    PUSH1 __evm_shared_tail_0  // br v26 block7 block8;
+    PUSH1 __evm_shared_tail_0  // br v25 block7 block8;
     JUMPI
   block8:
-    MLOAD  // v27.i256 = evm_mload v23;
-    SWAP1  // return v27;
+    MLOAD  // v26.i256 = evm_mload v32;
+    SWAP1  // return v26;
     JUMP
 
 // func private %evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor_arg0_root_stor__GetTotalShares_hbe2278c3233da528__5145d089cb2da672(v0.i256, v1.i256, v2.i256) -> i256
 evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor_arg0_root_stor__GetTotalShares_hbe2278c3233da528__5145d089cb2da672:
   block0:
     JUMPDEST
-    SWAP2  // call %solencoder_h1b9228b90dad6928_new v6;
-    POP
-    POP
-    PUSH1 `pc + (4)`
+    PUSH1 `pc + (4)`  // call %solencoder_h1b9228b90dad6928_new v6;
     PUSH2 0x100 (256)
     PUSH1 FuncRef(81)
     JUMP
@@ -1249,65 +1234,62 @@ evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor_arg0_root_stor__GetTotalS
     MLOAD
     PUSH2 0x140 (320)  // v22.i256 = evm_mload 320.i256;
     MLOAD
-    DUP2  // v31.i256 = lt v22 v15;
-    DUP3  // v30.i256 = sub v22 v15;
+    DUP2  // v30.i256 = lt v22 v15;
+    DUP3  // v29.i256 = sub v22 v15;
     DUP3
     SUB
-    SWAP2  // v31.i256 = lt v22 v15;
+    SWAP2  // v30.i256 = lt v22 v15;
     LT
-    PUSH1 __evm_shared_tail_0  // br v31 block3 block4;
+    PUSH1 __evm_shared_tail_0  // br v30 block3 block4;
     JUMPI
   block4:
-    PUSH0  // v17.i256 = evm_call 100000.i256 v0 v14 v15 v30 v14 v14;
-    SWAP2
-    PUSH0
+    SWAP2  // v31.i256 = evm_call v1 v0 v2 v15 v29 v14 v14;
+    SWAP4
     PUSH0
     SWAP5
-    PUSH3 0x186a0 (100000)
+    PUSH0
+    SWAP5
     CALL
-    RETURNDATASIZE  // v18.i256 = evm_return_data_size;
-    PUSH1 0x40 (64)  // v19.i256 = evm_mload v16;
+    RETURNDATASIZE  // v17.i256 = evm_return_data_size;
+    PUSH1 0x40 (64)  // v18.i256 = evm_mload v16;
     MLOAD
-    PUSH2 0x15f (351)  // v32.i256 = gt v19 351.i256;
+    PUSH2 0x15f (351)  // v21.i256 = gt v18 351.i256;
     DUP2
     GT
-    PUSH1 block11  // br v32 block12 block10;
+    PUSH1 block11  // br v21 block12 block10;
     JUMPI
   block10:
     POP  // jump block11;
     PUSH2 0x160 (352)
   block11:
     JUMPDEST
-    DUP2  // evm_return_data_copy v23 v14 v18;
+    DUP2  // evm_return_data_copy v32 v14 v17;
     PUSH0
     DUP3
     RETURNDATACOPY
-    SWAP2  // br v17 block6 block5;
+    SWAP2  // br v31 block6 block5;
     PUSH1 block6
     JUMPI
   block5:
-    SWAP1  // evm_revert v23 v18;
+    SWAP1  // evm_revert v32 v17;
     REVERT
   block6:
     JUMPDEST
-    PUSH1 0x20 (32)  // v26.i256 = lt v18 32.i256;
+    PUSH1 0x20 (32)  // v25.i256 = lt v17 32.i256;
     SWAP1
     LT
-    PUSH1 __evm_shared_tail_0  // br v26 block7 block8;
+    PUSH1 __evm_shared_tail_0  // br v25 block7 block8;
     JUMPI
   block8:
-    MLOAD  // v27.i256 = evm_mload v23;
-    SWAP1  // return v27;
+    MLOAD  // v26.i256 = evm_mload v32;
+    SWAP1  // return v26;
     JUMP
 
 // func private %evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor_arg0_root_stor__ProxyWithdraw_h1ed1c85115544221__ae5519407fcbbd72(v0.i256, v1.i256, v2.i256, v3.i256) -> i256
 evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor_arg0_root_stor__ProxyWithdraw_h1ed1c85115544221__ae5519407fcbbd72:
   block0:
     JUMPDEST
-    SWAP2  // call %solencoder_h1b9228b90dad6928_new v6;
-    POP
-    POP
-    PUSH1 `pc + (4)`
+    PUSH1 `pc + (4)`  // call %solencoder_h1b9228b90dad6928_new v6;
     PUSH2 0x100 (256)
     PUSH1 FuncRef(81)
     JUMP
@@ -1334,31 +1316,31 @@ evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor_arg0_root_stor__ProxyWith
     JUMPI
   block2:
     JUMPDEST
-    DUP3  // v16.i256 = evm_mload v3;
+    DUP5  // v16.i256 = evm_mload v3;
     MLOAD
     DUP2  // evm_mstore v13 v16;
     MSTORE
     PUSH1 0x20 (32)  // v22.i256 = add v13 v17;
     DUP2
     ADD
-    SWAP1  // v39.i256 = lt v22 v13;
+    SWAP1  // v38.i256 = lt v22 v13;
     DUP2
     LT
-    PUSH1 __evm_shared_tail_0  // br v39 block3 block4;
+    PUSH1 __evm_shared_tail_0  // br v38 block3 block4;
     JUMPI
   block4:
-    SWAP2  // v40.i256 = add v3 v17;
+    SWAP4  // v39.i256 = add v3 v17;
     PUSH1 0x20 (32)
     ADD
-    MLOAD  // v41.i256 = evm_mload v40;
-    DUP3  // evm_mstore v22 v41;
+    MLOAD  // v40.i256 = evm_mload v39;
+    DUP5  // evm_mstore v22 v40;
     MSTORE
     PUSH1 0x20 (32)  // v18.i256 = add v22 v17;
-    DUP3
+    DUP5
     ADD
-    SWAP1  // v19.i256 = lt v18 v22;
-    SWAP2
+    SWAP4  // v19.i256 = lt v18 v22;
     SWAP1
+    SWAP4
     LT
     PUSH1 __evm_shared_tail_0  // br v19 block5 block6;
     JUMPI
@@ -1376,46 +1358,46 @@ evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor_arg0_root_stor__ProxyWith
     PUSH1 __evm_shared_tail_0  // br v25 block7 block8;
     JUMPI
   block8:
-    PUSH0  // v27.i256 = evm_call 200000.i256 v0 v15 v20 v24 v15 v15;
-    SWAP2
-    PUSH0
+    SWAP2  // v26.i256 = evm_call v1 v0 v2 v20 v24 v15 v15;
+    SWAP3
     PUSH0
     SWAP5
-    PUSH3 0x30d40 (200000)
+    PUSH0
+    SWAP5
     CALL
-    RETURNDATASIZE  // v28.i256 = evm_return_data_size;
-    PUSH1 0x40 (64)  // v29.i256 = evm_mload 64.i256;
+    RETURNDATASIZE  // v27.i256 = evm_return_data_size;
+    PUSH1 0x40 (64)  // v28.i256 = evm_mload 64.i256;
     MLOAD
-    PUSH2 0x15f (351)  // v32.i256 = gt v29 351.i256;
+    PUSH2 0x15f (351)  // v31.i256 = gt v28 351.i256;
     DUP2
     GT
-    PUSH1 block15  // br v32 block16 block14;
+    PUSH1 block15  // br v31 block16 block14;
     JUMPI
   block14:
     POP  // jump block15;
     PUSH2 0x160 (352)
   block15:
     JUMPDEST
-    DUP2  // evm_return_data_copy v33 v15 v28;
+    DUP2  // evm_return_data_copy v32 v15 v27;
     PUSH0
     DUP3
     RETURNDATACOPY
-    SWAP2  // br v27 block10 block9;
+    SWAP2  // br v26 block10 block9;
     PUSH1 block10
     JUMPI
   block9:
-    SWAP1  // evm_revert v33 v28;
+    SWAP1  // evm_revert v32 v27;
     REVERT
   block10:
     JUMPDEST
-    PUSH1 0x20 (32)  // v35.i256 = lt v28 v17;
+    PUSH1 0x20 (32)  // v34.i256 = lt v27 v17;
     SWAP1
     LT
-    PUSH1 __evm_shared_tail_0  // br v35 block11 block12;
+    PUSH1 __evm_shared_tail_0  // br v34 block11 block12;
     JUMPI
   block12:
-    MLOAD  // v36.i256 = evm_mload v33;
-    SWAP1  // return v36;
+    MLOAD  // v35.i256 = evm_mload v32;
+    SWAP1  // return v35;
     JUMP
 
 // func public %entry()

@@ -1,8 +1,11 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use sonatina_ir::{
-    Function, Signature, Type, Value, ValueId,
-    inst::{control_flow, data},
+    Function, InstId, Signature, Type, Value, ValueId,
+    inst::{
+        control_flow, data,
+        data::{GetFunctionPtr, SymAddr, SymbolRef},
+    },
     module::{FuncRef, Module, ModuleCtx},
     types::{CompoundType, CompoundTypeRef},
 };
@@ -22,6 +25,109 @@ pub(crate) trait SignatureRewritePlan {
 
     fn is_higher_order_compatible(&self, other: &Self) -> bool {
         self.new_arg_tys() == other.new_arg_tys() && self.new_ret_tys() == other.new_ret_tys()
+    }
+}
+
+/// Removes the arguments `keep_args` does not keep from a function's
+/// signature, its formals and its calls, keeping its results.
+#[derive(Clone)]
+pub(crate) struct ArgRemovalPlan {
+    pub(crate) keep_args: Vec<bool>,
+    new_arg_tys: SmallVec<[Type; 8]>,
+    new_ret_tys: SmallVec<[Type; 2]>,
+}
+
+impl ArgRemovalPlan {
+    pub(crate) fn from_sig(sig: &Signature, keep_args: Vec<bool>) -> Self {
+        let new_arg_tys = sig
+            .args()
+            .iter()
+            .zip(&keep_args)
+            .filter_map(|(&ty, &keep)| keep.then_some(ty))
+            .collect();
+        Self {
+            keep_args,
+            new_arg_tys,
+            new_ret_tys: SmallVec::from_slice(sig.ret_tys()),
+        }
+    }
+}
+
+impl SignatureRewritePlan for ArgRemovalPlan {
+    fn new_arg_tys(&self) -> &[Type] {
+        &self.new_arg_tys
+    }
+
+    fn new_ret_tys(&self) -> &[Type] {
+        &self.new_ret_tys
+    }
+
+    fn new_arg(&self, old: usize) -> Option<usize> {
+        self.keep_args[old].then(|| self.keep_args[..old].iter().filter(|&&keep| keep).count())
+    }
+
+    fn is_higher_order_compatible(&self, other: &Self) -> bool {
+        self.keep_args == other.keep_args && self.new_ret_tys == other.new_ret_tys
+    }
+}
+
+/// Rewrites `function`'s formals by `plan` and returns the removed ones.
+pub(crate) fn rewrite_formals(function: &mut Function, plan: &ArgRemovalPlan) -> Vec<ValueId> {
+    let old_args = function.arg_values.clone();
+    let old_arg_tys: Vec<_> = old_args
+        .iter()
+        .map(|&arg| function.dfg.value_ty(arg))
+        .collect();
+    let mut new_args = SmallVec::new();
+    let mut removed = Vec::new();
+    for ((&arg, &keep), ty) in old_args.iter().zip(plan.keep_args.iter()).zip(old_arg_tys) {
+        if keep {
+            let idx = new_args.len();
+            function.dfg.values[arg] = Value::Arg { ty, idx };
+            new_args.push(arg);
+        } else {
+            removed.push(arg);
+        }
+    }
+    function.arg_values = new_args;
+    removed
+}
+
+/// Removes the arguments `plan` does not keep from the call `inst`.
+pub(crate) fn rewrite_call_args(function: &mut Function, inst: InstId, plan: &ArgRemovalPlan) {
+    let call = function
+        .dfg
+        .cast_call(inst)
+        .expect("a call to rewrite")
+        .clone();
+    let new_args = call
+        .args()
+        .iter()
+        .zip(plan.keep_args.iter())
+        .filter_map(|(&arg, &keep)| keep.then_some(arg))
+        .collect();
+    function.dfg.replace_inst_preserving_results(
+        inst,
+        Box::new(control_flow::Call::new(
+            function
+                .inst_set()
+                .has_call()
+                .expect("target ISA must support `call`"),
+            *call.callee(),
+            new_args,
+        )),
+    );
+}
+
+/// The function whose address `inst` takes, by `get_function_ptr` or a
+/// function `sym_addr`, whether or not anything uses the address.
+pub(crate) fn func_address_taken(function: &Function, inst: InstId) -> Option<FuncRef> {
+    if let Some(ptr) = function.dfg.downcast::<&GetFunctionPtr>(inst) {
+        return Some(*ptr.func());
+    }
+    match function.dfg.downcast::<&SymAddr>(inst)?.sym() {
+        SymbolRef::Func(func) => Some(*func),
+        _ => None,
     }
 }
 
@@ -408,7 +514,7 @@ fn collect_planned_func_types<P: SignatureRewritePlan>(
         .collect()
 }
 
-pub(crate) fn collect_live_get_function_ptr_funcs(module: &Module) -> FxHashSet<FuncRef> {
+fn collect_live_get_function_ptr_funcs(module: &Module) -> FxHashSet<FuncRef> {
     let mut live = FxHashSet::default();
 
     for func in module.funcs() {

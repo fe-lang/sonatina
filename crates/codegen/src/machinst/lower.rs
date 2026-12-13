@@ -1,3 +1,5 @@
+use std::iter;
+
 use super::vcode::{
     JumpTableFixup, Label, SectionCodeUnitId, SymFixup, VCode, VCodeFixup, VCodeInst,
 };
@@ -71,6 +73,14 @@ impl SectionWorkModule {
 
     pub fn includes(&self) -> &[FuncRef] {
         &self.includes
+    }
+
+    /// The functions code outside the section may enter: the entry, then the
+    /// includes.
+    pub fn roots(&self) -> Vec<FuncRef> {
+        iter::once(self.entry)
+            .chain(self.includes.iter().copied())
+            .collect()
     }
 
     pub fn data(&self) -> &[GlobalVariableRef] {

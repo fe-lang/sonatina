@@ -6,8 +6,8 @@ input_file: test_files/evm/aggregate_argument_reference_effects.sntn
 evm.config: stack_reach=16 vcode=false bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false opt=2
 
 object: Contract
-  section runtime: 96 bytes
-  total: 96 bytes
+  section runtime: 89 bytes
+  total: 89 bytes
 
 functions:
   mem: global_dyn_base=0xc0 arena_base=0xa0 scratch_peak_words=0 stable_chain_peak_words=1
@@ -25,5 +25,5 @@ functions:
     mem: scratch_words=0 stable_words=1 stable_mode=StableAbs(base=0xa0) entry_abs_words=0 abs_words_end=1
 
 evm:
-  case input_11: calldata_len=32 success reason=Return gas_used=21430 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=290
-  case input_33: calldata_len=32 success reason=Return gas_used=21430 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=290
+  case input_11: calldata_len=32 success reason=Return gas_used=21415 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=275
+  case input_33: calldata_len=32 success reason=Return gas_used=21415 gas_refunded=0 logs=0 output=call len=32 tx_gas=21140 runtime_gas=275

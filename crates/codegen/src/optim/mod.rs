@@ -9,6 +9,7 @@ pub mod checked_arith_elim;
 pub mod coalesce_object_copies;
 pub mod code_sink;
 pub mod compare_sub_fusion;
+pub(crate) mod const_args;
 pub(crate) mod const_eval;
 pub(crate) mod constref_specialize;
 pub mod dead_arg;
@@ -41,7 +42,6 @@ pub(crate) mod signature_rewrite;
 mod simplify_expr;
 pub(crate) mod steps;
 pub mod switch_formation;
-pub(crate) mod uniform_const_arg;
 
 pub use crate::isa::evm::{EIP170_RUNTIME_LIMIT, INITIAL_RUNTIME_BUDGET};
 pub use pipeline::{Pass, Pipeline, Step};

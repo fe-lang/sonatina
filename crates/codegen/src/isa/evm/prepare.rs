@@ -243,6 +243,11 @@ impl EvmPreparedSection {
         self.work.module()
     }
 
+    /// The section's entry, then its includes.
+    pub(crate) fn roots(&self) -> Vec<FuncRef> {
+        self.work.roots()
+    }
+
     pub fn funcs(&self) -> &[FuncRef] {
         &self.funcs
     }
@@ -955,6 +960,7 @@ fn prepare_machine_section_after_pipeline(
         backend,
         &allocation_addrs,
     )?;
+    let roots = work.roots();
     let mut fixed_slot_effects = FxHashSet::default();
     let mut backend_spills = BackendSpillPlan::default();
     let mut last_convergence_error = None;
@@ -1005,6 +1011,7 @@ fn prepare_machine_section_after_pipeline(
         run_machine_opt_pipeline_with_policy(
             machine.work.module(),
             &funcs,
+            &roots,
             backend.late_cleanup_profile,
             backend.switch_lowering_strategy,
             backend.immediate_materialization_mode,

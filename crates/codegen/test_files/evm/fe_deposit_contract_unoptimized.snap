@@ -16,7 +16,7 @@ functions:
     mem: scratch_words=2 stable_words=0 stable_mode=None entry_abs_words=5 abs_words_end=2
   contract_runtime_root_DepositContract: ir_blocks=138 ir_insts=475 vcode_ops=1490 fixups=90 imm_bytes=403
     mem: scratch_words=5 stable_words=6 stable_mode=StableAbs(base=0x100) entry_abs_words=5 abs_words_end=11
-  core__lib__abi__copy_dynamic_payload_from_with_input_len__g72ab_e4d7: ir_blocks=20 ir_insts=49 vcode_ops=136 fixups=8 imm_bytes=29
+  core__lib__abi__copy_dynamic_payload_from_with_input_len__g72ab_e4d7: ir_blocks=20 ir_insts=50 vcode_ops=135 fixups=8 imm_bytes=29
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=11 abs_words_end=0
 
 evm:
@@ -1348,44 +1348,45 @@ contract_runtime_root_DepositContract:
 core__lib__abi__copy_dynamic_payload_from_with_input_len__g72ab_e4d7:
   block0:
     JUMPDEST
-    POP  // v6.i256 = add v1 v4;
-    PUSH1 0x20 (32)
-    DUP2
+    PUSH1 0x20 (32)  // v6.i256 = add v1 v4;
+    DUP3
     ADD
-    DUP2  // v7.i256 = lt v6 v1;
+    DUP3  // v7.i256 = lt v6 v1;
     DUP2
     LT
     PUSH1 block4  // br v7 block16 block15;
     JUMPI
   block15:
-    DUP3  // v8.i256 = gt v6 v2;
+    DUP4  // v8.i256 = gt v6 v2;
     SWAP1
     GT
     PUSH1 __evm_shared_tail_0  // br v8 block1 block2;
     JUMPI
   block2:
     JUMPDEST
-    DUP1  // v12.i256 = evm_calldata_load v1;
+    DUP2  // v12.i256 = add v0 v1;
+    ADD
+    DUP1  // v13.i256 = evm_calldata_load v12;
     CALLDATALOAD
-    DUP1  // br v12 block3 block20;
+    DUP1  // br v13 block3 block20;
     ISZERO
     PUSH1 block20
     JUMPI
   block3:
-    PUSH1 0x1 (1)  // v20.i256 = sub v12 v14;
+    PUSH1 0x1 (1)  // v41.i256 = sub v13 v20;
     DUP2
     SUB
-    PUSH1 0x5 (5)  // v40.i256 = shr 5.i256 v20;
+    PUSH1 0x5 (5)  // v15.i256 = shr 5.i256 v41;
     SHR
-    PUSH1 0x1 (1)  // v15.i256 = add v40 v14;
+    PUSH1 0x1 (1)  // v16.i256 = add v15 v20;
     ADD
-    DUP1  // v16.i256 = shl 5.i256 v15;
+    DUP1  // v17.i256 = shl 5.i256 v16;
     PUSH1 0x5 (5)
     SHL
-    SWAP1  // v18.i256 = shr 251.i256 v15;
+    SWAP1  // v19.i256 = shr 251.i256 v16;
     PUSH1 0xfb (251)
     SHR
-    ISZERO  // br v18 block4 block21;
+    ISZERO  // br v19 block4 block21;
     PUSH1 block7
     JUMPI
   block4:
@@ -1406,60 +1407,58 @@ core__lib__abi__copy_dynamic_payload_from_with_input_len__g72ab_e4d7:
     PUSH0  // jump block7;
   block7:
     JUMPDEST
-    PUSH1 0x20 (32)  // v24.i256 = add v4 v3;
+    PUSH1 0x20 (32)  // v25.i256 = add v4 v3;
     ADD
-    PUSH1 0x20 (32)  // v25.i256 = lt v24 v4;
+    PUSH1 0x20 (32)  // v26.i256 = lt v25 v4;
     DUP2
     LT
-    PUSH1 block4  // br v25 block22 block14;
+    PUSH1 block4  // br v26 block22 block14;
     JUMPI
   block14:
-    DUP1  // v26.i256 = add v1 v24;
-    DUP4
+    DUP1  // v27.i256 = add v1 v25;
+    DUP5
     ADD
-    DUP4  // v27.i256 = lt v26 v1;
-    DUP2
+    SWAP4  // v28.i256 = lt v27 v1;
+    DUP5
     LT
-    PUSH1 block4  // br v27 block24 block10;
+    PUSH1 block4  // br v28 block24 block10;
     JUMPI
   block10:
-    SWAP4  // v28.i256 = gt v26 v2;
+    SWAP4  // v29.i256 = gt v27 v2;
     SWAP1
-    SWAP4
+    SWAP3
     GT
-    PUSH1 __evm_shared_tail_0  // br v28 block8 block9;
+    PUSH1 __evm_shared_tail_0  // br v29 block8 block9;
     JUMPI
   block9:
-    PUSH1 0x40 (64)  // v30.i256 = evm_mload 64.i256;
+    PUSH1 0x40 (64)  // v31.i256 = evm_mload 64.i256;
     MLOAD
-    PUSH2 0x1bf (447)  // v33.i256 = gt v30 447.i256;
+    PUSH2 0x1bf (447)  // v34.i256 = gt v31 447.i256;
     DUP2
     GT
-    PUSH1 block19  // br v33 block23 block18;
+    PUSH1 block19  // br v34 block23 block18;
     JUMPI
   block18:
     POP  // jump block19;
     PUSH2 0x1c0 (448)
   block19:
     JUMPDEST
-    PUSH1 0x1f (31)  // v36.i256 = add v24 31.i256;
+    PUSH1 0x1f (31)  // v37.i256 = add v25 31.i256;
     DUP5
     ADD
-    PUSH1 0x1f (31)  // v38.i256 = and v36 -32.i256;
+    PUSH1 0x1f (31)  // v39.i256 = and v37 -32.i256;
     NOT
     AND
-    DUP2  // v39.i256 = add v34 v38;
+    DUP2  // v40.i256 = add v35 v39;
     ADD
-    PUSH1 0x40 (64)  // evm_mstore 64.i256 v39;
+    PUSH1 0x40 (64)  // evm_mstore 64.i256 v40;
     MSTORE
-    SWAP3  // evm_calldata_copy v34 v1 v24;
-    DUP1
-    SWAP3
-    DUP5
-    CALLDATACOPY
-    SWAP1  // return (v34, v12, v24);
-    SWAP2
+    DUP4  // evm_calldata_copy v35 v12 v25;
     SWAP1
+    SWAP2
+    DUP3
+    CALLDATACOPY
+    SWAP1  // return (v35, v13, v25);
     SWAP2
     SWAP3
     JUMP

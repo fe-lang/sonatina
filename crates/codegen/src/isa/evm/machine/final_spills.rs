@@ -16,7 +16,7 @@ use sonatina_ir::{
 use crate::{
     bitset::BitSet,
     module_analysis::CallGraphSchedule,
-    stackalloc::{Action, ActionSite, Actions, SpillWord, StackifyAlloc},
+    stackalloc::{Action, ActionSite, Actions, Allocator, SpillWord, StackifyAlloc},
 };
 
 use crate::isa::evm::memory_plan::align_up_to_word;
@@ -1273,12 +1273,14 @@ fn validate_final_spills_disjoint_from_fixed_writes(
     Ok(())
 }
 
-/// A [`dynamic_terminal_payload`] write is exempt from layout reservations, so it
-/// may overwrite any compiler-managed memory from its start upward. The terminal
-/// still needs `len` after the write; if `len` is spilled there, the terminal would
-/// reload clobbered bytes. Likewise the second store of an `evm_revert_word`
-/// expansion ([`revert_word_payload`]) needs its word after the first store
-/// overwrote `[0, 32)`, so the word must not be reloaded from there.
+/// The payload writes of a halt may overwrite compiler-managed memory: a
+/// [`dynamic_terminal_payload`] write is exempt from layout reservations, so it
+/// may reach any memory from its start upward, and the stores of an
+/// `evm_revert_word` expansion ([`revert_word_payload`]) overwrite `[0, 36)`.
+/// After each write only its own post-actions and the pre-actions of the next
+/// instruction run before the halt, so none of them may reload a spilled value
+/// from a word the writes so far may have overwritten. A spilled value the
+/// halt still needs is fine as long as the code takes it from the stack.
 pub(crate) fn validate_terminal_payload_spills(
     func: FuncRef,
     function: &Function,
@@ -1289,43 +1291,67 @@ pub(crate) fn validate_terminal_payload_spills(
         let Some(terminal) = function.layout.last_inst_of(block) else {
             continue;
         };
-        // The value the terminal still needs, and the bytes written before it.
-        let (value, what, start, end) =
-            if let Some(payload) = dynamic_terminal_payload(function, terminal) {
-                (payload.len, "length", payload.start, None)
-            } else if let Some(word) = revert_word_payload(function, terminal) {
-                (word, "word", 0, Some(WORD_BYTES))
-            } else {
-                continue;
-            };
-        let spill_range = if let Some(slot) = alloc.scratch_slot(value) {
-            Some((slot * WORD_BYTES, (slot + 1) * WORD_BYTES))
-        } else if let Some(obj) = alloc.spill_obj(value) {
-            let loc = mem_plan.obj_loc.get(&obj).copied().ok_or_else(|| {
-                format!(
-                    "missing spill location in func {} for obj {}",
-                    func.as_u32(),
-                    obj.as_u32()
-                )
-            })?;
-            // Dynamic-frame spills have no static address; only an unbounded
-            // write is assumed to reach them.
-            absolute_byte_range_for_loc(mem_plan, loc)?
+        // What the halt still needs, and each write of the payload, in order,
+        // with the bytes it may overwrite; `None` for an end it has no bound on.
+        let (what, writes) = if let Some(payload) = dynamic_terminal_payload(function, terminal) {
+            ("length", vec![(payload.write, payload.start, None)])
+        } else if revert_word_payload(function, terminal).is_some() {
+            let second = function.layout.prev_inst_of(terminal).unwrap();
+            let first = function.layout.prev_inst_of(second).unwrap();
+            (
+                "word",
+                vec![
+                    (first, 0, Some(WORD_BYTES)),
+                    (second, 4, Some(4 + WORD_BYTES)),
+                ],
+            )
         } else {
             continue;
         };
-        let clobbered = spill_range.map_or(end.is_none(), |(spill_start, spill_end)| {
-            start < spill_end && end.is_none_or(|end| spill_start < end)
-        });
-        if clobbered {
-            let name = function.ctx().func_sig(func, |sig| sig.name().to_string());
-            return Err(format!(
-                "EVM terminal payload in %{name} reloads its {what} v{} from spill memory at {} after the payload write at 0x{start:x} overwrites it",
-                value.as_u32(),
-                spill_range.map_or("a dynamic frame".to_string(), |(start, _)| format!(
-                    "0x{start:x}"
-                )),
-            ));
+        let (mut start, mut end) = (u32::MAX, Some(0));
+        for (write, write_start, write_end) in writes {
+            start = start.min(write_start);
+            end = end
+                .zip(write_end)
+                .map(|(end, write_end)| end.max(write_end));
+            let next = function
+                .layout
+                .next_inst_of(write)
+                .expect("a payload write precedes its halt");
+            for action in alloc.post_inst(write).iter().chain(alloc.pre_inst(next)) {
+                let Action::SpillLoad(value, word) = *action else {
+                    continue;
+                };
+                let spill_range = match word {
+                    SpillWord::Abs(addr) => Some((addr, addr + WORD_BYTES)),
+                    SpillWord::Obj(obj) => {
+                        let loc = mem_plan.obj_loc.get(&obj).copied().ok_or_else(|| {
+                            format!(
+                                "missing spill location in func {} for obj {}",
+                                func.as_u32(),
+                                obj.as_u32()
+                            )
+                        })?;
+                        absolute_byte_range_for_loc(mem_plan, loc)?
+                    }
+                    // Dynamic-frame words have no static address; only a write
+                    // without an end is assumed to reach them.
+                    SpillWord::Frame(_) => None,
+                };
+                let clobbered = spill_range.map_or(end.is_none(), |(spill_start, spill_end)| {
+                    start < spill_end && end.is_none_or(|end| spill_start < end)
+                });
+                if clobbered {
+                    let name = function.ctx().func_sig(func, |sig| sig.name().to_string());
+                    return Err(format!(
+                        "EVM terminal payload in %{name} reloads its {what} v{} from spill memory at {} after the payload write at 0x{start:x} overwrites it",
+                        value.as_u32(),
+                        spill_range.map_or("a dynamic frame".to_string(), |(start, _)| format!(
+                            "0x{start:x}"
+                        )),
+                    ));
+                }
+            }
         }
     }
     Ok(())
@@ -1461,7 +1487,7 @@ mod tests {
         FinalSpillAllocation, FinalSpillAllocationInput, FinalSpillObjects, FixedMemoryWriteRange,
         OptionalFinalSpillPlacement, SpillAccess, allocate_final_spills as alloc_final_spills,
         spill_object_conflicts, validate_final_spill_absolute_disjointness,
-        validate_final_spills_disjoint_from_fixed_writes,
+        validate_final_spills_disjoint_from_fixed_writes, validate_terminal_payload_spills,
     };
     use crate::{
         bitset::BitSet,
@@ -1470,7 +1496,7 @@ mod tests {
             memory_plan::{BackendSpillReserve, FinalScratchReserveRange, StableMode},
             static_arena_alloc::StackObjId,
         },
-        stackalloc::StackifyAlloc,
+        stackalloc::{Action, SpillWord, StackifyAlloc},
     };
 
     fn static_mem_plan(scratch_words: u32, stable_words: u32) -> MachineFuncPlan {
@@ -2080,5 +2106,122 @@ mod tests {
         assert_eq!(conflicts_of(b), [a]);
         assert_eq!(conflicts_of(c), [a, d]);
         assert_eq!(conflicts_of(d), [a, c]);
+    }
+
+    /// Runs `validate_terminal_payload_spills` on the one function of
+    /// `source`, whose argument `v0` is spilled to object 0 at scratch word 0,
+    /// with `action` added before the instruction `before` places in the
+    /// entry block's instructions.
+    fn check_terminal_payload(
+        source: &str,
+        before: impl Fn(&[InstId]) -> InstId,
+        action: impl Fn(ValueId) -> Action,
+    ) -> Result<(), String> {
+        let parsed = parse_module(source).unwrap();
+        let func = parsed.module.funcs()[0];
+        parsed.module.func_store.view(func, |function| {
+            let block = function.layout.entry_block().unwrap();
+            let insts: Vec<_> = function.layout.iter_inst(block).collect();
+            let len = function.arg_values[0];
+            let obj = StackObjId::new(0);
+            let mut alloc = StackifyAlloc::default();
+            alloc.set_object_spill_for_test(len, obj);
+            alloc.push_pre_action_for_test(before(&insts), action(len));
+            let mut mem_plan = scratch_mem_plan(1);
+            mem_plan.obj_loc.insert(obj, ObjLoc::ScratchAbs(0));
+            validate_terminal_payload_spills(func, function, &alloc, &mem_plan)
+        })
+    }
+
+    /// A copy of `v0` bytes to `0x40` that `evm_return` returns.
+    const DYNAMIC_PAYLOAD: &str = "target = \"evm-ethereum-osaka\"
+        func public %f(v0.i256) {
+            block0:
+                evm_calldata_copy 64.i256 0.i256 v0;
+                evm_return 64.i256 v0;
+        }";
+
+    /// The expansion of `evm_revert_word 1 v0`.
+    const REVERT_WORD: &str = "target = \"evm-ethereum-osaka\"
+        func public %f(v0.i256) {
+            block0:
+                evm_mstore 0.i256 1.i256;
+                evm_mstore 4.i256 v0;
+                evm_revert 0.i256 36.i256;
+        }";
+
+    #[test]
+    fn terminal_payload_rejects_reload_from_overwritten_word() {
+        let terminal = |insts: &[InstId]| insts[1];
+        for (what, action) in [
+            (
+                "its object",
+                (|len| Action::SpillLoad(len, SpillWord::Obj(StackObjId::new(0))))
+                    as fn(ValueId) -> Action,
+            ),
+            ("a word above", |len| {
+                Action::SpillLoad(len, SpillWord::Abs(0x200))
+            }),
+            ("a dynamic frame", |len| {
+                Action::SpillLoad(len, SpillWord::Frame(0))
+            }),
+        ] {
+            let err = check_terminal_payload(DYNAMIC_PAYLOAD, terminal, action).expect_err(what);
+            assert!(
+                err.contains("EVM terminal payload in %f reloads its length v0 from spill memory"),
+                "{what}: {err}"
+            );
+        }
+    }
+
+    /// Stackify keeps a stack copy of a value used again, so a spilled length
+    /// is fine as long as the halt does not reload it.
+    #[test]
+    fn terminal_payload_accepts_spilled_length_taken_from_the_stack() {
+        let terminal = |insts: &[InstId]| insts[1];
+        check_terminal_payload(DYNAMIC_PAYLOAD, terminal, |_| Action::StackDup(0)).unwrap();
+    }
+
+    #[test]
+    fn terminal_payload_accepts_reload_below_the_payload() {
+        let terminal = |insts: &[InstId]| insts[1];
+        check_terminal_payload(DYNAMIC_PAYLOAD, terminal, |len| {
+            Action::SpillLoad(len, SpillWord::Abs(0x20))
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn revert_word_rejects_reload_from_overwritten_word() {
+        let second = |insts: &[InstId]| insts[1];
+        let err = check_terminal_payload(REVERT_WORD, second, |len| {
+            Action::SpillLoad(len, SpillWord::Abs(0))
+        })
+        .unwrap_err();
+        assert!(
+            err.contains("EVM terminal payload in %f reloads its word v0 from spill memory at 0x0"),
+            "{err}"
+        );
+        // The second store overwrites `[4, 36)` before the halt.
+        let terminal = |insts: &[InstId]| insts[2];
+        check_terminal_payload(REVERT_WORD, terminal, |len| {
+            Action::SpillLoad(len, SpillWord::Abs(0x20))
+        })
+        .unwrap_err();
+    }
+
+    #[test]
+    fn revert_word_accepts_reload_the_stores_cannot_reach() {
+        // Before the second store, only `[0, 32)` is overwritten.
+        let second = |insts: &[InstId]| insts[1];
+        check_terminal_payload(REVERT_WORD, second, |len| {
+            Action::SpillLoad(len, SpillWord::Abs(0x20))
+        })
+        .unwrap();
+        let terminal = |insts: &[InstId]| insts[2];
+        check_terminal_payload(REVERT_WORD, terminal, |len| {
+            Action::SpillLoad(len, SpillWord::Abs(0x40))
+        })
+        .unwrap();
     }
 }
