@@ -477,20 +477,49 @@ fn compile_section(
         && artifact.bytes.len() > limit
         && is_resolved_runtime_section(program, section_id)
     {
-        let recovery_backend = backend.for_size_recovery();
-        match compile_with_backend(&recovery_backend) {
+        artifact = recover_oversized_runtime_section(
+            artifact,
+            backend,
+            limit,
+            object_name,
+            section_name,
+            compile_with_backend,
+        );
+    }
+
+    cache.insert(section_id, artifact);
+    Ok(())
+}
+
+fn recover_oversized_runtime_section<F>(
+    mut best: super::artifact::SectionArtifact,
+    backend: &EvmBackend,
+    limit: usize,
+    object_name: &sonatina_ir::object::ObjectName,
+    section_name: &sonatina_ir::object::SectionName,
+    mut compile_with_backend: F,
+) -> super::artifact::SectionArtifact
+where
+    F: FnMut(&EvmBackend) -> Result<super::artifact::SectionArtifact, Vec<ObjectCompileError>>,
+{
+    if backend.can_try_speed_recovery() {
+        let speed_recovery_backend = backend.for_speed_recovery();
+        match compile_with_backend(&speed_recovery_backend) {
             Ok(recovered) => {
                 tracing::debug!(
                     target: "sonatina.optim.cost_policy",
                     object = %object_name.0,
                     section = %section_name.0,
-                    initial_bytes = artifact.bytes.len(),
+                    initial_bytes = best.bytes.len(),
                     recovered_bytes = recovered.bytes.len(),
                     limit,
-                    "Tier 1 backend size recovery ran for overflowing runtime section"
+                    "Tier 1 backend speed recovery ran for overflowing runtime section"
                 );
-                if recovered.bytes.len() < artifact.bytes.len() {
-                    artifact = recovered;
+                if recovered.bytes.len() <= limit {
+                    return recovered;
+                }
+                if recovered.bytes.len() < best.bytes.len() {
+                    best = recovered;
                 }
             }
             Err(errors) => {
@@ -498,17 +527,45 @@ fn compile_section(
                     target: "sonatina.optim.cost_policy",
                     object = %object_name.0,
                     section = %section_name.0,
-                    initial_bytes = artifact.bytes.len(),
+                    initial_bytes = best.bytes.len(),
                     limit,
                     error_count = errors.len(),
-                    "Tier 1 backend size recovery failed; keeping initial oversized artifact"
+                    "Tier 1 backend speed recovery failed; falling back to backend size recovery"
                 );
             }
         }
     }
 
-    cache.insert(section_id, artifact);
-    Ok(())
+    let size_recovery_backend = backend.for_size_recovery();
+    match compile_with_backend(&size_recovery_backend) {
+        Ok(recovered) => {
+            tracing::debug!(
+                target: "sonatina.optim.cost_policy",
+                object = %object_name.0,
+                section = %section_name.0,
+                best_bytes = best.bytes.len(),
+                recovered_bytes = recovered.bytes.len(),
+                limit,
+                "Tier 1 backend size recovery ran for overflowing runtime section"
+            );
+            if recovered.bytes.len() < best.bytes.len() {
+                best = recovered;
+            }
+        }
+        Err(errors) => {
+            tracing::warn!(
+                target: "sonatina.optim.cost_policy",
+                object = %object_name.0,
+                section = %section_name.0,
+                best_bytes = best.bytes.len(),
+                limit,
+                error_count = errors.len(),
+                "Tier 1 backend size recovery failed; keeping best oversized artifact"
+            );
+        }
+    }
+
+    best
 }
 
 fn is_resolved_runtime_section(program: &ResolvedProgram<'_>, section_id: SectionId) -> bool {
@@ -1814,5 +1871,217 @@ object @O {{
             emission_order_names(&module("aa_helper", "zz_helper")),
             vec!["main", "aa_helper", "zz_helper"]
         );
+    }
+
+    fn tagged_section_artifact(tag: u8, len: usize) -> super::super::artifact::SectionArtifact {
+        let mut symtab = FxHashMap::default();
+        symtab.insert(
+            SymbolId::CurrentSection,
+            super::super::artifact::SymbolDef {
+                offset: u32::from(tag),
+                size: len as u32,
+            },
+        );
+        super::super::artifact::SectionArtifact {
+            bytes: vec![tag; len],
+            symtab,
+            observability: None,
+            lowering: None,
+            geas: None,
+        }
+    }
+
+    fn artifact_tag(artifact: &super::super::artifact::SectionArtifact) -> u8 {
+        let sym = artifact
+            .symtab
+            .get(&SymbolId::CurrentSection)
+            .expect("tagged symtab entry present");
+        assert_eq!(sym.size as usize, artifact.bytes.len());
+        assert_eq!(artifact.bytes[0] as u32, sym.offset);
+        artifact.bytes[0]
+    }
+
+    fn high_runs_speed_backend(limit: usize) -> EvmBackend {
+        use crate::isa::evm::{
+            EvmCostPolicy, ImmediateMaterializationMode, LateCleanupProfile, RunsTarget,
+        };
+        osaka_backend()
+            .with_late_cleanup_profile(LateCleanupProfile::Speed)
+            .with_immediate_materialization_mode(ImmediateMaterializationMode::Gas)
+            .with_cost_policy(
+                EvmCostPolicy::for_target(RunsTarget::Finite(1_000_000))
+                    .with_max_runtime_bytes(Some(limit)),
+            )
+    }
+
+    #[test]
+    fn speed_recovery_stops_on_first_fitting_candidate() {
+        use crate::isa::evm::{ImmediateMaterializationMode, LateCleanupProfile};
+        use sonatina_ir::object::{ObjectName, SectionName};
+
+        let backend = high_runs_speed_backend(100);
+        let obj = ObjectName::from("Contract");
+        let sec = SectionName::from("runtime");
+        let mut calls = 0usize;
+
+        let winner = recover_oversized_runtime_section(
+            tagged_section_artifact(1, 120),
+            &backend,
+            100,
+            &obj,
+            &sec,
+            |trial| {
+                calls += 1;
+                assert_eq!(trial.late_cleanup_profile, LateCleanupProfile::Speed);
+                assert_eq!(
+                    trial.immediate_materialization_mode,
+                    ImmediateMaterializationMode::Balanced
+                );
+                assert_eq!(trial.cost_policy(), None);
+                assert_eq!(trial.max_runtime_bytes(), None);
+                Ok(tagged_section_artifact(2, 100))
+            },
+        );
+
+        assert_eq!(calls, 1, "fitting speed recovery must skip size recovery");
+        assert_eq!(artifact_tag(&winner), 2);
+        assert_eq!(winner.bytes.len(), 100);
+    }
+
+    #[test]
+    fn speed_recovery_falls_back_to_size_and_picks_smallest_valid_or_original_on_tie() {
+        use sonatina_ir::object::{ObjectName, SectionName};
+
+        let backend = high_runs_speed_backend(100);
+        let obj = ObjectName::from("Contract");
+        let sec = SectionName::from("runtime");
+
+        // 1. Speed shrinks but still overflows; size fits -> choose size.
+        let mut calls = 0usize;
+        let winner = recover_oversized_runtime_section(
+            tagged_section_artifact(1, 140),
+            &backend,
+            100,
+            &obj,
+            &sec,
+            |trial| {
+                calls += 1;
+                if calls == 1 {
+                    assert!(!trial.is_size_recovery());
+                    Ok(tagged_section_artifact(2, 110))
+                } else {
+                    assert!(trial.is_size_recovery());
+                    Ok(tagged_section_artifact(3, 95))
+                }
+            },
+        );
+        assert_eq!(calls, 2);
+        assert_eq!(artifact_tag(&winner), 3);
+
+        // 2. Both overflow, speed is smallest -> retain speed.
+        let mut calls = 0usize;
+        let winner = recover_oversized_runtime_section(
+            tagged_section_artifact(1, 140),
+            &backend,
+            100,
+            &obj,
+            &sec,
+            |_trial| {
+                calls += 1;
+                if calls == 1 {
+                    Ok(tagged_section_artifact(2, 110))
+                } else {
+                    Ok(tagged_section_artifact(3, 125))
+                }
+            },
+        );
+        assert_eq!(calls, 2);
+        assert_eq!(artifact_tag(&winner), 2);
+
+        // 3. All tie with original -> keep original.
+        let mut calls = 0usize;
+        let winner = recover_oversized_runtime_section(
+            tagged_section_artifact(1, 140),
+            &backend,
+            100,
+            &obj,
+            &sec,
+            |_trial| {
+                calls += 1;
+                Ok(tagged_section_artifact((calls + 1) as u8, 140))
+            },
+        );
+        assert_eq!(calls, 2);
+        assert_eq!(artifact_tag(&winner), 1);
+
+        // 4. Speed trial errors -> continue to size recovery.
+        let mut calls = 0usize;
+        let winner = recover_oversized_runtime_section(
+            tagged_section_artifact(1, 140),
+            &backend,
+            100,
+            &obj,
+            &sec,
+            |trial| {
+                calls += 1;
+                if calls == 1 {
+                    assert!(!trial.is_size_recovery());
+                    Err(vec![ObjectCompileError::LinkError {
+                        object: obj.clone(),
+                        section: sec.clone(),
+                        message: "speed trial error".to_string(),
+                    }])
+                } else {
+                    assert!(trial.is_size_recovery());
+                    Ok(tagged_section_artifact(3, 90))
+                }
+            },
+        );
+        assert_eq!(calls, 2);
+        assert_eq!(artifact_tag(&winner), 3);
+
+        // 5. Speed shrinks (still oversized) and size trial errors -> retain speed.
+        let mut calls = 0usize;
+        let winner = recover_oversized_runtime_section(
+            tagged_section_artifact(1, 140),
+            &backend,
+            100,
+            &obj,
+            &sec,
+            |_trial| {
+                calls += 1;
+                if calls == 1 {
+                    Ok(tagged_section_artifact(2, 115))
+                } else {
+                    Err(vec![ObjectCompileError::LinkError {
+                        object: obj.clone(),
+                        section: sec.clone(),
+                        message: "size trial error".to_string(),
+                    }])
+                }
+            },
+        );
+        assert_eq!(calls, 2);
+        assert_eq!(artifact_tag(&winner), 2);
+
+        // 6. Non-high-runs backend skips speed trial and invokes size recovery once.
+        let non_high_runs = osaka_backend()
+            .with_late_cleanup_profile(crate::isa::evm::LateCleanupProfile::Speed)
+            .with_max_runtime_bytes(Some(100));
+        let mut calls = 0usize;
+        let winner = recover_oversized_runtime_section(
+            tagged_section_artifact(1, 140),
+            &non_high_runs,
+            100,
+            &obj,
+            &sec,
+            |trial| {
+                calls += 1;
+                assert!(trial.is_size_recovery());
+                Ok(tagged_section_artifact(3, 90))
+            },
+        );
+        assert_eq!(calls, 1);
+        assert_eq!(artifact_tag(&winner), 3);
     }
 }

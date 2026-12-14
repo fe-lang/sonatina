@@ -1824,4 +1824,483 @@ object @Contract {
             "repeated compile_with_post_opt() must preserve recovery state and provenance"
         );
     }
+
+    /// Decode EVM bytecode opcodes while skipping `PUSH1..=PUSH32` immediate
+    /// payloads so opcode counts never misread immediate data as instructions.
+    fn decode_evm_opcodes(bytes: &[u8]) -> Vec<u8> {
+        let mut ops = Vec::new();
+        let mut pc = 0usize;
+        while pc < bytes.len() {
+            let op = bytes[pc];
+            ops.push(op);
+            pc += 1;
+            if (0x60..=0x7f).contains(&op) {
+                let imm_len = usize::from(op - 0x5f);
+                pc = pc.saturating_add(imm_len);
+            }
+        }
+        ops
+    }
+
+    fn count_evm_opcode(bytes: &[u8], opcode: u8) -> usize {
+        decode_evm_opcodes(bytes)
+            .into_iter()
+            .filter(|&op| op == opcode)
+            .count()
+    }
+
+    fn shifted_i256_literal(tag: u16) -> String {
+        // Positive 256-bit constant `(0x4100 + tag) << 240`: plain encoding is
+        // PUSH32 (33 bytes), while Balanced/Size encodes `PUSH2; PUSH1 240; SHL`
+        // (6 bytes, saving 27 bytes each).
+        format!("0x{:04x}{}.i256", 0x4100u16 + tag, "00".repeat(30))
+    }
+
+    /// Switch-free contract combining many distinct shift-compressible
+    /// constants with repeated non-trap `keccak256` tails across independent
+    /// branches, plus `init`, an unrelated `@Sibling.runtime`, and an embedded
+    /// runtime payload section.
+    fn speed_recovery_fixture_source() -> String {
+        use std::fmt::Write as _;
+
+        let mut src = String::from("target = \"evm-ethereum-osaka\"\n\n");
+
+        // Primary runtime: 6 independent conditional branches (no switch /
+        // br_table), each loading a distinct shift-compressible constant and
+        // finishing with an identical two-hash tail before jumping to block_join.
+        src.push_str("func public %runtime() {\nblock0:\n");
+        src.push_str("    v0.i256 = evm_calldata_load 0.i256;\n");
+        src.push_str("    v1.i256 = evm_calldata_load 32.i256;\n");
+        src.push_str("    jump block1;\n");
+
+        let branches = 6usize;
+        for i in 0..branches {
+            let test_blk = 1 + i * 2;
+            let leaf_blk = 2 + i * 2;
+            let next_blk = if i + 1 < branches {
+                1 + (i + 1) * 2
+            } else {
+                2 + branches * 2
+            };
+            let cd_off = 64 + i * 32;
+            let c_a = shifted_i256_literal((i * 2 + 1) as u16);
+            let c_b = shifted_i256_literal((i * 2 + 2) as u16);
+            let _ = writeln!(
+                src,
+                "block{test_blk}:\n\
+                 \x20\x20\x20\x20v{cd}.i256 = evm_calldata_load {cd_off}.i256;\n\
+                 \x20\x20\x20\x20v{cond}.i1 = is_zero v{cd};\n\
+                 \x20\x20\x20\x20br v{cond} block{leaf_blk} block{next_blk};\n\
+                 block{leaf_blk}:\n\
+                 \x20\x20\x20\x20v{x1}.i256 = xor v0 {c_a};\n\
+                 \x20\x20\x20\x20v{x2}.i256 = add v{x1} {c_b};\n\
+                 \x20\x20\x20\x20mstore 0.i256 v{x2} i256;\n\
+                 \x20\x20\x20\x20mstore 32.i256 v1 i256;\n\
+                 \x20\x20\x20\x20v{h1}.i256 = evm_keccak256 0.i256 64.i256;\n\
+                 \x20\x20\x20\x20mstore 0.i256 v{h1} i256;\n\
+                 \x20\x20\x20\x20v{h2}.i256 = evm_keccak256 0.i256 64.i256;\n\
+                 \x20\x20\x20\x20jump block99;",
+                cd = 100 + i * 10,
+                cond = 101 + i * 10,
+                x1 = 102 + i * 10,
+                x2 = 103 + i * 10,
+                h1 = 104 + i * 10,
+                h2 = 105 + i * 10,
+            );
+        }
+
+        let fallthrough_blk = 2 + branches * 2;
+        let c_default = shifted_i256_literal(50);
+        let _ = writeln!(
+            src,
+            "block{fallthrough_blk}:\n\
+             \x20\x20\x20\x20v290.i256 = xor v0 {c_default};\n\
+             \x20\x20\x20\x20mstore 0.i256 v290 i256;\n\
+             \x20\x20\x20\x20mstore 32.i256 v1 i256;\n\
+             \x20\x20\x20\x20v291.i256 = evm_keccak256 0.i256 64.i256;\n\
+             \x20\x20\x20\x20mstore 0.i256 v291 i256;\n\
+             \x20\x20\x20\x20v292.i256 = evm_keccak256 0.i256 64.i256;\n\
+             \x20\x20\x20\x20jump block99;"
+        );
+
+        let mut phi_args = String::new();
+        for i in 0..branches {
+            let leaf_blk = 2 + i * 2;
+            let h2 = 105 + i * 10;
+            let _ = write!(phi_args, " (v{h2} block{leaf_blk})");
+        }
+        let _ = write!(phi_args, " (v292 block{fallthrough_blk})");
+
+        src.push_str("block99:\n");
+        let _ = writeln!(src, "    v300.i256 = phi{phi_args};");
+        let mut acc = "v300".to_string();
+        for k in 0..10usize {
+            let next = format!("v{}", 310 + k);
+            let lit = shifted_i256_literal(60 + k as u16);
+            let op = if k % 2 == 0 { "xor" } else { "add" };
+            let _ = writeln!(src, "    {next}.i256 = {op} {acc} {lit};");
+            acc = next;
+        }
+        let _ = writeln!(
+            src,
+            "    mstore 0.i256 {acc} i256;\n\
+             \x20\x20\x20\x20evm_return 0.i256 32.i256;\n\
+             }}\n"
+        );
+
+        // Init section with its own shift-compressible constants + embedded runtime.
+        let init_c0 = shifted_i256_literal(100);
+        let init_c1 = shifted_i256_literal(101);
+        let _ = writeln!(
+            src,
+            "func public %init() {{\n\
+             block0:\n\
+             \x20\x20\x20\x20v0.i256 = sym_addr &runtime;\n\
+             \x20\x20\x20\x20v1.i256 = sym_size &runtime;\n\
+             \x20\x20\x20\x20v2.i256 = xor v0 {init_c0};\n\
+             \x20\x20\x20\x20v3.i256 = add v2 {init_c1};\n\
+             \x20\x20\x20\x20mstore 0.i256 v3 i256;\n\
+             \x20\x20\x20\x20evm_code_copy 0.i256 v0 v1;\n\
+             \x20\x20\x20\x20evm_return 0.i256 v1;\n\
+             }}\n"
+        );
+
+        // Unrelated small sibling runtime with a couple shift-compressible constants.
+        let sib_c0 = shifted_i256_literal(120);
+        let sib_c1 = shifted_i256_literal(121);
+        let _ = writeln!(
+            src,
+            "func public %sibling_rt() {{\n\
+             block0:\n\
+             \x20\x20\x20\x20v0.i256 = evm_calldata_load 0.i256;\n\
+             \x20\x20\x20\x20v1.i256 = xor v0 {sib_c0};\n\
+             \x20\x20\x20\x20v2.i256 = add v1 {sib_c1};\n\
+             \x20\x20\x20\x20mstore 0.i256 v2 i256;\n\
+             \x20\x20\x20\x20evm_return 0.i256 32.i256;\n\
+             }}\n"
+        );
+
+        // Embedded payload section (named `payload`, embedded by `@EmbedHost.init`).
+        src.push_str("func public %payload_entry() {\nblock0:\n");
+        src.push_str("    v0.i256 = evm_calldata_load 0.i256;\n");
+        let mut pacc = "v0".to_string();
+        for k in 0..24usize {
+            let next = format!("v{}", 400 + k);
+            let lit = shifted_i256_literal(140 + k as u16);
+            let op = if k % 2 == 0 { "xor" } else { "add" };
+            let _ = writeln!(src, "    {next}.i256 = {op} {pacc} {lit};");
+            pacc = next;
+        }
+        let _ = writeln!(
+            src,
+            "    mstore 0.i256 {pacc} i256;\n\
+             \x20\x20\x20\x20evm_return 0.i256 32.i256;\n\
+             }}\n"
+        );
+
+        let _ = writeln!(
+            src,
+            "func public %embed_init() {{\n\
+             block0:\n\
+             \x20\x20\x20\x20v0.i256 = sym_addr &payload;\n\
+             \x20\x20\x20\x20v1.i256 = sym_size &payload;\n\
+             \x20\x20\x20\x20evm_code_copy 0.i256 v0 v1;\n\
+             \x20\x20\x20\x20evm_return 0.i256 v1;\n\
+             }}\n"
+        );
+
+        src.push_str(
+            r#"object @Contract {
+  section init {
+    entry %init;
+    embed .runtime as &runtime;
+  }
+  section runtime {
+    entry %runtime;
+  }
+}
+
+object @Sibling {
+  section runtime {
+    entry %sibling_rt;
+  }
+}
+
+object @EmbedHost {
+  section init {
+    entry %embed_init;
+    embed .payload as &payload;
+  }
+  section payload {
+    entry %payload_entry;
+  }
+}
+"#,
+        );
+        src
+    }
+
+    fn section_artifact<'a>(
+        arts: &'a [crate::object::ObjectArtifact],
+        object: &str,
+        section: &str,
+    ) -> &'a crate::object::SectionArtifact {
+        arts.iter()
+            .find(|obj| obj.object.0.as_str() == object)
+            .unwrap_or_else(|| panic!("missing object {object}"))
+            .sections
+            .iter()
+            .find(|(name, _)| name.0.as_str() == section)
+            .unwrap_or_else(|| panic!("missing section {object}.{section}"))
+            .1
+    }
+
+    #[test]
+    fn high_runs_overflow_recovers_via_compact_speed_backend_before_size_recovery() {
+        use crate::isa::evm::RunsTarget;
+
+        const OP_KECCAK256: u8 = 0x20;
+        const OP_PUSH32: u8 = 0x7f;
+
+        let src = speed_recovery_fixture_source();
+        let compile =
+            |opt: OptLevel, runs: Option<RunsTarget>, cap: Option<usize>, with_meta: bool| {
+                let mut c = EvmCompile::new(parse_test_module(&src))
+                    .with_opt_level(opt)
+                    .with_optimize_runs(runs)
+                    .with_max_runtime_bytes(cap);
+                if with_meta {
+                    c = c
+                        .with_symbol_table(true)
+                        .with_observability(true)
+                        .with_lowering_record(true)
+                        .with_geas(true);
+                }
+                c.compile().expect("fixture compiles")
+            };
+
+        // Baselines: default O2 (Balanced immediates, Speed cleanup), runs=0,
+        // and uncapped high-runs (PUSH32 immediates, Speed cleanup).
+        let default_o2 = compile(OptLevel::O2, None, None, false);
+        let runs_zero = compile(OptLevel::O2, Some(RunsTarget::Finite(0)), None, false);
+        let uncapped_1m = compile(
+            OptLevel::O2,
+            Some(RunsTarget::Finite(1_000_000)),
+            None,
+            false,
+        );
+        let uncapped_max = compile(OptLevel::O2, Some(RunsTarget::MaxRuntime), None, false);
+
+        let default_rt = &section_artifact(&default_o2, "Contract", "runtime").bytes;
+        let zero_rt = &section_artifact(&runs_zero, "Contract", "runtime").bytes;
+        let uncapped_1m_rt = &section_artifact(&uncapped_1m, "Contract", "runtime").bytes;
+        let uncapped_max_rt = &section_artifact(&uncapped_max, "Contract", "runtime").bytes;
+
+        let default_keccaks = count_evm_opcode(default_rt, OP_KECCAK256);
+        let zero_keccaks = count_evm_opcode(zero_rt, OP_KECCAK256);
+        let uncapped_1m_push32 = count_evm_opcode(uncapped_1m_rt, OP_PUSH32);
+        let default_push32 = count_evm_opcode(default_rt, OP_PUSH32);
+
+        // Sanity-check the fixture separates all three regimes without switches:
+        // size-mode (common-tail outlining) < default O2 (compact literals, direct tails)
+        // < uncapped high-runs (PUSH32 literals, direct tails).
+        assert!(
+            zero_rt.len() < default_rt.len(),
+            "runs=0 ({}) must be smaller than default O2 ({})",
+            zero_rt.len(),
+            default_rt.len()
+        );
+        assert!(
+            default_rt.len() + 200 < uncapped_1m_rt.len(),
+            "uncapped 1M ({}) must significantly exceed default O2 ({}) via PUSH32 immediates",
+            uncapped_1m_rt.len(),
+            default_rt.len()
+        );
+        assert_eq!(
+            uncapped_1m_rt.len(),
+            uncapped_max_rt.len(),
+            "uncapped 1M and MaxRuntime should emit identical bytecode on this fixture"
+        );
+        assert!(
+            uncapped_1m_push32 > default_push32 + 10,
+            "uncapped 1M should emit PUSH32 for shift-compressible literals (1M={uncapped_1m_push32}, default={default_push32})"
+        );
+        assert!(
+            zero_keccaks < default_keccaks,
+            "runs=0 should outline repeated hash tails (runs=0 keccaks={zero_keccaks}, default={default_keccaks})"
+        );
+
+        // Calibrate cap strictly between the balanced speed size and uncapped
+        // high-runs size, and above `@Sibling.runtime`'s uncapped 1M size.
+        let sibling_uncapped_1m = &section_artifact(&uncapped_1m, "Sibling", "runtime").bytes;
+        let cap = default_rt.len() + 32;
+        assert!(cap < uncapped_1m_rt.len());
+        assert!(
+            sibling_uncapped_1m.len() <= cap,
+            "sibling runtime ({}) must fit under calibrated cap ({cap})",
+            sibling_uncapped_1m.len()
+        );
+
+        // 1. Finite(1_000_000) and MaxRuntime with calibrated cap recover via
+        //    for_speed_recovery(): fit under cap, switch PUSH32 -> SHL, and
+        //    preserve all direct KECCAK256 tails (no common-tail outlining).
+        for target in [RunsTarget::Finite(1_000_000), RunsTarget::MaxRuntime] {
+            let capped = compile(OptLevel::O2, Some(target), Some(cap), false);
+            let capped_meta = compile(OptLevel::O2, Some(target), Some(cap), true);
+
+            let rt = section_artifact(&capped, "Contract", "runtime");
+            let rt_meta = section_artifact(&capped_meta, "Contract", "runtime");
+            assert_eq!(
+                rt.bytes, rt_meta.bytes,
+                "lowering/observability/symtab/geas must not change speed-recovered bytes for {target}"
+            );
+            assert!(
+                rt.bytes.len() <= cap,
+                "speed recovery for {target} must fit cap ({} > {cap})",
+                rt.bytes.len()
+            );
+            assert_eq!(
+                rt.bytes.as_slice(),
+                default_rt.as_slice(),
+                "speed recovery for {target} should match default O2 speed bytecode"
+            );
+            assert_eq!(
+                count_evm_opcode(&rt.bytes, OP_KECCAK256),
+                default_keccaks,
+                "speed recovery for {target} must preserve all direct hash tails without outlining"
+            );
+            assert_eq!(
+                count_evm_opcode(&rt.bytes, OP_PUSH32),
+                default_push32,
+                "speed recovery for {target} should compact shift-compressible PUSH32 immediates"
+            );
+
+            // Winning artifact metadata must all match the winning speed-recovered bytes.
+            let obs = rt_meta
+                .observability
+                .as_ref()
+                .expect("observability present");
+            assert_eq!(obs.section_bytes as usize, rt_meta.bytes.len());
+            assert!(rt_meta.lowering.is_some(), "lowering record present");
+            assert!(rt_meta.geas.is_some(), "geas source present");
+            assert!(!rt_meta.symtab.is_empty(), "symtab present");
+
+            // Unrelated sibling runtime fits under cap -> must stay at uncapped
+            // high-runs PUSH32 encoding without being touched by speed recovery.
+            let sib = &section_artifact(&capped, "Sibling", "runtime").bytes;
+            assert!(
+                count_evm_opcode(sib, OP_PUSH32) >= 2,
+                "sibling runtime should retain PUSH32 immediates under {target}"
+            );
+            assert_eq!(
+                sib.as_slice(),
+                sibling_uncapped_1m.as_slice(),
+                "unrelated fitting sibling runtime must keep high-runs bytes for {target}"
+            );
+
+            // Init section is not a runtime section: its own prefix keeps
+            // high-runs PUSH32 constants even though init exceeds `cap`, while
+            // its embedded runtime bytes match the recovered runtime.
+            let init_capped = &section_artifact(&capped, "Contract", "init").bytes;
+            let init_uncapped = &section_artifact(&uncapped_1m, "Contract", "init").bytes;
+            assert!(init_capped.len() > cap);
+            assert!(init_capped.ends_with(&rt.bytes));
+            let init_code_capped = &init_capped[..init_capped.len() - rt.bytes.len()];
+            let init_code_uncapped = &init_uncapped[..init_uncapped.len() - uncapped_1m_rt.len()];
+            let init_push32 = count_evm_opcode(init_code_uncapped, OP_PUSH32);
+            assert!(
+                init_push32 >= 2,
+                "init code should contain PUSH32 immediates before recovery check"
+            );
+            assert_eq!(
+                count_evm_opcode(init_code_capped, OP_PUSH32),
+                init_push32,
+                "init section code must not undergo runtime speed/size recovery for {target}"
+            );
+
+            // Embedded payload section IS a deployed runtime section: it
+            // exceeds `cap` under high-runs PUSH32s, recovers via
+            // for_speed_recovery(), and EmbedHost.init embeds the recovered
+            // payload bytes.
+            let payload_default = &section_artifact(&default_o2, "EmbedHost", "payload").bytes;
+            let payload_uncapped = &section_artifact(&uncapped_1m, "EmbedHost", "payload").bytes;
+            let payload_capped = &section_artifact(&capped, "EmbedHost", "payload").bytes;
+            let embed_init = &section_artifact(&capped, "EmbedHost", "init").bytes;
+            assert!(
+                payload_uncapped.len() > cap && payload_default.len() <= cap,
+                "fixture embedded payload must straddle cap (default={}, cap={cap}, uncapped={})",
+                payload_default.len(),
+                payload_uncapped.len()
+            );
+            assert!(embed_init.ends_with(payload_capped));
+            assert_eq!(
+                payload_capped.as_slice(),
+                payload_default.as_slice(),
+                "oversized embedded payload section must recover via speed recovery for {target}"
+            );
+        }
+
+        // 2. Finite(0) with an explicit cap stays identical to uncapped Finite(0).
+        let runs_zero_capped = compile(OptLevel::O2, Some(RunsTarget::Finite(0)), Some(cap), false);
+        assert_eq!(
+            section_artifact(&runs_zero_capped, "Contract", "runtime").bytes,
+            zero_rt.as_slice(),
+            "Finite(0) must stay in size mode regardless of cap"
+        );
+
+        // 3. Tiny cap below the balanced speed size forces fallthrough from
+        //    speed recovery to full size recovery (common-tail outlining).
+        let tiny_cap = default_rt.len() - 1;
+        for target in [RunsTarget::Finite(1_000_000), RunsTarget::MaxRuntime] {
+            let tiny = compile(OptLevel::O2, Some(target), Some(tiny_cap), false);
+            let tiny_meta = compile(OptLevel::O2, Some(target), Some(tiny_cap), true);
+            let tiny_rt = section_artifact(&tiny, "Contract", "runtime");
+            let tiny_rt_meta = section_artifact(&tiny_meta, "Contract", "runtime");
+            assert_eq!(
+                tiny_rt.bytes, tiny_rt_meta.bytes,
+                "record on/off must be byte-identical on full size fallback for {target}"
+            );
+            assert!(
+                tiny_rt.bytes.len() < default_rt.len(),
+                "tiny cap ({tiny_cap}) for {target} must fall through to size recovery (got {} vs balanced {})",
+                tiny_rt.bytes.len(),
+                default_rt.len()
+            );
+            assert!(
+                count_evm_opcode(&tiny_rt.bytes, OP_KECCAK256) < default_keccaks,
+                "full size recovery fallback for {target} should outline repeated hash tails"
+            );
+            let obs = tiny_rt_meta
+                .observability
+                .as_ref()
+                .expect("observability present");
+            assert_eq!(obs.section_bytes as usize, tiny_rt_meta.bytes.len());
+        }
+
+        // 3. O0 ignores max_runtime_bytes and runs policy; Os stays in size mode.
+        let o0_capped = compile(
+            OptLevel::O0,
+            Some(RunsTarget::Finite(1_000_000)),
+            Some(64),
+            false,
+        );
+        let o0_uncapped = compile(
+            OptLevel::O0,
+            Some(RunsTarget::Finite(1_000_000)),
+            None,
+            false,
+        );
+        assert_eq!(
+            section_artifact(&o0_capped, "Contract", "runtime").bytes,
+            section_artifact(&o0_uncapped, "Contract", "runtime").bytes,
+            "O0 must ignore runtime cap and skip recovery"
+        );
+
+        let os_art = compile(OptLevel::Os, None, Some(cap), false);
+        let os_rt = &section_artifact(&os_art, "Contract", "runtime").bytes;
+        assert!(
+            count_evm_opcode(os_rt, OP_KECCAK256) < default_keccaks,
+            "Os must keep size-mode common-tail outlining"
+        );
+    }
 }
