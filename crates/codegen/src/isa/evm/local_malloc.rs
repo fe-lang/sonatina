@@ -21,10 +21,13 @@ use super::{
 /// The largest malloc moved into a dynamic (recursive) frame, so recursive
 /// stack frames stay small.
 const MAX_RECURSIVE_LOCAL_MALLOC_BYTES: u32 = 256;
-/// The largest malloc moved into a non-recursive static arena frame.
-const MAX_STATIC_LOCAL_MALLOC_BYTES: u32 = 1024;
-/// Total promoted byte budget per non-recursive function so cold-path buffers
-/// cannot expand the static arena unboundedly.
+/// Size threshold for first-tier static local malloc promotion; candidates up
+/// to this size are admitted before larger candidates share the residual
+/// per-function budget.
+const PREFERRED_STATIC_LOCAL_MALLOC_BYTES: u32 = 1024;
+/// Total promoted byte budget (and non-recursive per-object ceiling) per
+/// non-recursive function so cold-path buffers cannot expand the static arena
+/// unboundedly.
 const MAX_STATIC_LOCAL_MALLOC_FUNC_BYTES: u32 = 2048;
 
 /// Moves each constant-size malloc that cannot escape its function, whose
@@ -63,7 +66,12 @@ pub(crate) fn promote_local_mallocs(
         let max_bytes = if is_recursive {
             MAX_RECURSIVE_LOCAL_MALLOC_BYTES
         } else {
-            MAX_STATIC_LOCAL_MALLOC_BYTES
+            MAX_STATIC_LOCAL_MALLOC_FUNC_BYTES
+        };
+        let preferred_bytes = if is_recursive {
+            MAX_RECURSIVE_LOCAL_MALLOC_BYTES
+        } else {
+            PREFERRED_STATIC_LOCAL_MALLOC_BYTES
         };
         let max_func_bytes = if is_recursive {
             u32::MAX
@@ -79,6 +87,7 @@ pub(crate) fn promote_local_mallocs(
                 &backend.isa,
                 ptr_escape,
                 max_bytes,
+                preferred_bytes,
                 max_func_bytes,
                 &mut arg_extent_cache,
             )
@@ -111,6 +120,7 @@ fn collect_promotable_mallocs(
     isa: &Evm,
     ptr_escape: &PtrEscapeSummaries,
     max_bytes: u32,
+    preferred_bytes: u32,
     max_func_bytes: u32,
     arg_extent_cache: &mut PrivateArgExtentCache,
 ) -> Vec<(InstId, u32)> {
@@ -147,15 +157,38 @@ fn collect_promotable_mallocs(
         compute_malloc_escape_kinds_for_function(function, module_ctx, isa, ptr_escape, &prov);
 
     let mut promoted_bytes = 0u32;
-    candidates
-        .into_iter()
-        .filter_map(|(inst, block, size, size_value)| {
+    let mut selected = vec![false; candidates.len()];
+    // Prioritize smaller (`<= preferred_bytes`) allocations first in
+    // deterministic layout order, then fit larger non-recursive allocations
+    // into the residual per-function budget so an earlier oversized buffer
+    // cannot crowd out smaller ones.
+    for prefer_small in [true, false] {
+        for (idx, &(inst, block, size, size_value)) in candidates.iter().enumerate() {
+            if (size <= preferred_bytes) != prefer_small {
+                continue;
+            }
+            let result = function
+                .dfg
+                .inst_result(inst)
+                .expect("evm_malloc has a result");
+            let is_dead = function.dfg.users(result).next().is_none();
+            let next_total = if is_dead {
+                promoted_bytes
+            } else {
+                let Some(next_total) = promoted_bytes.checked_add(size) else {
+                    continue;
+                };
+                if next_total > max_func_bytes {
+                    continue;
+                }
+                next_total
+            };
             if sccs
                 .scc_of(block)
                 .is_some_and(|scc| sccs.scc_data(scc).is_cycle)
                 || escape_kinds.get(&inst).is_some_and(|kinds| kinds.escapes())
             {
-                return None;
+                continue;
             }
             let uses = PrivateMallocUseAnalysis::new(function, module_ctx, isa, inst);
             // Direct terminal payloads already get fixed buffers from memory planning.
@@ -176,22 +209,17 @@ fn collect_promotable_mallocs(
                     )
                     .is_none()
             {
-                return None;
+                continue;
             }
-            let result = function
-                .dfg
-                .inst_result(inst)
-                .expect("evm_malloc has a result");
-            let is_dead = function.dfg.users(result).next().is_none();
-            if !is_dead {
-                let next_total = promoted_bytes.checked_add(size)?;
-                if next_total > max_func_bytes {
-                    return None;
-                }
-                promoted_bytes = next_total;
-            }
-            Some((inst, size))
-        })
+            promoted_bytes = next_total;
+            selected[idx] = true;
+        }
+    }
+
+    candidates
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, (inst, _, size, _))| selected[idx].then_some((inst, size)))
         .collect()
 }
 
@@ -247,15 +275,14 @@ fn insert_before<I: sonatina_ir::Inst>(
 
 #[cfg(test)]
 mod tests {
+    use sonatina_ir::types::CompoundType;
     use sonatina_parser::parse_module;
+    use sonatina_verifier::{VerificationLevel, VerifierConfig, verify_module_or_panic};
 
     use super::{super::test_util::osaka_backend, *};
     use crate::isa::evm::compute_ptr_escape_summaries;
 
-    /// The mallocs left in `%run` after promotion. `%run` writes a 32-byte
-    /// buffer and reads it back, so only its control flow and the section's
-    /// other functions decide whether the buffer moves into the frame.
-    fn mallocs_left_after_promotion(run: &str, others: &str) -> usize {
+    fn run_promotion_impl(run: &str, others: &str, verify: bool) -> (Vec<u32>, Vec<usize>) {
         let module = parse_module(&format!(
             r#"
 target = "evm-ethereum-osaka"
@@ -267,6 +294,10 @@ func public %run() {{
         ))
         .expect("module parses")
         .module;
+        let verify_cfg = VerifierConfig::for_level(VerificationLevel::Full);
+        if verify {
+            verify_module_or_panic(&module, &verify_cfg);
+        }
         let backend = osaka_backend();
         let funcs = module.funcs();
         let summaries = compute_ptr_escape_summaries(&module, &funcs, &backend.isa);
@@ -276,18 +307,51 @@ func public %run() {{
             .find(|&func| module.ctx.func_sig(func, |sig| sig.name() == "run"))
             .expect("run exists");
         promote_local_mallocs(&module, &funcs, &backend, &summaries);
+        if verify {
+            verify_module_or_panic(&module, &verify_cfg);
+        }
         module.func_store.view(run, |function| {
-            function
-                .layout
-                .iter_all_insts()
-                .filter(|&inst| {
-                    matches!(
-                        backend.isa.inst_set().resolve_inst(function.dfg.inst(inst)),
-                        EvmInstKind::EvmMalloc(_)
-                    )
-                })
-                .count()
+            let mut malloc_sizes = Vec::new();
+            let mut alloca_words = Vec::new();
+            for inst in function.layout.iter_all_insts() {
+                match backend.isa.inst_set().resolve_inst(function.dfg.inst(inst)) {
+                    EvmInstKind::EvmMalloc(malloc) => {
+                        let size = function
+                            .dfg
+                            .value_imm(*malloc.size())
+                            .expect("const malloc size")
+                            .as_i256()
+                            .to_u256();
+                        malloc_sizes.push(u32::try_from(size).expect("u32 size"));
+                    }
+                    EvmInstKind::Alloca(alloca) => {
+                        if let Type::Compound(ty_ref) = *alloca.ty()
+                            && let CompoundType::Array {
+                                elem: Type::I256,
+                                len,
+                            } = function
+                                .ctx()
+                                .with_ty_store(|s| s.resolve_compound(ty_ref).clone())
+                        {
+                            alloca_words.push(len);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            (malloc_sizes, alloca_words)
         })
+    }
+
+    fn run_promotion(run: &str, others: &str) -> (Vec<u32>, Vec<usize>) {
+        run_promotion_impl(run, others, true)
+    }
+
+    /// The mallocs left in `%run` after promotion. `%run` writes a 32-byte
+    /// buffer and reads it back, so only its control flow and the section's
+    /// other functions decide whether the buffer moves into the frame.
+    fn mallocs_left_after_promotion(run: &str, others: &str) -> usize {
+        run_promotion_impl(run, others, false).0.len()
     }
 
     const BUFFER: &str = "v1.*i8 = evm_malloc 32.i256;
@@ -408,5 +472,225 @@ block0:
                 )
             }));
         });
+    }
+
+    #[test]
+    fn promotes_static_sizes_up_to_func_budget_and_rejects_above() {
+        for (size, expected_words) in [
+            (1024u32, Some(32usize)),
+            (1025, Some(33)),
+            (1368, Some(43)),
+            (2048, Some(64)),
+            (2049, None),
+        ] {
+            let tail = size - 32;
+            let run = format!(
+                "block0:\n\
+                 v1.*i8 = evm_malloc {size}.i256;\n\
+                 v2.i256 = ptr_to_int v1 i256;\n\
+                 mstore v2 7.i256 i256;\n\
+                 v3.i256 = add v2 {tail}.i256;\n\
+                 mstore v3 9.i256 i256;\n\
+                 v4.i256 = evm_keccak256 v2 {size}.i256;\n\
+                 evm_sstore 0.i256 v4;\n\
+                 evm_stop;"
+            );
+            let (remaining, allocas) = run_promotion(&run, "");
+            match expected_words {
+                Some(words) => {
+                    assert!(remaining.is_empty(), "size {size} should promote");
+                    assert_eq!(allocas, vec![words], "size {size} word count");
+                }
+                None => {
+                    assert_eq!(remaining, vec![size], "size {size} should stay on heap");
+                    assert!(allocas.is_empty(), "size {size} should emit no alloca");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn two_tier_selection_prioritizes_small_candidates_over_earlier_oversized() {
+        let mk_buf = |idx: usize, size: u32| {
+            let base = idx * 4;
+            format!(
+                "    v{p}.*i8 = evm_malloc {size}.i256;\n\
+                     v{a}.i256 = ptr_to_int v{p} i256;\n\
+                     mstore v{a} {idx}.i256 i256;\n\
+                     v{h}.i256 = evm_keccak256 v{a} {size}.i256;\n\
+                     evm_sstore {idx}.i256 v{h};\n",
+                p = base + 1,
+                a = base + 2,
+                h = base + 3,
+            )
+        };
+
+        // Earlier 1500 must not crowd out two later 800-byte buffers (1600 <= 2048).
+        let run = format!(
+            "block0:\n{}{}{}    evm_stop;",
+            mk_buf(0, 1500),
+            mk_buf(1, 800),
+            mk_buf(2, 800),
+        );
+        let (remaining, allocas) = run_promotion(&run, "");
+        assert_eq!(remaining, vec![1500]);
+        assert_eq!(allocas, vec![25, 25]);
+
+        // Earlier 1368 fits alongside later 154 (1522 <= 2048); both promote in layout order.
+        let run = format!(
+            "block0:\n{}{}    evm_stop;",
+            mk_buf(0, 1368),
+            mk_buf(1, 154)
+        );
+        let (remaining, allocas) = run_promotion(&run, "");
+        assert!(remaining.is_empty());
+        assert_eq!(allocas, vec![43, 5]);
+
+        // Exact budget boundary: 1025 + 1023 == 2048 -> both promote.
+        let run = format!(
+            "block0:\n{}{}    evm_stop;",
+            mk_buf(0, 1025),
+            mk_buf(1, 1023),
+        );
+        let (remaining, allocas) = run_promotion(&run, "");
+        assert!(remaining.is_empty());
+        assert_eq!(allocas, vec![33, 32]);
+
+        // 1 byte over budget: 1025 + 1024 == 2049 -> smaller (<=1024) wins, 1025 stays heap.
+        let run = format!(
+            "block0:\n{}{}    evm_stop;",
+            mk_buf(0, 1025),
+            mk_buf(1, 1024),
+        );
+        let (remaining, allocas) = run_promotion(&run, "");
+        assert_eq!(remaining, vec![1025]);
+        assert_eq!(allocas, vec![32]);
+
+        // Residual budget selects a later fitting oversized buffer after skipping one too large.
+        let run = format!(
+            "block0:\n{}{}{}    evm_stop;",
+            mk_buf(0, 1500),
+            mk_buf(1, 1025),
+            mk_buf(2, 1000),
+        );
+        let (remaining, allocas) = run_promotion(&run, "");
+        assert_eq!(remaining, vec![1500]);
+        assert_eq!(allocas, vec![33, 32]);
+
+        // Dead oversized malloc is erased without consuming the 2048-byte function budget.
+        let run = format!(
+            "block0:\n    v90.*i8 = evm_malloc 1500.i256;\n{}{}    evm_stop;",
+            mk_buf(0, 1024),
+            mk_buf(1, 1024),
+        );
+        let (remaining, allocas) = run_promotion(&run, "");
+        assert!(remaining.is_empty());
+        assert_eq!(allocas, vec![32, 32]);
+    }
+
+    #[test]
+    fn keeps_oversized_recursive_buffers_and_direct_terminal_payloads() {
+        // Recursive ceiling remains 256 bytes.
+        for (size, expected_left) in [(256u32, 0usize), (257, 1), (1025, 1), (1368, 1)] {
+            let run = format!(
+                "block0:\n\
+                 v1.*i8 = evm_malloc {size}.i256;\n\
+                 v2.i256 = ptr_to_int v1 i256;\n\
+                 mstore v2 7.i256 i256;\n\
+                 v3.i256 = evm_sload 0.i256;\n\
+                 v4.i1 = is_zero v3;\n\
+                 br v4 block1 block2;\n\
+                 block1:\n\
+                 call %run;\n\
+                 evm_stop;\n\
+                 block2:\n\
+                 evm_stop;"
+            );
+            assert_eq!(
+                mallocs_left_after_promotion(&run, ""),
+                expected_left,
+                "recursive size {size}"
+            );
+        }
+
+        // Direct return and revert payloads stay on the terminal payload path.
+        for term in ["evm_return v2 1368.i256;", "evm_revert v2 1368.i256;"] {
+            let run = format!(
+                "block0:\n\
+                 v1.*i8 = evm_malloc 1368.i256;\n\
+                 v2.i256 = ptr_to_int v1 i256;\n\
+                 mstore v2 7.i256 i256;\n\
+                 {term}"
+            );
+            assert_eq!(mallocs_left_after_promotion(&run, ""), 1, "{term}");
+        }
+    }
+
+    #[test]
+    fn keeps_oversized_buffer_on_callee_oob_mixed_args_and_shared_free_ptr() {
+        let run_callee = "block0:\n\
+            v1.*i8 = evm_malloc 1368.i256;\n\
+            v2.i256 = ptr_to_int v1 i256;\n\
+            call %fill v2;\n\
+            v3.i256 = evm_keccak256 v2 1368.i256;\n\
+            evm_sstore 0.i256 v3;\n\
+            evm_stop;";
+
+        // Exact last 32-byte word (1336 + 32 == 1368) promotes.
+        let in_bounds = "func private %fill(v0.i256) {\n\
+            block0:\n\
+            mstore v0 1.i256 i256;\n\
+            v1.i256 = add v0 1336.i256;\n\
+            mstore v1 2.i256 i256;\n\
+            return;\n\
+        }";
+        assert_eq!(mallocs_left_after_promotion(run_callee, in_bounds), 0);
+
+        // One out-of-bounds access (1337 + 32 == 1369 > 1368) keeps buffer on heap.
+        let one_oob = "func private %fill(v0.i256) {\n\
+            block0:\n\
+            mstore v0 1.i256 i256;\n\
+            v1.i256 = add v0 1337.i256;\n\
+            mstore v1 2.i256 i256;\n\
+            return;\n\
+        }";
+        assert_eq!(mallocs_left_after_promotion(run_callee, one_oob), 1);
+
+        // Mixed-origin phi inside private callee keeps buffer on heap.
+        let run_mixed = "block0:\n\
+            v0.i256 = evm_calldata_load 0.i256;\n\
+            v1.i1 = is_zero v0;\n\
+            v2.*i8 = evm_malloc 1368.i256;\n\
+            v3.i256 = ptr_to_int v2 i256;\n\
+            call %mixed v3 v0 v1;\n\
+            v4.i256 = evm_keccak256 v3 1368.i256;\n\
+            evm_sstore 0.i256 v4;\n\
+            evm_stop;";
+        let mixed_callee = "func private %mixed(v0.i256, v1.i256, v2.i1) {\n\
+            block0:\n\
+            br v2 block1 block2;\n\
+            block1:\n\
+            jump block3;\n\
+            block2:\n\
+            jump block3;\n\
+            block3:\n\
+            v3.i256 = phi (v0 block1) (v1 block2);\n\
+            mstore v3 7.i256 i256;\n\
+            return;\n\
+        }";
+        assert_eq!(mallocs_left_after_promotion(run_mixed, mixed_callee), 1);
+
+        // Shared free pointer (mload 0x40 or evm_msize) keeps oversized buffer on heap.
+        for touch in [
+            "func private %peek() -> i256 {\nblock0:\n    v0.i256 = mload 64.i256 i256;\n    return v0;\n}",
+            "func private %size() -> i256 {\nblock0:\n    v0.i256 = evm_msize;\n    return v0;\n}",
+        ] {
+            let others = format!("{in_bounds}\n{touch}");
+            assert_eq!(
+                mallocs_left_after_promotion(run_callee, &others),
+                1,
+                "{touch}"
+            );
+        }
     }
 }
