@@ -26,7 +26,8 @@ use sonatina_ir::{Module, module::FuncRef};
 
 use super::{
     EvmBackend, LateCleanupProfile, PtrEscapeSummaries, collect_unsupported_evm_calls,
-    compute_ptr_escape_summaries, promote_local_mallocs, validate_supported_lowering_ir,
+    compute_ptr_escape_summaries, promote_local_mallocs, sink_ordered_store_pairs,
+    validate_supported_lowering_ir,
 };
 
 pub(crate) struct EvmPipelineArtifacts {
@@ -371,6 +372,29 @@ impl EvmPipelineContext<'_> {
                 Pass::CfgCleanup,
             ],
         );
+        let mut ordered_store_pairs_changed = false;
+        {
+            let module = self.module();
+            let module_ctx = &module.ctx;
+            let isa = &self.backend.isa;
+            let ptr_escape = self
+                .ptr_escape
+                .as_ref()
+                .expect("ptr escape summaries must be computed before raw_memory_cleanup");
+            for &func in &self.funcs {
+                let _span = trace_span!(
+                    "sonatina.codegen.evm.ordered_store_pair.func",
+                    func_ref = func.as_u32()
+                )
+                .entered();
+                ordered_store_pairs_changed |= module.func_store.modify(func, |function| {
+                    sink_ordered_store_pairs(function, module_ctx, isa, ptr_escape)
+                });
+            }
+        }
+        if ordered_store_pairs_changed {
+            self.func_behavior_dirty = true;
+        }
         let mut terminal_payloads_changed = false;
         {
             let module = self.module();
@@ -391,6 +415,8 @@ impl EvmPipelineContext<'_> {
         if terminal_payloads_changed {
             self.func_behavior_dirty = true;
             self.run_pass_round("terminal_payload", &[Pass::Sccp, Pass::LoadStore]);
+        }
+        if ordered_store_pairs_changed || terminal_payloads_changed {
             self.ptr_escape = Some(compute_ptr_escape_summaries(
                 self.module(),
                 &self.funcs,

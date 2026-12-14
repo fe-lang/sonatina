@@ -4,6 +4,7 @@ mod evm_geas;
 // The lowering-record integration target also uses the assembler helper.
 #[path = "evm_geas/layout.rs"]
 mod evm_geas_layout;
+mod evm_ordered_store_pair;
 mod evm_switch;
 mod zero_values;
 
