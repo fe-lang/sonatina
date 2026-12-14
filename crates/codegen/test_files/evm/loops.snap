@@ -57,23 +57,23 @@ __Bench_runtime:
     PUSH1 block22  // br v16 block1 block2;
     JUMPI
   block2:
-    PUSH0  // v19.i256 = evm_calldata_load v17;
-    CALLDATALOAD
-    PUSH1 0xe0 (224)  // v90.i256 = shr v88 v19;
-    SHR
-    PUSH0  // evm_mstore v91 v17;
+    PUSH0  // evm_mstore v19 v17;
     PUSH1 0xa0 (160)
     MSTORE
     PUSH1 0x4 (4)  // evm_mstore 192.i256 v15;
     PUSH1 0xc0 (192)
     MSTORE
-    PUSH4 0x859198d6 (2240911574)  // v83.i256 = lt v90 v22;
+    PUSH0  // v91.i256 = evm_calldata_load v17;
+    CALLDATALOAD
+    PUSH1 0xe0 (224)  // v93.i256 = shr v92 v91;
+    SHR
+    PUSH4 0x859198d6 (2240911574)  // v83.i256 = lt v93 v22;
     DUP2
     LT
     PUSH1 block64  // br v83 block64 block63;
     JUMPI
   block63:
-    PUSH4 0x859198d6 (2240911574)  // br_table v90 block65 (v22 block45) (v21 block36) (v94 block4);
+    PUSH4 0x859198d6 (2240911574)  // br_table v93 block65 (v22 block45) (v21 block36) (v94 block4);
     DUP2
     EQ
     PUSH1 block45
@@ -97,7 +97,7 @@ __Bench_runtime:
     PUSH1 block22  // br v73 block5 block6;
     JUMPI
   block6:
-    PUSH1 `pc + (4)`  // v75.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v91;
+    PUSH1 `pc + (4)`  // v75.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v19;
     PUSH1 0xa0 (160)
     PUSH1 FuncRef(7)
     JUMP
@@ -129,7 +129,7 @@ __Bench_runtime:
     JUMPDEST
     PUSH0  // evm_mstore v17 v47;
     MSTORE
-    PUSH1 0x20 (32)  // evm_return v17 v92;
+    PUSH1 0x20 (32)  // evm_return v17 v88;
     PUSH0
     RETURN
   block36:
@@ -139,7 +139,7 @@ __Bench_runtime:
     PUSH1 block22  // br v57 block37 block38;
     JUMPI
   block38:
-    PUSH1 `pc + (4)`  // v59.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v91;
+    PUSH1 `pc + (4)`  // v59.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v19;
     PUSH1 0xa0 (160)
     PUSH1 FuncRef(7)
     JUMP
@@ -171,7 +171,7 @@ __Bench_runtime:
     JUMPDEST
     PUSH0  // evm_mstore v17 v8;
     MSTORE
-    PUSH1 0x20 (32)  // evm_return v17 v92;
+    PUSH1 0x20 (32)  // evm_return v17 v88;
     PUSH0
     RETURN
   block45:
@@ -181,7 +181,7 @@ __Bench_runtime:
     PUSH1 block22  // br v63 block46 block47;
     JUMPI
   block47:
-    PUSH1 `pc + (4)`  // v65.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v91;
+    PUSH1 `pc + (4)`  // v65.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v19;
     PUSH1 0xa0 (160)
     PUSH1 FuncRef(7)
     JUMP
@@ -226,12 +226,12 @@ __Bench_runtime:
     JUMPDEST
     PUSH0  // evm_mstore v17 v13;
     MSTORE
-    PUSH1 0x20 (32)  // evm_return v17 v92;
+    PUSH1 0x20 (32)  // evm_return v17 v88;
     PUSH0
     RETURN
   block64:
     JUMPDEST
-    PUSH4 0x188b85b4 (411796916)  // br_table v90 block66 (v95 block13) (v96 block27) (v23 block54);
+    PUSH4 0x188b85b4 (411796916)  // br_table v93 block66 (v95 block13) (v96 block27) (v23 block54);
     DUP2
     EQ
     PUSH1 block13
@@ -255,7 +255,7 @@ __Bench_runtime:
     PUSH1 block22  // br v28 block14 block15;
     JUMPI
   block15:
-    PUSH1 `pc + (4)`  // v31.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v91;
+    PUSH1 `pc + (4)`  // v31.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v19;
     PUSH1 0xa0 (160)
     PUSH1 FuncRef(7)
     JUMP
@@ -314,7 +314,7 @@ __Bench_runtime:
     JUMPDEST
     PUSH0  // evm_mstore v17 v53;
     MSTORE
-    PUSH1 0x20 (32)  // evm_return v17 v92;
+    PUSH1 0x20 (32)  // evm_return v17 v88;
     PUSH0
     RETURN
   block27:
@@ -324,12 +324,12 @@ __Bench_runtime:
     PUSH1 block22  // br v39 block28 block29;
     JUMPI
   block29:
-    PUSH1 `pc + (4)`  // v41.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v91;
+    PUSH1 `pc + (4)`  // v41.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v19;
     PUSH1 0xa0 (160)
     PUSH1 FuncRef(7)
     JUMP
     JUMPDEST
-    PUSH1 `pc + (4)`  // v78.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v91;
+    PUSH1 `pc + (4)`  // v78.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v19;
     PUSH1 0xa0 (160)
     PUSH1 FuncRef(7)
     JUMP
@@ -374,7 +374,7 @@ __Bench_runtime:
     JUMPDEST
     PUSH0  // evm_mstore v17 v62;
     MSTORE
-    PUSH1 0x20 (32)  // evm_return v17 v92;
+    PUSH1 0x20 (32)  // evm_return v17 v88;
     PUSH0
     RETURN
   block54:
@@ -384,17 +384,17 @@ __Bench_runtime:
     PUSH1 block22  // br v89 block55 block56;
     JUMPI
   block56:
-    PUSH1 `pc + (4)`  // v93.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v91;
+    PUSH1 `pc + (4)`  // v90.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v19;
     PUSH1 0xa0 (160)
     PUSH1 FuncRef(7)
     JUMP
     JUMPDEST
-    PUSH1 `pc + (4)`  // v97.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v91;
+    PUSH1 `pc + (4)`  // v97.i256 = call %u256_h3271ca15373d4483_decode_hb2fe2bf528775e55_decode__Sol_hfd482bb803ad8c5f_SolDecoder_CallData___fe17857f71623b98 v19;
     PUSH1 0xa0 (160)
     PUSH1 FuncRef(7)
     JUMP
     JUMPDEST
-    DUP2  // br v93 block85 block86;
+    DUP2  // br v90 block85 block86;
     PUSH1 block85
     JUMPI
   block86:
@@ -420,7 +420,7 @@ __Bench_runtime:
     SWAP1  // v99.i256 = add v77 v70;
     PUSH1 0x1 (1)
     ADD
-    DUP4  // v100.i256 = lt v99 v93;
+    DUP4  // v100.i256 = lt v99 v90;
     DUP2
     LT
     PUSH1 block58  // br v100 block58 block87;
@@ -434,7 +434,7 @@ __Bench_runtime:
     JUMPDEST
     PUSH0  // evm_mstore v17 v71;
     MSTORE
-    PUSH1 0x20 (32)  // evm_return v17 v92;
+    PUSH1 0x20 (32)  // evm_return v17 v88;
     PUSH0
     RETURN
 

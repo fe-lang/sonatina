@@ -236,8 +236,6 @@ func private %__Coin_runtime() {
         evm_revert 0.i256 0.i256;
 
     block12:
-        v27.i256 = evm_calldata_load 0.i256;
-        v29.i256 = shr 224.i256 v27;
         v33.*i8 = evm_malloc 64.i256;
         v35.*@__fe_Cursor_8 = bitcast v33 *@__fe_Cursor_8;
         v36.*@__fe_CallData_7 = bitcast v35 *@__fe_CallData_7;
@@ -259,6 +257,8 @@ func private %__Coin_runtime() {
         mstore v59 4.i256 i256;
         v61.*i256 = gep v53 0.i256 1.i256;
         mstore v61 4.i256 i256;
+        v27.i256 = evm_calldata_load 0.i256;
+        v29.i256 = shr 224.i256 v27;
         v8.i1 = eq v29 2877082652.i256;
         br v8 block2 block6;
 

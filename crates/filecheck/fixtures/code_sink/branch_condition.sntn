@@ -1,0 +1,313 @@
+target = "evm-ethereum-osaka"
+
+# sameln: func public %sink_condition_chain() {
+# check: block0:
+# nextln: evm_sstore 1.i256 2.i256;
+# nextln: v0.i256 = evm_calldata_load 0.i256;
+# nextln: v1.i256 = shr 224.i256 v0;
+# nextln: v2.i1 = eq v1 7.i256;
+# nextln: br v2 block1 block2;
+func public %sink_condition_chain() {
+    block0:
+        v0.i256 = evm_calldata_load 0.i256;
+        v1.i256 = shr 224.i256 v0;
+        v2.i1 = eq v1 7.i256;
+        evm_sstore 1.i256 2.i256;
+        br v2 block1 block2;
+    block1:
+        evm_stop;
+    block2:
+        evm_revert 0.i256 0.i256;
+}
+
+# sameln: func public %sink_switch_scrutinee(v0.i256) {
+# check: block0:
+# nextln: evm_sstore 1.i256 2.i256;
+# nextln: v1.i256 = and v0 255.i256;
+# nextln: br_table v1 block2 (0.i256 block1);
+func public %sink_switch_scrutinee(v0.i256) {
+    block0:
+        v1.i256 = and v0 255.i256;
+        evm_sstore 1.i256 2.i256;
+        br_table v1 block2 (0.i256 block1);
+    block1:
+        evm_stop;
+    block2:
+        evm_revert 0.i256 0.i256;
+}
+
+# sameln: func public %keep_two_operand_condition(v0.i256, v1.i256) {
+# check: block0:
+# nextln: v2.i1 = lt v0 v1;
+# nextln: evm_sstore 1.i256 2.i256;
+# nextln: br v2 block1 block2;
+func public %keep_two_operand_condition(v0.i256, v1.i256) {
+    block0:
+        v2.i1 = lt v0 v1;
+        evm_sstore 1.i256 2.i256;
+        br v2 block1 block2;
+    block1:
+        evm_stop;
+    block2:
+        evm_revert 0.i256 0.i256;
+}
+
+# sameln: func public %sink_link_used_in_successor(v0.i256) -> i256 {
+# check: block0:
+# nextln: evm_sstore 1.i256 2.i256;
+# nextln: v1.i256 = add v0 1.i256;
+# nextln: v2.i1 = lt v1 32.i256;
+# nextln: br v2 block1 block2;
+func public %sink_link_used_in_successor(v0.i256) -> i256 {
+    block0:
+        v1.i256 = add v0 1.i256;
+        v2.i1 = lt v1 32.i256;
+        evm_sstore 1.i256 2.i256;
+        br v2 block1 block2;
+    block1:
+        return v1;
+    block2:
+        return 0.i256;
+}
+
+# sameln: func public %keep_link_with_second_user(v0.i256) -> i256 {
+# check: block0:
+# nextln: v1.i256 = add v0 1.i256;
+# nextln: evm_sstore 1.i256 v1;
+# nextln: v2.i1 = lt v1 32.i256;
+# nextln: br v2 block1 block2;
+func public %keep_link_with_second_user(v0.i256) -> i256 {
+    block0:
+        v1.i256 = add v0 1.i256;
+        v2.i1 = lt v1 32.i256;
+        evm_sstore 1.i256 v1;
+        br v2 block1 block2;
+    block1:
+        return 1.i256;
+    block2:
+        return 0.i256;
+}
+
+# sameln: func public %sink_link_after_its_other_user(v0.i256) -> i256 {
+# check: block0:
+# nextln: evm_sstore 1.i256 2.i256;
+# nextln: v1.i256 = and v0 255.i256;
+# nextln: br_table v1 block2 (0.i256 block1);
+# check: block1:
+# nextln: v2.i256 = add v1 1.i256;
+# nextln: return v2;
+func public %sink_link_after_its_other_user(v0.i256) -> i256 {
+    block0:
+        v1.i256 = and v0 255.i256;
+        v2.i256 = add v1 1.i256;
+        evm_sstore 1.i256 2.i256;
+        br_table v1 block2 (0.i256 block1);
+    block1:
+        return v2;
+    block2:
+        return 0.i256;
+}
+
+# sameln: func public %sink_load_below_other_loads() -> i256 {
+# check: block0:
+# nextln: v3.i256 = evm_calldata_load 64.i256;
+# nextln: v0.i256 = evm_calldata_load 0.i256;
+# nextln: v1.i256 = add v0 1.i256;
+# nextln: v2.i1 = lt v1 32.i256;
+# nextln: br v2 block1 block2;
+func public %sink_load_below_other_loads() -> i256 {
+    block0:
+        v0.i256 = evm_calldata_load 0.i256;
+        v1.i256 = add v0 1.i256;
+        v2.i1 = lt v1 32.i256;
+        v3.i256 = evm_calldata_load 64.i256;
+        br v2 block1 block2;
+    block1:
+        return v3;
+    block2:
+        v4.i256 = add v3 1.i256;
+        return v4;
+}
+
+# sameln: func public %keep_load_used_in_successor() -> i256 {
+# check: block0:
+# nextln: v0.i256 = evm_calldata_load 0.i256;
+# nextln: v1.i256 = evm_calldata_load 32.i256;
+# nextln: v2.i1 = is_zero v0;
+# nextln: br v2 block1 block2;
+func public %keep_load_used_in_successor() -> i256 {
+    block0:
+        v0.i256 = evm_calldata_load 0.i256;
+        v1.i256 = evm_calldata_load 32.i256;
+        v2.i1 = is_zero v0;
+        br v2 block1 block2;
+    block1:
+        return v1;
+    block2:
+        v3.i256 = add v0 v1;
+        return v3;
+}
+
+# sameln: func public %sink_into_block_above_chain(v0.i256, v1.i256) -> i256 {
+# check: block0:
+# nextln: v2.i1 = is_zero v1;
+# nextln: br v2 block1 block4;
+# check: block1:
+# nextln: v3.i256 = add v0 1.i256;
+# nextln: v4.i256 = and v1 255.i256;
+# nextln: v5.i1 = eq v4 3.i256;
+# nextln: br v5 block2 block3;
+func public %sink_into_block_above_chain(v0.i256, v1.i256) -> i256 {
+    block0:
+        v3.i256 = add v0 1.i256;
+        v2.i1 = is_zero v1;
+        br v2 block1 block4;
+    block1:
+        v4.i256 = and v1 255.i256;
+        v5.i1 = eq v4 3.i256;
+        br v5 block2 block3;
+    block2:
+        return v3;
+    block3:
+        v6.i256 = add v3 v3;
+        return v6;
+    block4:
+        return 0.i256;
+}
+
+# sameln: func public %sink_condition_from_dominator(v0.i256, v1.i256) -> i256 {
+# check: block0:
+# nextln: v4.i1 = is_zero v0;
+# nextln: br v4 block1 block4;
+# check: block1:
+# nextln: v2.i256 = add v0 1.i256;
+# nextln: v3.i1 = lt v1 5.i256;
+# nextln: br v3 block2 block3;
+func public %sink_condition_from_dominator(v0.i256, v1.i256) -> i256 {
+    block0:
+        v2.i256 = add v0 1.i256;
+        v3.i1 = lt v1 5.i256;
+        v4.i1 = is_zero v0;
+        br v4 block1 block4;
+    block1:
+        br v3 block2 block3;
+    block2:
+        return v2;
+    block3:
+        v5.i256 = add v2 v2;
+        return v5;
+    block4:
+        return 0.i256;
+}
+
+# sameln: func public %sink_load_from_dominator(v0.i256) -> i256 {
+# check: block0:
+# nextln: v3.i1 = is_zero v0;
+# nextln: br v3 block1 block4;
+# check: block1:
+# nextln: v1.i256 = evm_calldata_load 0.i256;
+# nextln: v2.i256 = evm_calldata_load 32.i256;
+# nextln: v4.i1 = is_zero v2;
+# nextln: br v4 block2 block3;
+func public %sink_load_from_dominator(v0.i256) -> i256 {
+    block0:
+        v1.i256 = evm_calldata_load 0.i256;
+        v2.i256 = evm_calldata_load 32.i256;
+        v3.i1 = is_zero v0;
+        br v3 block1 block4;
+    block1:
+        v4.i1 = is_zero v2;
+        br v4 block2 block3;
+    block2:
+        return v1;
+    block3:
+        v5.i256 = add v1 v1;
+        return v5;
+    block4:
+        return 0.i256;
+}
+
+# sameln: func public %sink_scrutinee_from_dominator(v0.i1) -> i256 {
+# check: block0:
+# nextln: br v0 block1 block4;
+# check: block1:
+# nextln: v2.i256 = evm_calldata_load 32.i256;
+# nextln: v1.i256 = evm_calldata_load 0.i256;
+# nextln: br_table v1 block2 (1.i256 block3);
+func public %sink_scrutinee_from_dominator(v0.i1) -> i256 {
+    block0:
+        v1.i256 = evm_calldata_load 0.i256;
+        br v0 block1 block4;
+    block1:
+        v2.i256 = evm_calldata_load 32.i256;
+        br_table v1 block2 (1.i256 block3);
+    block2:
+        return v2;
+    block3:
+        v3.i256 = add v2 v2;
+        return v3;
+    block4:
+        return 0.i256;
+}
+
+# sameln: func public %sink_link_used_by_phi(v0.i256) -> i256 {
+# check: block0:
+# nextln: evm_sstore 0.i256 1.i256;
+# nextln: v1.i256 = evm_calldata_load 0.i256;
+# nextln: v3.i256 = add v0 v0;
+# nextln: br_table v3 block1 (1.i256 block2);
+# check: block1:
+# nextln: v2.i256 = evm_calldata_load 32.i256;
+# nextln: jump block2;
+func public %sink_link_used_by_phi(v0.i256) -> i256 {
+    block0:
+        v1.i256 = evm_calldata_load 0.i256;
+        v2.i256 = evm_calldata_load 32.i256;
+        v3.i256 = add v0 v0;
+        evm_sstore 0.i256 1.i256;
+        br_table v3 block1 (1.i256 block2);
+    block1:
+        jump block2;
+    block2:
+        v4.i256 = phi (v1 block0) (v2 block1);
+        v5.i256 = phi (v3 block0) (0.i256 block1);
+        v6.i256 = add v4 v5;
+        return v6;
+}
+
+# sameln: func public %keep_storage_read_above_write() -> i256 {
+# check: block0:
+# nextln: v0.i256 = evm_sload 0.i256;
+# nextln: evm_sstore 0.i256 1.i256;
+# nextln: v1.i1 = is_zero v0;
+# nextln: br v1 block1 block2;
+func public %keep_storage_read_above_write() -> i256 {
+    block0:
+        v0.i256 = evm_sload 0.i256;
+        v1.i1 = is_zero v0;
+        evm_sstore 0.i256 1.i256;
+        br v1 block1 block2;
+    block1:
+        return 2.i256;
+    block2:
+        return 3.i256;
+}
+
+# sameln: func public %keep_load_used_by_phi() -> i256 {
+# check: block0:
+# nextln: v0.i256 = evm_calldata_load 0.i256;
+# nextln: v1.i256 = evm_calldata_load 32.i256;
+# nextln: br_table v0 block1 (1.i256 block2);
+func public %keep_load_used_by_phi() -> i256 {
+    block0:
+        v0.i256 = evm_calldata_load 0.i256;
+        v1.i256 = evm_calldata_load 32.i256;
+        br_table v0 block1 (1.i256 block2);
+    block1:
+        v2.i256 = add v1 1.i256;
+        jump block2;
+    block2:
+        v3.i256 = phi (v0 block0) (v2 block1);
+        v4.i256 = add v3 v1;
+        return v4;
+}

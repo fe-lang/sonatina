@@ -8,8 +8,8 @@ target = "evm-ethereum-osaka"
 func public %entry() {
     block0:
         v0.i256 = evm_calldata_load 0.i256;
-        v24.i1 = is_zero v0;
         v1.i256 = evm_calldata_load 32.i256;
+        v24.i1 = is_zero v0;
         br v24 block4 block3;
 
     block7:
