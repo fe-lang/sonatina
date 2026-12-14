@@ -1,4 +1,5 @@
 mod alias_execution;
+mod evm_bounded_loop;
 mod evm_directives;
 mod evm_geas;
 // The lowering-record integration target also uses the assembler helper.

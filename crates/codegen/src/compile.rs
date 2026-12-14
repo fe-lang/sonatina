@@ -1417,6 +1417,141 @@ object @Contract {{
     }
 
     #[test]
+    fn bounded_ladder_enforces_eip170_proactively_and_via_tier2_pre_growth_retry() {
+        use crate::isa::evm::{EIP170_RUNTIME_LIMIT, RunsTarget};
+
+        // Small bounded loop (`end = 15`, 1 keccak per step) plus a huge bounded loop
+        // (`end = 16`, many keccaks per step) whose 16x ladder overflows EIP-170.
+        // Tier 2 pre-growth retry must retract the oversized bounded ladder while keeping
+        // the smaller profitable bounded ladder and fitting under EIP-170.
+        let mut huge_ops = String::new();
+        let mut hprev = "v21".to_string();
+        for idx in 0..320 {
+            let off = (idx % 2) * 32;
+            let next = format!("v{}", 300 + idx);
+            huge_ops.push_str(&format!(
+                "        mstore {off}.i256 {hprev} i256;\n        {next}.i256 = evm_keccak256 0.i256 64.i256;\n"
+            ));
+            hprev = next;
+        }
+        let source = format!(
+            r#"
+target = "evm-ethereum-osaka"
+
+func public %runtime() {{
+    block0:
+        v0.i256 = evm_calldata_load 0.i256;
+        v1.i256 = evm_calldata_load 32.i256;
+        v2.i256 = shr 252.i256 v0;
+        v3.i1 = lt v2 15.i256;
+        br v3 block1 block4;
+
+    block1:
+        evm_mstore8 35.i256 0.i8;
+        jump block2;
+
+    block2:
+        v10.i256 = phi (v2 block1) (v13 block3);
+        v11.i256 = phi (v1 block1) (v12 block3);
+        v15.i8 = trunc v10 i8;
+        evm_mstore8 39.i256 v15;
+        mstore 64.i256 v11 i256;
+        v12.i256 = evm_keccak256 0.i256 96.i256;
+        v13.i256 = add v10 1.i256;
+        v14.i1 = lt v13 15.i256;
+        br v14 block3 block4;
+
+    block3:
+        jump block2;
+
+    block4:
+        v16.i256 = phi (v1 block0) (v12 block2);
+        v18.i256 = shr 251.i256 v0;
+        v17.i1 = lt v18 16.i256;
+        br v17 block5 block8;
+
+    block5:
+        evm_mstore8 35.i256 1.i8;
+        jump block6;
+
+    block6:
+        v20.i256 = phi (v18 block5) (v23 block7);
+        v21.i256 = phi (v16 block5) (v22 block7);
+{huge_ops}        v22.i256 = xor {hprev} v20;
+        v23.i256 = add v20 1.i256;
+        v24.i1 = lt v23 16.i256;
+        br v24 block7 block8;
+
+    block7:
+        jump block6;
+
+    block8:
+        v25.i256 = phi (v16 block4) (v22 block6);
+        mstore 0.i256 v25 i256;
+        evm_return 0.i256 32.i256;
+}}
+
+object @Contract {{
+  section runtime {{
+    entry %runtime;
+  }}
+}}
+"#
+        );
+
+        let baseline = EvmCompile::new(parse_test_module(&source))
+            .with_opt_level(OptLevel::O1)
+            .with_optimize_runs(Some(RunsTarget::Finite(0)))
+            .compile()
+            .expect("runs=0 baseline compiles");
+        let baseline_len = rt_bytes(&baseline).len();
+
+        let proactive = EvmCompile::new(parse_test_module(&source))
+            .with_opt_level(OptLevel::O1)
+            .with_optimize_runs(Some(RunsTarget::MaxRuntime))
+            .compile()
+            .expect("proactive runs=max compiles");
+        let proactive_len = rt_bytes(&proactive).len();
+        assert!(
+            proactive_len <= EIP170_RUNTIME_LIMIT,
+            "proactive EIP-170 cap exceeded: {proactive_len} > {EIP170_RUNTIME_LIMIT}"
+        );
+        assert!(
+            proactive_len > baseline_len + 100,
+            "smaller profitable bounded ladder should still unroll under EIP-170 cap (baseline={baseline_len} B, proactive={proactive_len} B)"
+        );
+
+        // Force an oversized initial IR budget (80 KB) so attempt 0 overflows EIP-170
+        // and exercises Tier 2 pre-growth retry retracting the oversized bounded ladder.
+        let mut hook_calls = 0usize;
+        let mut compile = Compile::new(
+            parse_test_module(&source),
+            EvmCompiler::default()
+                .with_optimize_runs(Some(RunsTarget::MaxRuntime))
+                .with_test_initial_runtime_budget(80_000),
+        )
+        .with_opt_level(OptLevel::O1);
+        let retried = compile
+            .compile_with_post_opt(|_| {
+                hook_calls += 1;
+            })
+            .expect("Tier 2 retry compiles");
+        let retried_len = rt_bytes(&retried).len();
+        assert!(
+            hook_calls >= 2,
+            "expected post-opt hook on initial attempt and Tier 2 retry, got {hook_calls}"
+        );
+        assert!(
+            retried_len <= EIP170_RUNTIME_LIMIT,
+            "Tier 2 retry failed to enforce EIP-170 cap: {retried_len} > {EIP170_RUNTIME_LIMIT}"
+        );
+        assert!(
+            retried_len > baseline_len + 100,
+            "Tier 2 retry should preserve smaller profitable bounded ladder (baseline={baseline_len} B, retried={retried_len} B)"
+        );
+    }
+
+    #[test]
     fn const_loop_callee_specialization_checks_loop_control_dependence() {
         use crate::isa::evm::RunsTarget;
 

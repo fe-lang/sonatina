@@ -10,7 +10,7 @@ use std::cmp::Ordering;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use sonatina_ir::{
-    BlockId, ControlFlowGraph, Function, Immediate, InstId, Module, ValueId,
+    BlockId, ControlFlowGraph, Function, I256, Immediate, InstId, LoopUnrollHint, Module, ValueId,
     inst::control_flow::{BranchKind, Jump},
     module::{FuncHints, FuncRef},
 };
@@ -18,13 +18,21 @@ use tracing::debug;
 
 use super::{
     MAX_GENERAL_FUNC_INSTS, MAX_GENERAL_TRIPS, MAX_GENERAL_UNROLLED_INSTS,
-    general::{GeneralPlan, SimIter, folded_branch_dest, plan_general, unroll_general},
+    bounded::{
+        BoundedPlan, known_evm_machine_u64_upper_bound, known_ir_u64_upper_bound, plan_bounded,
+        unroll_bounded,
+    },
+    general::{
+        GeneralPlan, GeneralUnrollError, SimIter, folded_branch_dest, plan_general, unroll_general,
+    },
 };
 use crate::{
+    analysis::known_bits::KnownBits,
     domtree::DomTree,
     isa::evm::{
-        COLD_FUNC_MAX_RUNTIME_RUNS, COLD_FUNC_RUNS_DIVISOR, EvmCostPolicy, RunsTarget,
-        breakeven_runs,
+        ABS16_DISPATCH_BYTES, ABS16_DISPATCH_GAS, COLD_FUNC_MAX_RUNTIME_RUNS,
+        COLD_FUNC_RUNS_DIVISOR, EvmCostPolicy, FOUR_TARGET_ENTRIES, MAX_DENSE_ENTRIES, RunsTarget,
+        breakeven_runs, four_target_direct_is_profitable,
     },
     loop_analysis::{Loop, LoopTree},
     optim::{
@@ -32,11 +40,12 @@ use crate::{
         evm_cost::{
             BR_BYTES, BR_GAS, DYNAMIC_ENCLOSING_LOOP_TRIPS, FREQ_SCALE, FuncFreqMap, JUMP_BYTES,
             JUMP_GAS, JUMPDEST_BYTES, JUMPDEST_GAS, MAX_FREQ_MULTIPLIER, STACK_DUP_GAS,
-            apply_growth_margin, base_block_freq_x1024, blocks_reaching_normal_exit,
-            collect_runtime_sections, estimate_function_bytes, immediate_cost, ir_inst_cost,
-            is_trap_exit_block, terminator_bytes,
+            STACK_OP_BYTES, apply_growth_margin, base_block_freq_x1024,
+            blocks_reaching_normal_exit, collect_runtime_sections, estimate_function_bytes,
+            immediate_cost, ir_inst_cost, is_trap_exit_block, terminator_bytes,
         },
         sccp::SccpSolver,
+        simplify_expr::{ExprFactProvider, SimplifiedResult, simplify_inst_with_facts},
     },
 };
 
@@ -110,10 +119,17 @@ pub struct UnrollCostEstimate {
     pub gas_saved_total_x1024: i128,
 }
 
+enum RunsPlan {
+    General(GeneralPlan),
+    Bounded(BoundedPlan),
+}
+
 struct RunsCandidate {
     header: BlockId,
-    plan: GeneralPlan,
+    plan: RunsPlan,
     estimate: UnrollCostEstimate,
+    hinted_always: bool,
+    dispatch_floor_deficit: usize,
 }
 
 fn inst_folds_away(
@@ -624,6 +640,334 @@ fn estimate_unroll_cost(
     }
 }
 
+struct StepConstFacts<'a> {
+    func: &'a Function,
+    known: &'a FxHashMap<ValueId, Immediate>,
+}
+
+impl ExprFactProvider for StepConstFacts<'_> {
+    fn known_imm(&self, value: ValueId) -> Option<Immediate> {
+        self.known
+            .get(&value)
+            .copied()
+            .or_else(|| self.func.dfg.value_const_imm(value))
+    }
+
+    fn known_bits(&self, func: &Function, value: ValueId) -> KnownBits {
+        self.known_imm(value).map_or_else(
+            || KnownBits::unknown(func.dfg.value_ty(value)),
+            KnownBits::from_imm,
+        )
+    }
+}
+
+enum BoundedDispatchCost {
+    Dense {
+        bytes: u64,
+        gas: u64,
+    },
+    Linear {
+        bytes: u64,
+        cum_gas: SmallVec<[u64; 4]>,
+    },
+    Tree {
+        bytes: u64,
+        gas: u64,
+    },
+}
+
+impl BoundedDispatchCost {
+    fn bytes(&self) -> u64 {
+        match *self {
+            Self::Dense { bytes, .. } | Self::Linear { bytes, .. } | Self::Tree { bytes, .. } => {
+                bytes
+            }
+        }
+    }
+
+    fn gas_for_start(&self, start_idx: usize) -> u64 {
+        match self {
+            Self::Dense { gas, .. } | Self::Tree { gas, .. } => *gas,
+            Self::Linear { cum_gas, .. } => {
+                let idx = start_idx.min(cum_gas.len().saturating_sub(1));
+                cum_gas.get(idx).copied().unwrap_or(0)
+            }
+        }
+    }
+}
+
+fn estimate_bounded_dispatch_cost(
+    func: &Function,
+    plan: &BoundedPlan,
+    runs_target: RunsTarget,
+) -> (BoundedDispatchCost, usize) {
+    let explicit_keys = plan.end - 1;
+    let machine_ub = known_evm_machine_u64_upper_bound(func, plan.start, 4);
+
+    // Match the exact EVM `dense_jump_table_for_mode` + `lower_switches_for_runs`
+    // dispatch selection conservatively using uncompressed Abs16 costs.
+    let is_bounded_dense = !runs_target.is_min_size()
+        && ((explicit_keys >= 5 && machine_ub.is_some_and(|u| u < MAX_DENSE_ENTRIES as u64))
+            || (plan.end == FOUR_TARGET_ENTRIES
+                && machine_ub == Some((FOUR_TARGET_ENTRIES - 1) as u64)
+                && four_target_direct_is_profitable(&[0, 1, 2], runs_target)));
+
+    let split_bytes = u64::from(plan.dispatch_needs_split) * JUMPDEST_BYTES;
+    let split_gas = u64::from(plan.dispatch_needs_split) * JUMPDEST_GAS;
+
+    let cost = if is_bounded_dense {
+        BoundedDispatchCost::Dense {
+            bytes: ABS16_DISPATCH_BYTES + split_bytes,
+            gas: ABS16_DISPATCH_GAS + split_gas,
+        }
+    } else if !runs_target.is_min_size() && explicit_keys >= 9 {
+        // Unbounded dense jump table emits one runtime `LT + JUMPI` bounds guard
+        // (`DUP1; PUSH1 k; LT; ISZERO; PUSH2 default; JUMPI`: ~10 B, ~22 gas).
+        BoundedDispatchCost::Dense {
+            bytes: ABS16_DISPATCH_BYTES + 10 + split_bytes,
+            gas: ABS16_DISPATCH_GAS + 22 + split_gas,
+        }
+    } else if explicit_keys <= 4 {
+        let mut cum_gas: SmallVec<[u64; 4]> = SmallVec::with_capacity(explicit_keys);
+        let mut acc_gas = split_gas;
+        let mut bytes = split_bytes;
+        for i in 0..explicit_keys {
+            let key_imm = Immediate::from_i256(I256::from(i as u64), plan.iv_ty);
+            let key_cost = immediate_cost(key_imm, runs_target);
+            let (dup_gas, dup_bytes) = if i + 1 < explicit_keys {
+                (STACK_DUP_GAS, STACK_OP_BYTES)
+            } else {
+                (0, 0)
+            };
+            // DUP (if not last) + PUSH key + EQ (3 gas, 1 B) + PUSH2; JUMPI (BR_GAS, BR_BYTES).
+            acc_gas += dup_gas + key_cost.gas + 3 + BR_GAS;
+            bytes += dup_bytes + key_cost.bytes + 1 + BR_BYTES;
+            cum_gas.push(acc_gas);
+        }
+        bytes += JUMP_BYTES;
+        BoundedDispatchCost::Linear { bytes, cum_gas }
+    } else {
+        // Unbounded 5..=8 key switch lowers via binary comparison tree.
+        let depth = u64::from((plan.end as u32).next_power_of_two().trailing_zeros()).max(1);
+        BoundedDispatchCost::Tree {
+            bytes: (explicit_keys as u64) * 9 + JUMP_BYTES + split_bytes,
+            gas: depth * (STACK_DUP_GAS + 3 + 3 + BR_GAS) + split_gas,
+        }
+    };
+
+    // `evm_cost::terminator_bytes` currently prices every `br_table` as linear
+    // comparisons; compute any conservative floor deficit so post-cleanup section
+    // byte estimates never under-report a dense `PUSH32` jump table (e.g. 4-target).
+    let linear_term_bytes: u64 = (0..explicit_keys)
+        .map(|i| {
+            let key_imm = Immediate::from_i256(I256::from(i as u64), plan.iv_ty);
+            STACK_OP_BYTES + immediate_cost(key_imm, runs_target).bytes + 1 + BR_BYTES
+        })
+        .sum::<u64>()
+        + JUMP_BYTES;
+    let dispatch_floor_deficit = cost.bytes().saturating_sub(linear_term_bytes) as usize;
+
+    (cost, dispatch_floor_deficit)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn estimate_bounded_unroll_cost(
+    func: &Function,
+    cfg: &ControlFlowGraph,
+    domtree: &DomTree,
+    lpt: &LoopTree,
+    lp: Loop,
+    plan: &BoundedPlan,
+    func_entry_freq_x1024: u64,
+    normal_exits: &FxHashSet<BlockId>,
+    outer_trip_cache: &mut FxHashMap<BlockId, Option<usize>>,
+    runs_target: RunsTarget,
+) -> (UnrollCostEstimate, usize) {
+    // 1. Rolled loop static bytes (conservatively omitting optional empty backedge trampoline).
+    let mut rolled_bytes = JUMPDEST_BYTES + BR_BYTES;
+    for &inst in &plan.body {
+        rolled_bytes += ir_inst_cost(func, inst, None, runs_target).bytes;
+    }
+
+    // Count distinct live non-immediate loop-invariant values + carries to model spill risk.
+    let mut loop_defs: FxHashSet<ValueId> = FxHashSet::default();
+    loop_defs.insert(plan.iv);
+    for carry in &plan.carries {
+        loop_defs.insert(carry.result);
+    }
+    let mut live_invariants: FxHashSet<ValueId> = FxHashSet::default();
+    for &inst in &plan.body {
+        func.dfg.inst(inst).for_each_value(&mut |op| {
+            if !loop_defs.contains(&op) && func.dfg.value_const_imm(op).is_none() {
+                live_invariants.insert(op);
+            }
+        });
+        for &res in func.dfg.inst_results(inst) {
+            loop_defs.insert(res);
+        }
+    }
+    let spill_excess = (live_invariants.len() + plan.carries.len()).saturating_sub(10) as u64;
+
+    // 2. Per-step unrolled static bytes and per-step gas delta (reached steps only).
+    let mut step_bytes: SmallVec<[u64; 16]> = SmallVec::with_capacity(plan.end);
+    let mut step_saved_gas: SmallVec<[i128; 16]> = SmallVec::with_capacity(plan.end);
+
+    for k in 0..plan.end {
+        let mut known_consts: FxHashMap<ValueId, Immediate> = FxHashMap::default();
+        let iv_imm = Immediate::from_i256(I256::from(k as u64), plan.iv_ty);
+        known_consts.insert(plan.iv, iv_imm);
+        if k == 0 {
+            for carry in &plan.carries {
+                if let Some(imm) = func.dfg.value_const_imm(carry.seed) {
+                    known_consts.insert(carry.result, imm);
+                }
+            }
+        }
+
+        // Every ladder step is a `br_table` target and therefore carries a JUMPDEST
+        // (matching the rolled header's JUMPDEST gas 1-for-1, so JUMPDEST gas cancels).
+        let mut bytes = JUMPDEST_BYTES;
+        // Eliminating the rolled latch `br` saves `BR_GAS` on every executed step.
+        let mut saved_gas = i128::from(BR_GAS);
+
+        for &inst in &plan.body {
+            let results = func.dfg.inst_results(inst);
+            let folds_away = if !results.is_empty()
+                && func.dfg.has_value_semantics(inst)
+                && !func.dfg.is_call(inst)
+            {
+                let facts = StepConstFacts {
+                    func,
+                    known: &known_consts,
+                };
+                let simplified = simplify_inst_with_facts(func, inst, &facts);
+                if simplified.results.len() == results.len()
+                    && simplified.results.iter().all(|r| !r.is_no_change())
+                {
+                    for (&res, sr) in results.iter().zip(simplified.results) {
+                        match sr {
+                            SimplifiedResult::Const(imm) => {
+                                known_consts.insert(res, imm);
+                            }
+                            SimplifiedResult::Copy(orig_src) => {
+                                if let Some(&imm) = known_consts.get(&orig_src) {
+                                    known_consts.insert(res, imm);
+                                } else if let Some(imm) = func.dfg.value_const_imm(orig_src) {
+                                    known_consts.insert(res, imm);
+                                }
+                            }
+                            SimplifiedResult::NoChange => unreachable!(),
+                        }
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if folds_away {
+                saved_gas += i128::from(ir_inst_cost(func, inst, None, runs_target).gas);
+            } else {
+                bytes += ir_inst_cost(func, inst, Some(&known_consts), runs_target).bytes;
+                let mut delta_op_gas = 0i128;
+                func.dfg.inst(inst).for_each_value(&mut |val| {
+                    if func.dfg.value_const_imm(val).is_none()
+                        && let Some(&imm) = known_consts.get(&val)
+                    {
+                        let rolled_op_gas = if func.dfg.users_num(val) > 1 {
+                            i128::from(STACK_DUP_GAS)
+                        } else {
+                            0
+                        };
+                        let unrolled_op_gas = i128::from(immediate_cost(imm, runs_target).gas);
+                        delta_op_gas += rolled_op_gas - unrolled_op_gas;
+                    }
+                });
+                saved_gas += delta_op_gas;
+            }
+        }
+
+        if k >= 1 {
+            bytes += (plan.carries.len() as u64) * STACK_OP_BYTES;
+        }
+        if spill_excess > 0 {
+            bytes += spill_excess * 2;
+            saved_gas -= i128::from(spill_excess * STACK_DUP_GAS);
+        }
+
+        step_bytes.push(bytes);
+        step_saved_gas.push(saved_gas);
+    }
+
+    // 3. Dispatch cost and floor deficit.
+    let (dispatch_cost, dispatch_floor_deficit) =
+        estimate_bounded_dispatch_cost(func, plan, runs_target);
+    let unrolled_bytes = dispatch_cost.bytes() + step_bytes.iter().sum::<u64>() + JUMP_BYTES;
+    let raw_bytes_added = (unrolled_bytes as i128 - rolled_bytes as i128)
+        .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+    let bytes_added = apply_growth_margin(raw_bytes_added);
+
+    // 4. Sum old vs new execution gas over entry values `0..domain_size` (including skip).
+    let domain_ub = known_ir_u64_upper_bound(func, plan.start, 4);
+    let domain_size: u128 = match domain_ub {
+        Some(u) if u <= 64 => u128::from(u) + 1,
+        _ => (plan.end as u128) + 1,
+    };
+    let taken_count = (plan.end as u128).min(domain_size) as usize;
+    let mut sum_delta: i128 = 0;
+    for s in 0..taken_count {
+        let reached_saved: i128 = step_saved_gas[s..plan.end].iter().sum();
+        let shuffle_gas = if s >= 1 {
+            (plan.carries.len() as u64) * STACK_DUP_GAS
+        } else {
+            0
+        };
+        let entry_dispatch_gas = i128::from(dispatch_cost.gas_for_start(s) + shuffle_gas);
+        sum_delta += reached_saved - entry_dispatch_gas;
+    }
+
+    // 5. Scale by guard arrival frequency (including enclosing loops and cold discount once).
+    let base_freq = base_block_freq_x1024(
+        func,
+        cfg,
+        domtree,
+        normal_exits,
+        plan.guard_block,
+        func_entry_freq_x1024,
+    );
+    let freq_x1024 = estimate_enclosing_loop_freq_x1024(
+        func,
+        cfg,
+        domtree,
+        lpt,
+        lp,
+        base_freq,
+        outer_trip_cache,
+    );
+
+    let domain_i128 = domain_size as i128;
+    let gas_saved_per_entry =
+        (sum_delta / domain_i128).clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+    let gas_saved_total_x1024 = (sum_delta * i128::from(freq_x1024)) / domain_i128;
+    let gas_saved_total = (gas_saved_total_x1024 / i128::from(FREQ_SCALE))
+        .clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+
+    let estimate = UnrollCostEstimate {
+        trips: plan.end,
+        freq_x1024,
+        rolled_bytes,
+        unrolled_bytes,
+        raw_bytes_added,
+        bytes_added,
+        gas_saved_per_entry,
+        gas_saved_total,
+        gas_saved_total_x1024,
+    };
+    (estimate, dispatch_floor_deficit)
+}
+
 fn collect_runs_candidates(
     func: &Function,
     func_entry_freq_x1024: u64,
@@ -645,10 +989,13 @@ fn collect_runs_candidates(
 
     for lp in lpt.loops().rev() {
         let header = lpt.loop_header(lp);
-        if func.loop_unroll_hint(header) == sonatina_ir::LoopUnrollHint::Never {
+        let hint = func.loop_unroll_hint(header);
+        if hint == LoopUnrollHint::Never {
             continue;
         }
-        let Ok(plan) = plan_general(
+        let hinted_always = hint == LoopUnrollHint::Always;
+
+        match plan_general(
             func,
             &cfg,
             &domtree,
@@ -657,27 +1004,67 @@ fn collect_runs_candidates(
             MAX_AUTO_RUNS_TRIPS,
             MAX_GENERAL_UNROLLED_INSTS,
             MAX_GENERAL_FUNC_INSTS,
-        ) else {
-            continue;
-        };
-        outer_trip_cache.insert(header, Some(effective_trip_count(&plan)));
-        let estimate = estimate_unroll_cost(
-            func,
-            &cfg,
-            &domtree,
-            &lpt,
-            lp,
-            &plan,
-            func_entry_freq_x1024,
-            &normal_exits,
-            &mut outer_trip_cache,
-            runs_target,
-        );
-        candidates.push(RunsCandidate {
-            header,
-            plan,
-            estimate,
-        });
+        ) {
+            Ok(plan) => {
+                outer_trip_cache.insert(header, Some(effective_trip_count(&plan)));
+                let estimate = estimate_unroll_cost(
+                    func,
+                    &cfg,
+                    &domtree,
+                    &lpt,
+                    lp,
+                    &plan,
+                    func_entry_freq_x1024,
+                    &normal_exits,
+                    &mut outer_trip_cache,
+                    runs_target,
+                );
+                candidates.push(RunsCandidate {
+                    header,
+                    plan: RunsPlan::General(plan),
+                    estimate,
+                    hinted_always,
+                    dispatch_floor_deficit: 0,
+                });
+            }
+            Err(
+                GeneralUnrollError::NonConstantTripCount
+                | GeneralUnrollError::TripCountExceedsCap { .. },
+            ) => {
+                if let Some(bounded_plan) = plan_bounded(
+                    func,
+                    &cfg,
+                    &domtree,
+                    &lpt,
+                    lp,
+                    MAX_GENERAL_UNROLLED_INSTS,
+                    MAX_GENERAL_FUNC_INSTS,
+                ) {
+                    let (estimate, dispatch_floor_deficit) = estimate_bounded_unroll_cost(
+                        func,
+                        &cfg,
+                        &domtree,
+                        &lpt,
+                        lp,
+                        &bounded_plan,
+                        func_entry_freq_x1024,
+                        &normal_exits,
+                        &mut outer_trip_cache,
+                        runs_target,
+                    );
+                    candidates.push(RunsCandidate {
+                        header,
+                        plan: RunsPlan::Bounded(bounded_plan),
+                        estimate,
+                        hinted_always,
+                        dispatch_floor_deficit,
+                    });
+                }
+            }
+            Err(
+                GeneralUnrollError::SizeExceedsCap { .. } | GeneralUnrollError::UnsupportedShape(_),
+            ) => {}
+        }
     }
 
     candidates
@@ -700,39 +1087,44 @@ pub(crate) fn estimate_loop_unroll_costs(
 }
 
 /// Compares two profitable unrolling candidates; `Ordering::Greater` means `a`
-/// should be selected before `b` (higher total gas saved per total deployed
-/// byte added across all sections/copies).
+/// should be selected before `b` (`LoopUnrollHint::Always` first, then higher
+/// total gas saved per total deployed byte added across all sections/copies).
+#[allow(clippy::too_many_arguments)]
 fn compare_candidate_priority(
+    a_hinted_always: bool,
     a_est: UnrollCostEstimate,
     a_total_bytes_added: i64,
     a_key: (u32, u32),
+    b_hinted_always: bool,
     b_est: UnrollCostEstimate,
     b_total_bytes_added: i64,
     b_key: (u32, u32),
 ) -> Ordering {
-    let a_non_growing = a_total_bytes_added <= 0;
-    let b_non_growing = b_total_bytes_added <= 0;
-    match (a_non_growing, b_non_growing) {
-        (true, false) => Ordering::Greater,
-        (false, true) => Ordering::Less,
-        (true, true) => b_total_bytes_added
-            .cmp(&a_total_bytes_added)
-            .then_with(|| {
-                a_est
-                    .gas_saved_total_x1024
-                    .cmp(&b_est.gas_saved_total_x1024)
-            })
-            .then_with(|| b_key.cmp(&a_key)),
-        (false, false) => {
-            let lhs = (a_est.gas_saved_total_x1024.max(0) as u128)
-                .saturating_mul(b_total_bytes_added as u128);
-            let rhs = (b_est.gas_saved_total_x1024.max(0) as u128)
-                .saturating_mul(a_total_bytes_added as u128);
-            lhs.cmp(&rhs)
-                .then_with(|| b_total_bytes_added.cmp(&a_total_bytes_added))
-                .then_with(|| b_key.cmp(&a_key))
+    a_hinted_always.cmp(&b_hinted_always).then_with(|| {
+        let a_non_growing = a_total_bytes_added <= 0;
+        let b_non_growing = b_total_bytes_added <= 0;
+        match (a_non_growing, b_non_growing) {
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            (true, true) => b_total_bytes_added
+                .cmp(&a_total_bytes_added)
+                .then_with(|| {
+                    a_est
+                        .gas_saved_total_x1024
+                        .cmp(&b_est.gas_saved_total_x1024)
+                })
+                .then_with(|| b_key.cmp(&a_key)),
+            (false, false) => {
+                let lhs = (a_est.gas_saved_total_x1024.max(0) as u128)
+                    .saturating_mul(b_total_bytes_added as u128);
+                let rhs = (b_est.gas_saved_total_x1024.max(0) as u128)
+                    .saturating_mul(a_total_bytes_added as u128);
+                lhs.cmp(&rhs)
+                    .then_with(|| b_total_bytes_added.cmp(&a_total_bytes_added))
+                    .then_with(|| b_key.cmp(&a_key))
+            }
         }
-    }
+    })
 }
 
 fn post_unroll_local_cleanup(func: &mut Function) {
@@ -817,6 +1209,8 @@ pub fn run_loop_unroll_for_policy(
         candidates_by_func.insert(func_ref, cands);
     }
 
+    let mut func_dispatch_floor: FxHashMap<FuncRef, usize> = FxHashMap::default();
+
     for _step in 0..MAX_RUNS_UNROLL_STEPS {
         let mut best: Option<(FuncRef, usize, UnrollCostEstimate, i64, usize)> = None;
 
@@ -847,11 +1241,14 @@ pub fn run_loop_unroll_for_policy(
                 let est = cand.estimate;
                 let total_bytes_added =
                     est.bytes_added.saturating_mul(total_deployed_copies as i64);
-                if !payoff_target.pays_scaled(
-                    est.gas_saved_total_x1024,
-                    total_bytes_added,
-                    i128::from(FREQ_SCALE),
-                ) {
+                let always_allowed = cand.hinted_always && !policy.is_min_size();
+                if !always_allowed
+                    && !payoff_target.pays_scaled(
+                        est.gas_saved_total_x1024,
+                        total_bytes_added,
+                        i128::from(FREQ_SCALE),
+                    )
+                {
                     continue;
                 }
                 if est.bytes_added > 0 {
@@ -868,14 +1265,16 @@ pub fn run_loop_unroll_for_policy(
                 let replace = match best {
                     None => true,
                     Some((best_func, best_cand_idx, best_est, best_total_bytes_added, _)) => {
-                        let best_header = candidates_by_func[&best_func][best_cand_idx].header;
+                        let best_cand = &candidates_by_func[&best_func][best_cand_idx];
                         compare_candidate_priority(
+                            cand.hinted_always,
                             est,
                             total_bytes_added,
                             (func_ref.as_u32(), cand.header.0),
+                            best_cand.hinted_always,
                             best_est,
                             best_total_bytes_added,
-                            (best_func.as_u32(), best_header.0),
+                            (best_func.as_u32(), best_cand.header.0),
                         ) == Ordering::Greater
                     }
                 };
@@ -904,10 +1303,16 @@ pub fn run_loop_unroll_for_policy(
         let old_bytes = func_est_bytes[&func_ref];
         let hints = module.ctx.func_hints(func_ref);
         let eff_target = policy.effective_runs_for_hints(hints);
+        let floor_entry = func_dispatch_floor.entry(func_ref).or_insert(0);
+        *floor_entry = floor_entry.saturating_add(chosen.dispatch_floor_deficit);
+        let floor_bytes = *floor_entry;
         let new_bytes = module.func_store.modify(func_ref, |func| {
-            unroll_general(func, &chosen.plan);
+            match &chosen.plan {
+                RunsPlan::General(plan) => unroll_general(func, plan),
+                RunsPlan::Bounded(plan) => unroll_bounded(func, plan),
+            }
             post_unroll_local_cleanup(func);
-            estimate_function_bytes(func, eff_target)
+            estimate_function_bytes(func, eff_target).saturating_add(floor_bytes)
         });
         stats.changed = true;
         stats.unrolled_loops += 1;
