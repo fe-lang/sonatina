@@ -190,6 +190,18 @@ impl EvmBackend {
             .map(|policy| policy.effective_runs_for_hints(module.func_hints(func)))
     }
 
+    pub(crate) fn dense_jump_table_mode_for_func(
+        &self,
+        module: &ModuleCtx,
+        func: super::FuncRef,
+    ) -> super::DenseJumpTableMode {
+        super::DenseJumpTableMode::for_policy(
+            self.switch_lowering_strategy,
+            self.late_cleanup_profile,
+            self.effective_runs_for_func(module, func),
+        )
+    }
+
     pub(crate) fn is_size_recovery(&self) -> bool {
         self.late_cleanup_profile == LateCleanupProfile::Size
             && self.immediate_materialization_mode == ImmediateMaterializationMode::Size

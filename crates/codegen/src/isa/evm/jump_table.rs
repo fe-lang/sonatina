@@ -6,10 +6,15 @@ use sonatina_ir::{
     isa::{Isa, evm::EvmMachine},
 };
 
-use crate::machinst::vcode::{JumpTableFixup, Label, VCode, VCodeFixup, VCodeInst};
+use crate::{
+    machinst::vcode::{JumpTableFixup, Label, VCode, VCodeFixup, VCodeInst},
+    optim::evm_cost::{
+        JUMPDEST_BYTES, JUMPDEST_GAS, STACK_DUP_GAS, STACK_OP_BYTES, apply_growth_margin,
+    },
+};
 
 use super::{
-    is_plain_inst,
+    LateCleanupProfile, RunsTarget, SwitchLoweringStrategy, is_plain_inst,
     late_block_merge::{block_insts, inst_estimated_size, replace_block_insts},
     opcode::OpCode,
     referenced_insn_label_targets,
@@ -23,6 +28,64 @@ const MIN_BOUNDED_DENSE_CASES: usize = 5;
 const MIN_UNBOUNDED_DENSE_CASES: usize = 9;
 /// Maximum number of 2-byte target offsets packed into a single `PUSH32` word.
 pub(crate) const MAX_DENSE_ENTRIES: usize = 16;
+/// Number of reachable outcomes required for the bounded 4-target (`0..=3`) extension.
+pub(crate) const FOUR_TARGET_ENTRIES: usize = 4;
+/// Uncompressed `Abs16` jump-table dispatch cost (`PUSH1 4; SHL; PUSH32; SWAP1;
+/// SHL; PUSH1 240; SHR; JUMP`), excluding destination `JUMPDEST`s.
+pub(crate) const ABS16_DISPATCH_GAS: u64 = 29;
+pub(crate) const ABS16_DISPATCH_BYTES: u64 = 42;
+
+/// Jump-table lowering policy derived once per effective function policy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum DenseJumpTableMode {
+    /// Never lower switches through packed `PUSH32` jump tables.
+    #[default]
+    Disabled,
+    /// Existing dense jump tables: bounded `>= 5` cases or unbounded `>= 9` cases.
+    Standard,
+    /// Existing dense jump tables plus profitable bounded 4-target (`0..=3`,
+    /// `ub == 3`, 4 distinct reachable outcomes) tables priced against `runs`.
+    StandardWithFourTarget(RunsTarget),
+}
+
+impl DenseJumpTableMode {
+    /// Derives jump-table eligibility once per effective function policy.
+    ///
+    /// - Non-`Auto` strategies (`Linear`, `Tree`) and `Finite(0)` (min-size /
+    ///   size recovery) always disable jump tables.
+    /// - `Auto` + `Speed` with an explicit non-min-size [`RunsTarget`] enables
+    ///   standard tables plus bounded 4-target tables priced against `runs`.
+    /// - `Auto` + `Speed` without an explicit cost policy (ordinary O1/O2), or
+    ///   `Auto` with non-min-size runs under another cleanup profile, enables
+    ///   standard (`>= 5` bounded / `>= 9` unbounded) tables only.
+    pub(crate) const fn for_policy(
+        strategy: SwitchLoweringStrategy,
+        profile: LateCleanupProfile,
+        effective_runs: Option<RunsTarget>,
+    ) -> Self {
+        if !matches!(strategy, SwitchLoweringStrategy::Auto) {
+            return Self::Disabled;
+        }
+        match (profile, effective_runs) {
+            (_, Some(runs)) if runs.is_min_size() => Self::Disabled,
+            (LateCleanupProfile::Speed, Some(runs)) => Self::StandardWithFourTarget(runs),
+            (_, Some(_)) => Self::Standard,
+            (LateCleanupProfile::Speed, None) => Self::Standard,
+            (_, None) => Self::Disabled,
+        }
+    }
+
+    pub(crate) const fn is_enabled(self) -> bool {
+        !matches!(self, Self::Disabled)
+    }
+
+    pub(crate) const fn four_target_runs(self) -> Option<RunsTarget> {
+        match self {
+            Self::StandardWithFourTarget(runs) => Some(runs),
+            Self::Disabled | Self::Standard => None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct DenseJumpTable {
@@ -31,8 +94,8 @@ pub(crate) struct DenseJumpTable {
 }
 
 /// Returns `true` when `scrutinee` with `case_count` distinct keys in `0..16`
-/// and `replaced_tests` comparisons meets the profitability threshold for a
-/// packed `PUSH32` jump table.
+/// and `replaced_tests` comparisons meets the standard (`>= 5` bounded / `>= 9`
+/// unbounded) threshold for a packed `PUSH32` jump table.
 pub(crate) fn qualifies_for_dense_jump_table(
     func: &Function,
     scrutinee: ValueId,
@@ -57,9 +120,131 @@ pub(crate) fn qualifies_for_dense_jump_table(
     }
 }
 
+/// Resolves the semantic destination and incoming phi arguments reached by
+/// stepping from `from` to `target`, looking through bare single-jump
+/// trampoline blocks (such as critical-edge or stackify split bridges).
+///
+/// This keeps 4-target outcome distinctness invariant across
+/// `CriticalEdgeSplitter` and `StackifyEdgeSplitter`: splitting parallel edges
+/// to the same destination yields identical `(dest, phi_inputs)` pairs, while
+/// edges targeting a phi-bearing block with differing inputs stay distinct.
+pub(crate) fn resolve_branch_outcome(
+    func: &Function,
+    from: BlockId,
+    target: BlockId,
+) -> (BlockId, SmallVec<[ValueId; 4]>) {
+    let mut pred = from;
+    let mut cur = target;
+    let mut visited: SmallVec<[BlockId; 8]> = SmallVec::new();
+    while visited.len() < 8 && !visited.contains(&cur) {
+        let Some(first) = func.layout.first_inst_of(cur) else {
+            break;
+        };
+        let last = func
+            .layout
+            .last_inst_of(cur)
+            .expect("block with first has last");
+        if first != last {
+            break;
+        }
+        let Some(jump) = func.dfg.cast_jump(first) else {
+            break;
+        };
+        let next = *jump.dest();
+        if next == cur {
+            break;
+        }
+        visited.push(cur);
+        pred = cur;
+        cur = next;
+    }
+
+    let mut phi_inputs = SmallVec::new();
+    for inst in func.layout.iter_inst(cur) {
+        let Some(phi) = func.dfg.cast_phi(inst) else {
+            break;
+        };
+        if let Some(&(val, _)) = phi.args().iter().find(|(_, p)| *p == pred) {
+            phi_inputs.push(val);
+        }
+    }
+    (cur, phi_inputs)
+}
+
+/// Returns whether `block` is a bare single-jump trampoline (no phis and only a
+/// non-self `jump` instruction).
+pub(crate) fn is_bare_jump_trampoline(func: &Function, block: BlockId) -> bool {
+    let Some(first) = func.layout.first_inst_of(block) else {
+        return false;
+    };
+    let last = func
+        .layout
+        .last_inst_of(block)
+        .expect("block with first has last");
+    first == last
+        && func
+            .dfg
+            .cast_jump(first)
+            .is_some_and(|jump| *jump.dest() != block)
+}
+
+/// Conservative profitability check for lowering a direct 4-target (`0..=3`,
+/// `ub == 3`) `br_table` through a packed jump table instead of a linear
+/// equality chain.
+///
+/// Uses a uniform distribution over the 4 reachable lanes (`scale = 4`) as a
+/// documented heuristic, and prices the jump table with the uncompressed
+/// `Abs16` upper estimate (`42 B, 29 gas` plus 4 destination `JUMPDEST`s) so
+/// admission never depends on post-layout `Rel8` compression. Depends only on
+/// the explicit case key order and `runs`, so it is invariant across edge
+/// splitting.
+pub(crate) fn four_target_direct_is_profitable(keys: &[usize], runs: RunsTarget) -> bool {
+    if !(keys.len() == 3 || keys.len() == FOUR_TARGET_ENTRIES) {
+        return false;
+    }
+
+    let mut cum_gas = 0u64;
+    let mut old_gas_x4 = 0u64;
+    let mut old_bytes = 0u64;
+    for (idx, &key) in keys.iter().enumerate() {
+        let (key_gas, key_bytes) = if key == 0 { (2, 1) } else { (3, 2) };
+        let (dup_gas, dup_bytes) = if idx + 1 < keys.len() {
+            (STACK_DUP_GAS, STACK_OP_BYTES)
+        } else {
+            (0, 0)
+        };
+        // EQ (3 gas, 1 B) + conservative PUSH1 target (3 gas, 2 B) + JUMPI (10 gas, 1 B).
+        let case_gas = dup_gas + key_gas + 16;
+        let case_bytes = dup_bytes + key_bytes + 4;
+        cum_gas += case_gas;
+        old_bytes += case_bytes;
+        old_gas_x4 += cum_gas + JUMPDEST_GAS;
+    }
+    // Taken case targets each need a JUMPDEST; conservatively treat default as
+    // zero-cost fallthrough.
+    old_bytes += (keys.len() as u64) * JUMPDEST_BYTES;
+    if keys.len() == 3 {
+        old_gas_x4 += cum_gas;
+    }
+
+    let new_gas_x4 = (FOUR_TARGET_ENTRIES as u64) * (ABS16_DISPATCH_GAS + JUMPDEST_GAS);
+    let new_bytes = ABS16_DISPATCH_BYTES + (FOUR_TARGET_ENTRIES as u64) * JUMPDEST_BYTES;
+
+    let gas_saved_x4 = i128::from(old_gas_x4) - i128::from(new_gas_x4);
+    let bytes_added = apply_growth_margin(new_bytes as i64 - old_bytes as i64);
+    runs.pays_scaled(gas_saved_x4, bytes_added, FOUR_TARGET_ENTRIES as i128)
+}
+
 /// Returns a packed 2-byte jump-table plan when `inst` is a dense `BrTable`
-/// over `0..N` (`N <= 16`).
-pub(crate) fn dense_jump_table(func: &Function, inst: InstId) -> Option<DenseJumpTable> {
+/// over `0..N` (`N <= 16`) admitted under `mode`.
+pub(crate) fn dense_jump_table_for_mode(
+    func: &Function,
+    inst: InstId,
+    mode: DenseJumpTableMode,
+) -> Option<DenseJumpTable> {
+    if !mode.is_enabled() {
+        return None;
+    }
     let BranchKind::BrTable(table) = func.dfg.branch_info(inst)?.branch_kind() else {
         return None;
     };
@@ -69,7 +254,7 @@ pub(crate) fn dense_jump_table(func: &Function, inst: InstId) -> Option<DenseJum
         return None;
     }
     let cases = table.table();
-    if cases.len() < MIN_BOUNDED_DENSE_CASES || cases.len() > MAX_DENSE_ENTRIES {
+    if cases.is_empty() || cases.len() > MAX_DENSE_ENTRIES {
         return None;
     }
 
@@ -92,28 +277,72 @@ pub(crate) fn dense_jump_table(func: &Function, inst: InstId) -> Option<DenseJum
     }
 
     let ub = known_u64_upper_bound(func, scrutinee, 4);
-    let (table_len, needs_bounds_check) = match ub {
-        Some(ub) if ub < MAX_DENSE_ENTRIES as u64 => {
-            let len = (ub as usize + 1).max(max_key + 1);
-            (len, false)
-        }
-        _ => {
-            if cases.len() < MIN_UNBOUNDED_DENSE_CASES {
-                return None;
+    if cases.len() >= MIN_BOUNDED_DENSE_CASES {
+        let (table_len, needs_bounds_check) = match ub {
+            Some(ub) if ub < MAX_DENSE_ENTRIES as u64 => {
+                let len = (ub as usize + 1).max(max_key + 1);
+                (len, false)
             }
-            (max_key + 1, true)
-        }
-    };
+            _ => {
+                if cases.len() < MIN_UNBOUNDED_DENSE_CASES {
+                    return None;
+                }
+                (max_key + 1, true)
+            }
+        };
 
-    let mut targets: SmallVec<[BlockId; MAX_DENSE_ENTRIES]> = SmallVec::with_capacity(table_len);
-    targets.resize(table_len, default);
+        let mut targets: SmallVec<[BlockId; MAX_DENSE_ENTRIES]> =
+            SmallVec::with_capacity(table_len);
+        targets.resize(table_len, default);
+        for (key, dest) in entries {
+            targets[key] = dest;
+        }
+
+        return Some(DenseJumpTable {
+            targets,
+            needs_bounds_check,
+        });
+    }
+
+    // Bounded 4-target extension: proven `ub == 3` (no runtime guard), 3 unique
+    // in-range keys + default covering the 4th lane OR all 4 explicit keys
+    // `0..=3`, exactly 4 distinct reachable semantic outcomes, and profitable
+    // under the conservative Abs16 cost model.
+    let runs = mode.four_target_runs()?;
+    if ub != Some((FOUR_TARGET_ENTRIES - 1) as u64)
+        || max_key >= FOUR_TARGET_ENTRIES
+        || !(cases.len() == 3 || cases.len() == FOUR_TARGET_ENTRIES)
+    {
+        return None;
+    }
+
+    let mut targets: SmallVec<[BlockId; MAX_DENSE_ENTRIES]> =
+        SmallVec::with_capacity(FOUR_TARGET_ENTRIES);
+    targets.resize(FOUR_TARGET_ENTRIES, default);
+    let mut keys: SmallVec<[usize; FOUR_TARGET_ENTRIES]> = SmallVec::with_capacity(entries.len());
     for (key, dest) in entries {
         targets[key] = dest;
+        keys.push(key);
+    }
+
+    let from = func.layout.inst_block(inst);
+    let mut outcomes: SmallVec<[(BlockId, SmallVec<[ValueId; 4]>); FOUR_TARGET_ENTRIES]> =
+        SmallVec::with_capacity(FOUR_TARGET_ENTRIES);
+    for &dest in &targets {
+        let outcome = resolve_branch_outcome(func, from, dest);
+        if outcomes.contains(&outcome) {
+            return None;
+        }
+        outcomes.push(outcome);
+    }
+
+    if !four_target_direct_is_profitable(&keys, runs) {
+        return None;
     }
 
     Some(DenseJumpTable {
         targets,
-        needs_bounds_check,
+        needs_bounds_check: false,
     })
 }
 
@@ -445,7 +674,8 @@ mod tests {
             let br_dup = func.layout.last_inst_of(arms[0]).unwrap();
             let br_unbounded8 = func.layout.last_inst_of(arms[1]).unwrap();
             let br_unbounded9 = func.layout.last_inst_of(arms[2]).unwrap();
-            let jt = dense_jump_table(func, br_bounded).expect("bounded 5-case qualifies");
+            let jt = dense_jump_table_for_mode(func, br_bounded, DenseJumpTableMode::Standard)
+                .expect("bounded 5-case qualifies");
             assert!(!jt.needs_bounds_check);
             assert_eq!(jt.targets.len(), 8);
             assert_eq!(jt.targets[0], arms[0]);
@@ -453,10 +683,16 @@ mod tests {
             assert_eq!(jt.targets[6], default);
             assert_eq!(jt.targets[7], default);
 
-            assert!(dense_jump_table(func, br_dup).is_none());
-            assert!(dense_jump_table(func, br_unbounded8).is_none());
+            assert!(
+                dense_jump_table_for_mode(func, br_dup, DenseJumpTableMode::Standard).is_none()
+            );
+            assert!(
+                dense_jump_table_for_mode(func, br_unbounded8, DenseJumpTableMode::Standard)
+                    .is_none()
+            );
 
-            let jt9 = dense_jump_table(func, br_unbounded9).expect("unbounded 9-case qualifies");
+            let jt9 = dense_jump_table_for_mode(func, br_unbounded9, DenseJumpTableMode::Standard)
+                .expect("unbounded 9-case qualifies");
             assert!(jt9.needs_bounds_check);
             assert_eq!(jt9.targets.len(), 9);
         });
@@ -543,6 +779,444 @@ mod tests {
         assert!(!compress_rel8_jump_tables(&mut far, &block_order));
         assert!(matches!(
             far.fixups.get(pt),
+            Some((_, VCodeFixup::JumpTable(JumpTableFixup::Abs16(_))))
+        ));
+    }
+
+    #[test]
+    fn dense_jump_table_mode_policy_matrix() {
+        assert_eq!(
+            DenseJumpTableMode::for_policy(
+                SwitchLoweringStrategy::Auto,
+                LateCleanupProfile::Speed,
+                Some(RunsTarget::Finite(1_000_000)),
+            ),
+            DenseJumpTableMode::StandardWithFourTarget(RunsTarget::Finite(1_000_000))
+        );
+        assert_eq!(
+            DenseJumpTableMode::for_policy(
+                SwitchLoweringStrategy::Auto,
+                LateCleanupProfile::Speed,
+                Some(RunsTarget::MaxRuntime),
+            ),
+            DenseJumpTableMode::StandardWithFourTarget(RunsTarget::MaxRuntime)
+        );
+        assert_eq!(
+            DenseJumpTableMode::for_policy(
+                SwitchLoweringStrategy::Auto,
+                LateCleanupProfile::Speed,
+                None,
+            ),
+            DenseJumpTableMode::Standard
+        );
+        assert_eq!(
+            DenseJumpTableMode::for_policy(
+                SwitchLoweringStrategy::Auto,
+                LateCleanupProfile::Speed,
+                Some(RunsTarget::Finite(0)),
+            ),
+            DenseJumpTableMode::Disabled
+        );
+        assert_eq!(
+            DenseJumpTableMode::for_policy(
+                SwitchLoweringStrategy::Auto,
+                LateCleanupProfile::Size,
+                None,
+            ),
+            DenseJumpTableMode::Disabled
+        );
+        assert_eq!(
+            DenseJumpTableMode::for_policy(
+                SwitchLoweringStrategy::Auto,
+                LateCleanupProfile::Size,
+                Some(RunsTarget::Finite(0)),
+            ),
+            DenseJumpTableMode::Disabled
+        );
+        assert_eq!(
+            DenseJumpTableMode::for_policy(
+                SwitchLoweringStrategy::Auto,
+                LateCleanupProfile::Size,
+                Some(RunsTarget::MaxRuntime),
+            ),
+            DenseJumpTableMode::Standard
+        );
+        assert_eq!(
+            DenseJumpTableMode::for_policy(
+                SwitchLoweringStrategy::Linear,
+                LateCleanupProfile::Speed,
+                Some(RunsTarget::MaxRuntime),
+            ),
+            DenseJumpTableMode::Disabled
+        );
+        assert_eq!(
+            DenseJumpTableMode::for_policy(
+                SwitchLoweringStrategy::Tree,
+                LateCleanupProfile::Speed,
+                Some(RunsTarget::MaxRuntime),
+            ),
+            DenseJumpTableMode::Disabled
+        );
+    }
+
+    #[test]
+    fn dense_jump_table_four_target_admission_and_edge_split_invariance() {
+        use sonatina_ir::{
+            ControlFlowGraph,
+            inst::control_flow::{Jump, Phi},
+        };
+
+        use crate::stackalloc::StackifyEdgeSplitter;
+
+        let mb = machine_builder();
+        let f = mb
+            .declare_function(Signature::new(
+                "four_jt",
+                Linkage::Public,
+                &[Type::I256],
+                &[Type::I256],
+            ))
+            .unwrap();
+        let mut fb = mb.func_builder::<InstInserter>(f);
+        let is = EvmMachine::new(osaka_triple()).inst_set();
+        let arg = fb.args()[0];
+
+        let b_3key_def3 = fb.append_block();
+        let b_3key_def0 = fb.append_block();
+        let b_3key_def2 = fb.append_block();
+        let b_4key = fb.append_block();
+        let b_ub4 = fb.append_block();
+        let b_unbounded = fb.append_block();
+        let b_dup_target = fb.append_block();
+        let b_dup_key = fb.append_block();
+        let b_high_key = fb.append_block();
+        let b_phi_diff = fb.append_block();
+        let b_phi_dup = fb.append_block();
+
+        let leaves: Vec<_> = (0..5).map(|_| fb.append_block()).collect();
+        let join_diff = fb.append_block();
+        let join_dup = fb.append_block();
+        let tramps_diff: Vec<_> = (0..4).map(|_| fb.append_block()).collect();
+        let tramps_dup: Vec<_> = (0..4).map(|_| fb.append_block()).collect();
+
+        // Helper constants in entry block.
+        fb.switch_to_block(b_3key_def3);
+        let c3 = fb.make_imm_value(Immediate::from(3u32));
+        let c5 = fb.make_imm_value(Immediate::from(5u32));
+        let idx3 = fb.insert_inst(And::new(is, arg, c3), Type::I256);
+        let idx4 = fb.insert_inst(EvmUmod::new(is, arg, c5), Type::I256);
+        let k0 = fb.make_imm_value(Immediate::from(0u32));
+        let k1 = fb.make_imm_value(Immediate::from(1u32));
+        let k2 = fb.make_imm_value(Immediate::from(2u32));
+        let k3 = fb.make_imm_value(Immediate::from(3u32));
+        let k4 = fb.make_imm_value(Immediate::from(4u32));
+        let k_neg = fb.make_imm_value(Immediate::from_i256(
+            sonatina_ir::I256::from_u256(U256::MAX),
+            Type::I256,
+        ));
+        fb.insert_inst_no_result(BrTable::new(
+            is,
+            idx3,
+            Some(leaves[3]),
+            vec![(k0, leaves[0]), (k1, leaves[1]), (k2, leaves[2])],
+        ));
+
+        // Non-3 default lane: default = lane 0.
+        fb.switch_to_block(b_3key_def0);
+        fb.insert_inst_no_result(BrTable::new(
+            is,
+            idx3,
+            Some(leaves[0]),
+            vec![(k1, leaves[1]), (k2, leaves[2]), (k3, leaves[3])],
+        ));
+
+        // Non-3 default lane: default = lane 2.
+        fb.switch_to_block(b_3key_def2);
+        fb.insert_inst_no_result(BrTable::new(
+            is,
+            idx3,
+            Some(leaves[2]),
+            vec![(k0, leaves[0]), (k1, leaves[1]), (k3, leaves[3])],
+        ));
+
+        // All 4 explicit keys `0..=3` with unreachable default `leaves[4]`.
+        fb.switch_to_block(b_4key);
+        fb.insert_inst_no_result(BrTable::new(
+            is,
+            idx3,
+            Some(leaves[4]),
+            vec![
+                (k0, leaves[0]),
+                (k1, leaves[1]),
+                (k2, leaves[2]),
+                (k3, leaves[3]),
+            ],
+        ));
+
+        // Negatives: ub == 4, unbounded, duplicate target, duplicate key, high/signed key.
+        fb.switch_to_block(b_ub4);
+        fb.insert_inst_no_result(BrTable::new(
+            is,
+            idx4,
+            Some(leaves[3]),
+            vec![(k0, leaves[0]), (k1, leaves[1]), (k2, leaves[2])],
+        ));
+
+        fb.switch_to_block(b_unbounded);
+        fb.insert_inst_no_result(BrTable::new(
+            is,
+            arg,
+            Some(leaves[3]),
+            vec![(k0, leaves[0]), (k1, leaves[1]), (k2, leaves[2])],
+        ));
+
+        fb.switch_to_block(b_dup_target);
+        fb.insert_inst_no_result(BrTable::new(
+            is,
+            idx3,
+            Some(leaves[0]),
+            vec![(k0, leaves[0]), (k1, leaves[1]), (k2, leaves[2])],
+        ));
+
+        fb.switch_to_block(b_dup_key);
+        fb.insert_inst_no_result(BrTable::new(
+            is,
+            idx3,
+            Some(leaves[3]),
+            vec![(k0, leaves[0]), (k0, leaves[1]), (k2, leaves[2])],
+        ));
+
+        fb.switch_to_block(b_high_key);
+        fb.insert_inst_no_result(BrTable::new(
+            is,
+            idx3,
+            Some(leaves[3]),
+            vec![(k0, leaves[0]), (k1, leaves[1]), (k_neg, leaves[2])],
+        ));
+
+        // Duplicate destination `join_diff` with 4 distinct phi inputs via trampolines.
+        fb.switch_to_block(b_phi_diff);
+        fb.insert_inst_no_result(BrTable::new(
+            is,
+            idx3,
+            Some(tramps_diff[3]),
+            vec![
+                (k0, tramps_diff[0]),
+                (k1, tramps_diff[1]),
+                (k2, tramps_diff[2]),
+            ],
+        ));
+        for &t in &tramps_diff {
+            fb.switch_to_block(t);
+            fb.insert_inst_no_result(Jump::new(is, join_diff));
+        }
+        fb.switch_to_block(join_diff);
+        let p_diff = fb.insert_inst(
+            Phi::new(
+                is,
+                smallvec![
+                    (k0, tramps_diff[0]),
+                    (k1, tramps_diff[1]),
+                    (k2, tramps_diff[2]),
+                    (k4, tramps_diff[3]),
+                ],
+            ),
+            Type::I256,
+        );
+        fb.insert_inst_no_result(Return::new_single(is, p_diff));
+
+        // Duplicate destination `join_dup` where two trampolines pass identical phi input `k0`.
+        fb.switch_to_block(b_phi_dup);
+        fb.insert_inst_no_result(BrTable::new(
+            is,
+            idx3,
+            Some(tramps_dup[3]),
+            vec![
+                (k0, tramps_dup[0]),
+                (k1, tramps_dup[1]),
+                (k2, tramps_dup[2]),
+            ],
+        ));
+        for &t in &tramps_dup {
+            fb.switch_to_block(t);
+            fb.insert_inst_no_result(Jump::new(is, join_dup));
+        }
+        fb.switch_to_block(join_dup);
+        let p_dup = fb.insert_inst(
+            Phi::new(
+                is,
+                smallvec![
+                    (k0, tramps_dup[0]),
+                    (k1, tramps_dup[1]),
+                    (k2, tramps_dup[2]),
+                    (k0, tramps_dup[3]),
+                ],
+            ),
+            Type::I256,
+        );
+        fb.insert_inst_no_result(Return::new_single(is, p_dup));
+
+        for (i, &leaf) in leaves.iter().enumerate() {
+            fb.switch_to_block(leaf);
+            let v = fb.make_imm_value(Immediate::from(i as u32));
+            fb.insert_inst_no_result(Return::new_single(is, v));
+        }
+        fb.seal_all();
+        fb.finish();
+
+        let module = mb.build();
+        let high = DenseJumpTableMode::StandardWithFourTarget(RunsTarget::Finite(1_000_000));
+        let max_rt = DenseJumpTableMode::StandardWithFourTarget(RunsTarget::MaxRuntime);
+        let low = DenseJumpTableMode::StandardWithFourTarget(RunsTarget::Finite(50));
+
+        module.func_store.modify(f, |func| {
+            let term = |b| func.layout.last_inst_of(b).unwrap();
+
+            // Positive cases at high runs and MaxRuntime.
+            for mode in [high, max_rt] {
+                let jt_def3 = dense_jump_table_for_mode(func, term(b_3key_def3), mode)
+                    .expect("3-key + default=3 qualifies");
+                assert!(!jt_def3.needs_bounds_check);
+                assert_eq!(jt_def3.targets.as_slice(), &leaves[0..4]);
+
+                let jt_def0 = dense_jump_table_for_mode(func, term(b_3key_def0), mode)
+                    .expect("3-key + default=0 qualifies");
+                assert!(!jt_def0.needs_bounds_check);
+                assert_eq!(jt_def0.targets.as_slice(), &leaves[0..4]);
+
+                let jt_def2 = dense_jump_table_for_mode(func, term(b_3key_def2), mode)
+                    .expect("3-key + default=2 qualifies");
+                assert!(!jt_def2.needs_bounds_check);
+                assert_eq!(jt_def2.targets.as_slice(), &leaves[0..4]);
+
+                let jt_4key = dense_jump_table_for_mode(func, term(b_4key), mode)
+                    .expect("4 explicit keys qualify");
+                assert!(!jt_4key.needs_bounds_check);
+                assert_eq!(jt_4key.targets.as_slice(), &leaves[0..4]);
+
+                let jt_phi = dense_jump_table_for_mode(func, term(b_phi_diff), mode)
+                    .expect("4 distinct phi outcomes qualify");
+                assert!(!jt_phi.needs_bounds_check);
+                assert_eq!(jt_phi.targets.as_slice(), tramps_diff.as_slice());
+            }
+
+            // Standard, Disabled, and low-runs reject 4-target tables.
+            for mode in [
+                DenseJumpTableMode::Disabled,
+                DenseJumpTableMode::Standard,
+                low,
+            ] {
+                assert!(dense_jump_table_for_mode(func, term(b_3key_def3), mode).is_none());
+                assert!(dense_jump_table_for_mode(func, term(b_4key), mode).is_none());
+            }
+
+            // Structural negatives rejected even at MaxRuntime.
+            for b in [
+                b_ub4,
+                b_unbounded,
+                b_dup_target,
+                b_dup_key,
+                b_high_key,
+                b_phi_dup,
+            ] {
+                assert!(
+                    dense_jump_table_for_mode(func, term(b), max_rt).is_none(),
+                    "block {b:?} must not qualify as a 4-target jump table"
+                );
+            }
+
+            // Edge-split invariance: after StackifyEdgeSplitter splits duplicate edges on
+            // `b_dup_target`, it must STILL be rejected (not promoted into a jump table).
+            let mut cfg = ControlFlowGraph::new();
+            cfg.compute(func);
+            StackifyEdgeSplitter::run_with_jump_tables(func, &mut cfg, high);
+            let dup_term = func.layout.last_inst_of(b_dup_target).unwrap();
+            let def3_term = func.layout.last_inst_of(b_3key_def3).unwrap();
+            let phi_term = func.layout.last_inst_of(b_phi_diff).unwrap();
+            assert!(
+                dense_jump_table_for_mode(func, dup_term, high).is_none(),
+                "duplicate target must stay rejected after edge splitting"
+            );
+            assert!(
+                dense_jump_table_for_mode(func, def3_term, high).is_some(),
+                "valid 4-target switch must stay eligible after edge splitting"
+            );
+            assert!(
+                dense_jump_table_for_mode(func, phi_term, high).is_some(),
+                "distinct phi outcomes must stay eligible after edge splitting"
+            );
+        });
+    }
+
+    #[test]
+    fn compress_rel8_exact_255_256_and_backward_boundaries() {
+        let build_case =
+            |padding_bytes: usize, backward: bool| -> (VCode<OpCode>, VCodeInst, Vec<BlockId>) {
+                let mut vcode = VCode::<OpCode>::default();
+                let entry = BlockId(0);
+                let arm0 = BlockId(1);
+                let arm1 = BlockId(2);
+                let back = BlockId(3);
+                if backward {
+                    vcode.add_inst_to_block(OpCode::JUMPDEST, None, back);
+                    vcode.add_inst_to_block(OpCode::STOP, None, back);
+                }
+                let p4 = vcode.add_inst_to_block(OpCode::PUSH1, None, entry);
+                vcode.inst_imm_bytes.insert((p4, smallvec![4]));
+                vcode.add_inst_to_block(OpCode::SHL, None, entry);
+                let pt = vcode.add_inst_to_block(OpCode::PUSH32, None, entry);
+                vcode.inst_imm_bytes.insert((pt, smallvec![0u8; 32]));
+                let l0 = vcode
+                    .labels
+                    .push(Label::Block(if backward { back } else { arm0 }));
+                let l1 = vcode.labels.push(Label::Block(arm1));
+                vcode.fixups.insert((
+                    pt,
+                    VCodeFixup::JumpTable(JumpTableFixup::Abs16(smallvec![l0, l1])),
+                ));
+                vcode.add_inst_to_block(OpCode::SWAP1, None, entry);
+                vcode.add_inst_to_block(OpCode::SHL, None, entry);
+                let p240 = vcode.add_inst_to_block(OpCode::PUSH1, None, entry);
+                vcode.inst_imm_bytes.insert((p240, smallvec![240]));
+                vcode.add_inst_to_block(OpCode::SHR, None, entry);
+                vcode.add_inst_to_block(OpCode::JUMP, None, entry);
+
+                vcode.add_inst_to_block(OpCode::JUMPDEST, None, arm0);
+                for _ in 0..padding_bytes {
+                    vcode.add_inst_to_block(OpCode::STOP, None, arm0);
+                }
+                vcode.add_inst_to_block(OpCode::JUMPDEST, None, arm1);
+                vcode.add_inst_to_block(OpCode::STOP, None, arm1);
+
+                let order = if backward {
+                    vec![back, entry, arm0, arm1]
+                } else {
+                    vec![entry, arm0, arm1]
+                };
+                (vcode, pt, order)
+            };
+
+        // 3 (PC+ADD+JUMP) + (1 JUMPDEST + 251 STOP) = 255 -> compresses to Rel8.
+        let (mut at_255, pt255, order255) = build_case(251, false);
+        assert!(compress_rel8_jump_tables(&mut at_255, &order255));
+        assert!(matches!(
+            at_255.fixups.get(pt255),
+            Some((_, VCodeFixup::JumpTable(JumpTableFixup::Rel8 { .. })))
+        ));
+
+        // 3 + (1 + 252) = 256 -> stays Abs16.
+        let (mut at_256, pt256, order256) = build_case(252, false);
+        assert!(!compress_rel8_jump_tables(&mut at_256, &order256));
+        assert!(matches!(
+            at_256.fixups.get(pt256),
+            Some((_, VCodeFixup::JumpTable(JumpTableFixup::Abs16(_))))
+        ));
+
+        // Backward target -> stays Abs16.
+        let (mut back_vc, pt_back, order_back) = build_case(1, true);
+        assert!(!compress_rel8_jump_tables(&mut back_vc, &order_back));
+        assert!(matches!(
+            back_vc.fixups.get(pt_back),
             Some((_, VCodeFixup::JumpTable(JumpTableFixup::Abs16(_))))
         ));
     }

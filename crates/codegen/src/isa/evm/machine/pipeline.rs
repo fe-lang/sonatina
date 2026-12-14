@@ -13,7 +13,8 @@ use crate::{
 
 use super::{
     super::{
-        EvmCostPolicy, ImmediateMaterializationMode, LateCleanupProfile, SwitchLoweringStrategy,
+        DenseJumpTableMode, EvmCostPolicy, ImmediateMaterializationMode, LateCleanupProfile,
+        SwitchLoweringStrategy,
     },
     branch::canonicalize_machine_branch_conditions,
     copy::coalesce_machine_copies,
@@ -96,14 +97,19 @@ pub(crate) fn run_machine_opt_pipeline_with_policy(
                 kind,
                 |func, function| {
                     let eff_runs = policy.effective_runs_for_hints(module.ctx.func_hints(func));
-                    let use_jump_tables = !eff_runs.is_min_size();
-                    if use_jump_tables {
-                        SwitchFormation::new().run_evm_dense(function);
+                    let jump_table_mode =
+                        DenseJumpTableMode::for_policy(switch_strategy, profile, Some(eff_runs));
+                    if jump_table_mode.is_enabled() {
+                        SwitchFormation::new().run_evm_dense_with_mode(
+                            function,
+                            jump_table_mode,
+                            reach_depth,
+                        );
                     }
                     lower_switches_for_runs(
                         function,
                         reach_depth,
-                        use_jump_tables,
+                        jump_table_mode,
                         imm_mode,
                         Some(eff_runs),
                     );
@@ -113,14 +119,17 @@ pub(crate) fn run_machine_opt_pipeline_with_policy(
         (SwitchLoweringStrategy::Auto, Some(_)) | (SwitchLoweringStrategy::Linear, _) => {}
         (SwitchLoweringStrategy::Auto, None) if profile != LateCleanupProfile::Speed => {}
         (SwitchLoweringStrategy::Auto, None) | (SwitchLoweringStrategy::Tree, _) => {
-            let use_jump_tables = switch_strategy == SwitchLoweringStrategy::Auto
-                && profile == LateCleanupProfile::Speed;
+            let jump_table_mode = DenseJumpTableMode::for_policy(switch_strategy, profile, None);
             let kind = (MachinePassKind::LowerSwitches, StepKind::LowerSwitches);
             StepRecorder::run_pass(recorder.as_deref_mut(), module, funcs, kind, |function| {
-                if use_jump_tables {
-                    SwitchFormation::new().run_evm_dense(function);
+                if jump_table_mode.is_enabled() {
+                    SwitchFormation::new().run_evm_dense_with_mode(
+                        function,
+                        jump_table_mode,
+                        reach_depth,
+                    );
                 }
-                lower_switches(function, reach_depth, use_jump_tables, imm_mode);
+                lower_switches(function, reach_depth, jump_table_mode, imm_mode);
             });
         }
     }

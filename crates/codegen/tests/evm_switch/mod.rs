@@ -4,9 +4,10 @@ use revm::primitives::{AccountInfo, Address, Bytes, Env, TransactTo, U256 as Evm
 use sonatina_codegen::{
     compile::{EvmCompile, OptLevel},
     isa::evm::{
-        EvmBackend, ImmediateMaterializationMode, LateCleanupProfile, SwitchLoweringStrategy,
+        EvmBackend, EvmCostPolicy, ImmediateMaterializationMode, LateCleanupProfile, RunsTarget,
+        SwitchLoweringStrategy,
     },
-    object::{CompileOptions, compile_all_objects},
+    object::{CompileOptions, ObjectArtifact, compile_all_objects},
     stackalloc::StackifySearchProfile,
 };
 use sonatina_ir::{U256, isa::evm::Evm};
@@ -671,5 +672,758 @@ fn switch_lowering_dense_jump_tables_revm() {
             &U256::from(k).to_big_endian(),
             U256::from((k & 7) * 11 + 3),
         );
+    }
+}
+
+fn has_rel8_jump_table(bytes: &[u8]) -> bool {
+    bytes.windows(4).any(|w| w == [0x1a, 0x58, 0x01, 0x56])
+}
+
+fn has_abs16_jump_table(bytes: &[u8]) -> bool {
+    bytes.windows(4).any(|w| w == [0x1b, 0x60, 0xf0, 0x1c])
+}
+
+fn has_any_jump_table(bytes: &[u8]) -> bool {
+    has_rel8_jump_table(bytes) || has_abs16_jump_table(bytes)
+}
+
+fn compile_switch_with_policy(
+    source: &str,
+    strategy: SwitchLoweringStrategy,
+    level: OptLevel,
+    policy: Option<EvmCostPolicy>,
+    record_lowering: bool,
+    emit_geas: bool,
+) -> (Vec<u8>, Vec<ObjectArtifact>) {
+    let mut compiler = EvmCompile::new(parse_sona(source).module)
+        .with_opt_level(level)
+        .with_cost_policy(policy);
+    let module = compiler.optimize();
+    let (profile, imm_mode) = match (level, policy) {
+        (OptLevel::O0, _) => (LateCleanupProfile::Off, ImmediateMaterializationMode::Gas),
+        (_, Some(p)) => (
+            if p.is_min_size() {
+                LateCleanupProfile::Size
+            } else {
+                LateCleanupProfile::Speed
+            },
+            match p.target_runs {
+                RunsTarget::Finite(0..=50) => ImmediateMaterializationMode::Size,
+                RunsTarget::Finite(51..=1_000) => ImmediateMaterializationMode::Balanced,
+                RunsTarget::Finite(_) | RunsTarget::MaxRuntime => ImmediateMaterializationMode::Gas,
+            },
+        ),
+        (OptLevel::O1 | OptLevel::O2, None) => (
+            LateCleanupProfile::Speed,
+            ImmediateMaterializationMode::Balanced,
+        ),
+        (OptLevel::Os, None) => (LateCleanupProfile::Size, ImmediateMaterializationMode::Size),
+    };
+    let search = match level {
+        OptLevel::O0 => StackifySearchProfile::Fast,
+        OptLevel::O1 => StackifySearchProfile::GreedyWide,
+        OptLevel::O2 | OptLevel::Os => StackifySearchProfile::Exact,
+    };
+    let mut backend = EvmBackend::new(Evm::new(module.ctx.triple))
+        .with_late_cleanup_profile(profile)
+        .with_stackify_search_profile(search)
+        .with_immediate_materialization_mode(imm_mode)
+        .with_switch_lowering_strategy(strategy)
+        .with_lowering_record(record_lowering);
+    if let Some(p) = policy {
+        backend = backend.with_cost_policy(p);
+    }
+    let opts = CompileOptions {
+        emit_geas,
+        ..CompileOptions::default()
+    };
+    let artifacts = compile_all_objects(module, &backend, &opts).expect("switch should compile");
+    let runtime = artifacts[0]
+        .sections
+        .iter()
+        .find(|(name, _)| name.0 == "runtime")
+        .unwrap()
+        .1
+        .bytes
+        .clone();
+    (runtime, artifacts)
+}
+
+#[test]
+fn switch_lowering_four_target_decision_tree_revm() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+
+func public %entry() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = and v0 3.i256;
+    v2.i1 = lt v1 3.i256;
+    br v2 block1 block6;
+
+block1:
+    v3.i1 = lt v1 2.i256;
+    br v3 block2 block5;
+
+block2:
+    v4.i1 = is_zero v1;
+    br v4 block3 block4;
+
+block3:
+    mstore 0.i256 17.i256 i256;
+    evm_return 0.i256 32.i256;
+
+block4:
+    mstore 0.i256 18.i256 i256;
+    evm_return 0.i256 32.i256;
+
+block5:
+    mstore 0.i256 19.i256 i256;
+    evm_return 0.i256 32.i256;
+
+block6:
+    mstore 0.i256 20.i256 i256;
+    evm_return 0.i256 32.i256;
+}
+
+object @Contract {
+    section runtime {
+        entry %entry;
+    }
+}
+"#;
+
+    let inputs = [
+        U256::from(0),
+        U256::from(1),
+        U256::from(2),
+        U256::from(3),
+        U256::from(4),
+        U256::from(7),
+        U256::MAX,
+    ];
+    let check_all = |bytes: &[u8]| -> Vec<u64> {
+        let mut harness = EvmHarness::from_runtime(bytes);
+        inputs
+            .iter()
+            .map(|&input| {
+                let expected = U256::from(17 + (input & U256::from(3)).low_u64());
+                check_call(&mut harness, &input.to_big_endian(), expected)
+            })
+            .collect()
+    };
+
+    // High runs (1M), MaxRuntime, and uncapped MaxRuntime all lower to Rel8 jump table.
+    let (linear_bytes, _) = compile_switch_with_policy(
+        source,
+        SwitchLoweringStrategy::Linear,
+        OptLevel::O2,
+        Some(EvmCostPolicy::for_runs(1_000_000)),
+        false,
+        false,
+    );
+    assert!(!has_any_jump_table(&linear_bytes));
+    let linear_gas = check_all(&linear_bytes);
+
+    for (label, policy) in [
+        ("runs_1m", EvmCostPolicy::for_runs(1_000_000)),
+        ("max_runtime", EvmCostPolicy::max_runtime()),
+        (
+            "max_uncapped",
+            EvmCostPolicy::max_runtime().with_max_runtime_bytes(None),
+        ),
+    ] {
+        let (bytes, _) = compile_switch_with_policy(
+            source,
+            SwitchLoweringStrategy::Auto,
+            OptLevel::O2,
+            Some(policy),
+            false,
+            false,
+        );
+        assert!(
+            has_rel8_jump_table(&bytes),
+            "{label}: bounded 4-target tree should lower to Rel8 jump table"
+        );
+        let jt_gas = check_all(&bytes);
+        let linear_sum: u64 = linear_gas[..4].iter().sum();
+        let jt_sum: u64 = jt_gas[..4].iter().sum();
+        assert!(
+            jt_sum < linear_sum,
+            "{label}: jump table gas ({jt_sum}) should beat linear tree ({linear_sum})"
+        );
+
+        // Record-on/off determinism and geas byte-exactness + round trip.
+        let (recorded_bytes, _) = compile_switch_with_policy(
+            source,
+            SwitchLoweringStrategy::Auto,
+            OptLevel::O2,
+            Some(policy),
+            true,
+            false,
+        );
+        assert_eq!(bytes, recorded_bytes, "{label}: record-on/off determinism");
+
+        let (geas_bytes, geas_arts) = compile_switch_with_policy(
+            source,
+            SwitchLoweringStrategy::Auto,
+            OptLevel::O2,
+            Some(policy),
+            false,
+            true,
+        );
+        assert_eq!(
+            bytes, geas_bytes,
+            "{label}: geas emission must not alter bytes"
+        );
+        assert!(geas_arts[0].sections[0].geas.is_some());
+        super::evm_geas::check_artifacts(label, &geas_arts);
+    }
+
+    // Policy negatives: Os, min-size (Finite(0)), low runs (50), default O2 (no policy).
+    for (label, level, policy) in [
+        ("Os", OptLevel::Os, None),
+        ("min_size", OptLevel::O2, Some(EvmCostPolicy::min_size())),
+        ("low_runs", OptLevel::O2, Some(EvmCostPolicy::for_runs(50))),
+        ("default_o2", OptLevel::O2, None),
+    ] {
+        let (bytes, _) = compile_switch_with_policy(
+            source,
+            SwitchLoweringStrategy::Auto,
+            level,
+            policy,
+            false,
+            false,
+        );
+        assert!(
+            !has_any_jump_table(&bytes),
+            "{label}: must NOT emit 4-target jump table"
+        );
+        check_all(&bytes);
+    }
+
+    // Cold helper under MaxRuntime gets scaled down to low effective runs -> stays tree.
+    let cold_source = source.replace("func public %entry()", "func cold public %entry()");
+    let (cold_bytes, _) = compile_switch_with_policy(
+        &cold_source,
+        SwitchLoweringStrategy::Auto,
+        OptLevel::O2,
+        Some(EvmCostPolicy::max_runtime()),
+        false,
+        false,
+    );
+    assert!(
+        !has_any_jump_table(&cold_bytes),
+        "cold function must NOT emit 4-target jump table even under MaxRuntime"
+    );
+    check_all(&cold_bytes);
+}
+
+#[test]
+fn switch_lowering_four_target_direct_br_table_and_negatives_revm() {
+    let high = Some(EvmCostPolicy::for_runs(1_000_000));
+    let max_rt = Some(EvmCostPolicy::max_runtime());
+
+    // 1) Direct IR 3-key + default on non-3 default lanes (lane 0 and lane 2), and
+    //    direct IR with all 4 explicit keys `0..=3`.
+    let direct_cases = [
+        (
+            "def_lane0",
+            "br_table v1 block1 (1.i256 block2) (2.i256 block3) (3.i256 block4);",
+        ),
+        (
+            "def_lane2",
+            "br_table v1 block3 (0.i256 block1) (1.i256 block2) (3.i256 block4);",
+        ),
+        (
+            "all_4_keys",
+            "br_table v1 block5 (0.i256 block1) (1.i256 block2) (2.i256 block3) (3.i256 block4);",
+        ),
+    ];
+
+    for (name, term) in direct_cases {
+        let src = format!(
+            r#"
+target = "evm-ethereum-osaka"
+
+func public %entry() {{
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = and v0 3.i256;
+    {term}
+block1:
+    mstore 0.i256 101.i256 i256;
+    evm_return 0.i256 32.i256;
+block2:
+    mstore 0.i256 102.i256 i256;
+    evm_return 0.i256 32.i256;
+block3:
+    mstore 0.i256 103.i256 i256;
+    evm_return 0.i256 32.i256;
+block4:
+    mstore 0.i256 104.i256 i256;
+    evm_return 0.i256 32.i256;
+block5:
+    mstore 0.i256 999.i256 i256;
+    evm_return 0.i256 32.i256;
+}}
+
+object @Contract {{
+    section runtime {{
+        entry %entry;
+    }}
+}}
+"#
+        );
+        for policy in [high, max_rt] {
+            let (bytes, _) = compile_switch_with_policy(
+                &src,
+                SwitchLoweringStrategy::Auto,
+                OptLevel::O2,
+                policy,
+                false,
+                false,
+            );
+            assert!(
+                has_rel8_jump_table(&bytes),
+                "{name}: direct 4-target br_table should emit Rel8 jump table"
+            );
+            let mut harness = EvmHarness::from_runtime(&bytes);
+            for input in [0u64, 1, 2, 3, 4, 7] {
+                check_call(
+                    &mut harness,
+                    &U256::from(input).to_big_endian(),
+                    U256::from(101 + (input & 3)),
+                );
+            }
+            check_call(&mut harness, &U256::MAX.to_big_endian(), U256::from(104));
+        }
+
+        // Low runs and Linear mode stay non-table.
+        let (low_bytes, _) = compile_switch_with_policy(
+            &src,
+            SwitchLoweringStrategy::Auto,
+            OptLevel::O2,
+            Some(EvmCostPolicy::for_runs(50)),
+            false,
+            false,
+        );
+        assert!(
+            !has_any_jump_table(&low_bytes),
+            "{name}: low runs stays linear"
+        );
+    }
+
+    // 2) Duplicate destination with 4 differing phi inputs forms a 4-target jump table
+    //    and executes cleanly in REVM.
+    let phi_diff_src = r#"
+target = "evm-ethereum-osaka"
+
+func public %entry() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = and v0 3.i256;
+    v2.i1 = lt v1 3.i256;
+    br v2 block1 block6;
+block1:
+    v3.i1 = lt v1 2.i256;
+    br v3 block2 block5;
+block2:
+    v4.i1 = is_zero v1;
+    br v4 block3 block4;
+block3:
+    v10.i256 = add v0 10.i256;
+    jump block7;
+block4:
+    v11.i256 = add v0 20.i256;
+    jump block7;
+block5:
+    v12.i256 = add v0 30.i256;
+    jump block7;
+block6:
+    v13.i256 = add v0 40.i256;
+    jump block7;
+block7:
+    v14.i256 = phi (v10 block3) (v11 block4) (v12 block5) (v13 block6);
+    mstore 0.i256 v14 i256;
+    evm_return 0.i256 32.i256;
+}
+
+object @Contract {
+    section runtime {
+        entry %entry;
+    }
+}
+"#;
+    let (phi_bytes, _) = compile_switch_with_policy(
+        phi_diff_src,
+        SwitchLoweringStrategy::Auto,
+        OptLevel::O2,
+        high,
+        false,
+        false,
+    );
+    assert!(
+        has_rel8_jump_table(&phi_bytes),
+        "4-target tree with 4 distinct arm computations into join phi should use Rel8 jump table"
+    );
+    let mut phi_harness = EvmHarness::from_runtime(&phi_bytes);
+    for input in [0u64, 1, 2, 3, 4, 5, 6, 7] {
+        let delta = ((input & 3) + 1) * 10;
+        check_call(
+            &mut phi_harness,
+            &U256::from(input).to_big_endian(),
+            U256::from(input + delta),
+        );
+    }
+
+    // 3) Structural negatives at MaxRuntime: ub == 4, unbounded, duplicate target (3 outcomes).
+    let neg_cases = [
+        (
+            "ub4",
+            "v1.i256 = evm_umod v0 5.i256;\nbr_table v1 block4 (0.i256 block1) (1.i256 block2) (2.i256 block3);",
+        ),
+        (
+            "unbounded",
+            "br_table v0 block4 (0.i256 block1) (1.i256 block2) (2.i256 block3);",
+        ),
+        (
+            "dup_target",
+            "v1.i256 = and v0 3.i256;\nbr_table v1 block1 (0.i256 block1) (1.i256 block2) (2.i256 block3);",
+        ),
+    ];
+    for (name, dispatch) in neg_cases {
+        let src = format!(
+            r#"
+target = "evm-ethereum-osaka"
+
+func public %entry() {{
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    {dispatch}
+block1:
+    mstore 0.i256 11.i256 i256;
+    evm_return 0.i256 32.i256;
+block2:
+    mstore 0.i256 22.i256 i256;
+    evm_return 0.i256 32.i256;
+block3:
+    mstore 0.i256 33.i256 i256;
+    evm_return 0.i256 32.i256;
+block4:
+    mstore 0.i256 44.i256 i256;
+    evm_return 0.i256 32.i256;
+}}
+
+object @Contract {{
+    section runtime {{
+        entry %entry;
+    }}
+}}
+"#
+        );
+        let (bytes, _) = compile_switch_with_policy(
+            &src,
+            SwitchLoweringStrategy::Auto,
+            OptLevel::O2,
+            max_rt,
+            false,
+            false,
+        );
+        assert!(
+            !has_any_jump_table(&bytes),
+            "{name}: negative case must NOT emit a 4-target jump table"
+        );
+        let mut harness = EvmHarness::from_runtime(&bytes);
+        for input in [0u64, 1, 2, 3, 4, 5] {
+            let expected = match name {
+                "ub4" => match input % 5 {
+                    0 => 11,
+                    1 => 22,
+                    2 => 33,
+                    _ => 44,
+                },
+                "unbounded" => match input {
+                    0 => 11,
+                    1 => 22,
+                    2 => 33,
+                    _ => 44,
+                },
+                "dup_target" => match input & 3 {
+                    0 | 3 => 11,
+                    1 => 22,
+                    _ => 33,
+                },
+                _ => unreachable!(),
+            };
+            check_call(
+                &mut harness,
+                &U256::from(input).to_big_endian(),
+                U256::from(expected),
+            );
+        }
+    }
+}
+
+#[test]
+fn switch_lowering_four_target_abs16_fallback_and_pressure_revm() {
+    let max_rt = Some(EvmCostPolicy::max_runtime());
+
+    // 1) Far targets (> 255 bytes apart) fall back to Abs16 and execute correctly in REVM.
+    let mut far = String::from(
+        r#"
+target = "evm-ethereum-osaka"
+
+func public %entry() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = and v0 3.i256;
+    br_table v1 block4 (0.i256 block1) (1.i256 block2) (2.i256 block3);
+"#,
+    );
+    let mut next_v = 10usize;
+    for arm in 0..4usize {
+        writeln!(far, "block{}:", arm + 1).unwrap();
+        let mut acc = "v0".to_string();
+        // Alternate non-reassociable ops (xor + add) with distinct 32-byte constants
+        // on runtime input `v0` so arms stay > 300 bytes and exceed the 255-byte Rel8 window.
+        for step in 0..10usize {
+            let k_hi = ((arm as u128 + 1) << 96)
+                | ((step as u128 + 1) << 64)
+                | (0x1234_5678_9abc_def0u128 ^ ((arm * 31 + step * 7) as u128));
+            let op = if step % 2 == 0 { "xor" } else { "add" };
+            writeln!(
+                far,
+                "    v{next_v}.i256 = {op} {acc} 0x{k_hi:032x}00000000000000000000000000000001.i256;"
+            )
+            .unwrap();
+            acc = format!("v{next_v}");
+            next_v += 1;
+        }
+        writeln!(far, "    mstore 0.i256 {acc} i256;").unwrap();
+        writeln!(far, "    evm_return 0.i256 32.i256;").unwrap();
+    }
+    far.push_str("}\nobject @Contract { section runtime { entry %entry; } }\n");
+
+    let (far_bytes, _) = compile_switch_with_policy(
+        &far,
+        SwitchLoweringStrategy::Auto,
+        OptLevel::O2,
+        max_rt,
+        false,
+        false,
+    );
+    assert!(
+        has_abs16_jump_table(&far_bytes) && !has_rel8_jump_table(&far_bytes),
+        "far 4-target switch must keep Abs16 encoding"
+    );
+    let (far_linear, _) = compile_switch_with_policy(
+        &far,
+        SwitchLoweringStrategy::Linear,
+        OptLevel::O2,
+        max_rt,
+        false,
+        false,
+    );
+    let mut h_jt = EvmHarness::from_runtime(&far_bytes);
+    let mut h_lin = EvmHarness::from_runtime(&far_linear);
+    for input in [
+        U256::from(0),
+        U256::from(1),
+        U256::from(2),
+        U256::from(3),
+        U256::MAX,
+    ] {
+        let data = input.to_big_endian();
+        let r_jt = h_jt.call(&data);
+        let r_lin = h_lin.call(&data);
+        let (
+            ExecutionResult::Success {
+                output: Output::Call(out_jt),
+                ..
+            },
+            ExecutionResult::Success {
+                output: Output::Call(out_lin),
+                ..
+            },
+        ) = (r_jt, r_lin)
+        else {
+            panic!("far 4-target switch execution failed for {input}");
+        };
+        assert_eq!(out_jt, out_lin);
+    }
+
+    // Geas & record-on/off check on Abs16 fallback.
+    let (far_rec, _) = compile_switch_with_policy(
+        &far,
+        SwitchLoweringStrategy::Auto,
+        OptLevel::O2,
+        max_rt,
+        true,
+        false,
+    );
+    assert_eq!(far_bytes, far_rec, "Abs16 record-on/off determinism");
+    let (far_geas_bytes, far_geas_arts) = compile_switch_with_policy(
+        &far,
+        SwitchLoweringStrategy::Auto,
+        OptLevel::O2,
+        max_rt,
+        false,
+        true,
+    );
+    assert_eq!(far_bytes, far_geas_bytes);
+    super::evm_geas::check_artifacts("four_target_abs16", &far_geas_arts);
+
+    // 2) Backward target inside a loop with a 4-target bounded switch.
+    let loop_src = r#"
+target = "evm-ethereum-osaka"
+
+func public %entry() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    jump block1;
+
+block1:
+    v1.i256 = phi (v0 block0) (v5 block2) (v6 block3) (v7 block4);
+    v2.i256 = phi (0.i256 block0) (v8 block2) (v9 block3) (v10 block4);
+    v3.i256 = and v1 3.i256;
+    br_table v3 block5 (0.i256 block2) (1.i256 block3) (2.i256 block4);
+
+block2:
+    v5.i256 = add v1 1.i256;
+    v8.i256 = add v2 10.i256;
+    jump block1;
+
+block3:
+    v6.i256 = add v1 1.i256;
+    v9.i256 = add v2 20.i256;
+    jump block1;
+
+block4:
+    v7.i256 = add v1 1.i256;
+    v10.i256 = add v2 30.i256;
+    jump block1;
+
+block5:
+    mstore 0.i256 v2 i256;
+    evm_return 0.i256 32.i256;
+}
+
+object @Contract {
+    section runtime {
+        entry %entry;
+    }
+}
+"#;
+    let (loop_bytes, _) = compile_switch_with_policy(
+        loop_src,
+        SwitchLoweringStrategy::Auto,
+        OptLevel::O2,
+        max_rt,
+        false,
+        false,
+    );
+    assert!(
+        has_any_jump_table(&loop_bytes),
+        "loop 4-target switch should lower to a valid jump table"
+    );
+    let mut loop_harness = EvmHarness::from_runtime(&loop_bytes);
+    check_call(
+        &mut loop_harness,
+        &U256::from(0).to_big_endian(),
+        U256::from(60),
+    );
+    check_call(
+        &mut loop_harness,
+        &U256::from(1).to_big_endian(),
+        U256::from(50),
+    );
+    check_call(
+        &mut loop_harness,
+        &U256::from(2).to_big_endian(),
+        U256::from(30),
+    );
+    check_call(
+        &mut loop_harness,
+        &U256::from(3).to_big_endian(),
+        U256::from(0),
+    );
+
+    // 3) Stack-pressured 4-target tree (18 live calldata words): tree stays non-table
+    //    under pressure, while direct IR 4-target br_table spills cleanly and matches REVM.
+    let build_pressured = |use_br_table: bool| {
+        let mut s = String::from(
+            "target = \"evm-ethereum-osaka\"\nfunc public %entry() {\nblock0:\n\
+             v0.i256 = evm_calldata_load 0.i256;\n\
+             v100.i256 = and v0 3.i256;\n",
+        );
+        for i in 1..=18 {
+            writeln!(s, "v{i}.i256 = evm_calldata_load {}.i256;", i * 32).unwrap();
+        }
+        if use_br_table {
+            s.push_str("br_table v100 block6 (0.i256 block3) (1.i256 block4) (2.i256 block5);\n");
+        } else {
+            s.push_str(
+                "v101.i1 = lt v100 3.i256;\nbr v101 block1 block6;\n\
+                 block1:\nv102.i1 = lt v100 2.i256;\nbr v102 block2 block5;\n\
+                 block2:\nv103.i1 = is_zero v100;\nbr v103 block3 block4;\n",
+            );
+        }
+        let masks = [0x3b7cf_u32, 0x2f68c, 0x22625, 0x349f2];
+        let mut next = 200usize;
+        for (idx, mask) in masks.iter().enumerate() {
+            writeln!(s, "block{}:", idx + 3).unwrap();
+            let mut sum = format!("{}.i256", idx + 1);
+            for w in 0..18 {
+                if mask & (1 << w) != 0 {
+                    writeln!(s, "v{next}.i256 = add {sum} v{};", w + 1).unwrap();
+                    sum = format!("v{next}");
+                    next += 1;
+                }
+            }
+            writeln!(s, "mstore 0.i256 {sum} i256;\nevm_return 0.i256 32.i256;").unwrap();
+        }
+        s.push_str("}\nobject @Contract { section runtime { entry %entry; } }\n");
+        (s, masks)
+    };
+
+    let payload: Vec<_> = (1..=18).map(|i| U256::from(i * 13)).collect();
+    let (tree_src, masks) = build_pressured(false);
+    let (tree_bytes, _) = compile_switch_with_policy(
+        &tree_src,
+        SwitchLoweringStrategy::Auto,
+        OptLevel::O2,
+        max_rt,
+        false,
+        false,
+    );
+    assert!(
+        !has_any_jump_table(&tree_bytes),
+        "stack-pressured 4-target tree must skip jump-table formation"
+    );
+    let (direct_src, _) = build_pressured(true);
+    let (direct_bytes, _) = compile_switch_with_policy(
+        &direct_src,
+        SwitchLoweringStrategy::Auto,
+        OptLevel::O2,
+        max_rt,
+        false,
+        false,
+    );
+    for bytes in [&tree_bytes, &direct_bytes] {
+        let mut h = EvmHarness::from_runtime(bytes);
+        for (lane, &mask) in masks.iter().enumerate() {
+            let calldata: Vec<_> = [U256::from(lane)]
+                .iter()
+                .chain(&payload)
+                .flat_map(|w| w.to_big_endian())
+                .collect();
+            let expected = payload
+                .iter()
+                .enumerate()
+                .filter(|(w, _)| mask & (1 << w) != 0)
+                .fold(U256::from(lane + 1), |acc, (_, v)| acc + *v);
+            check_call(&mut h, &calldata, expected);
+        }
     }
 }

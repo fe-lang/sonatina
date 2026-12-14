@@ -16,8 +16,9 @@ use crate::{
 };
 
 use super::super::{
-    EVM_CODE_DEPOSIT_GAS_PER_BYTE, ImmediateMaterializationMode, RunsTarget, dense_jump_table,
-    immediate_materialization_cost_i256_for_mode, immediate_materialization_cost_i256_for_runs,
+    DenseJumpTableMode, EVM_CODE_DEPOSIT_GAS_PER_BYTE, ImmediateMaterializationMode, RunsTarget,
+    dense_jump_table_for_mode, immediate_materialization_cost_i256_for_mode,
+    immediate_materialization_cost_i256_for_runs,
 };
 
 // An extra pivot comparison only reduces the average number of comparisons above four
@@ -28,21 +29,21 @@ const LINEAR_LEAF_SIZE: usize = 4;
 const PRESSURED_LINEAR_LEAF_SIZE: usize = 8;
 
 /// Expand switches before stack allocation: BrTable's allocator and emitter jointly
-/// implement a linear chain (or a packed jump table when `skip_jump_tables` is set),
+/// implement a linear chain (or a packed jump table when `jump_table_mode` admits it),
 /// so a comparison tree must have explicit CFG edges at this boundary.
 pub(crate) fn lower_switches(
     func: &mut Function,
     reach_depth: u8,
-    skip_jump_tables: bool,
+    jump_table_mode: DenseJumpTableMode,
     imm_mode: ImmediateMaterializationMode,
 ) {
-    lower_switches_for_runs(func, reach_depth, skip_jump_tables, imm_mode, None);
+    lower_switches_for_runs(func, reach_depth, jump_table_mode, imm_mode, None);
 }
 
 pub(crate) fn lower_switches_for_runs(
     func: &mut Function,
     reach_depth: u8,
-    skip_jump_tables: bool,
+    jump_table_mode: DenseJumpTableMode,
     imm_mode: ImmediateMaterializationMode,
     runs_target: Option<RunsTarget>,
 ) {
@@ -54,7 +55,7 @@ pub(crate) fn lower_switches_for_runs(
         .iter_block()
         .filter_map(|block| {
             let term = func.layout.last_inst_of(block)?;
-            if skip_jump_tables && dense_jump_table(func, term).is_some() {
+            if dense_jump_table_for_mode(func, term, jump_table_mode).is_some() {
                 return None;
             }
             let BranchKind::BrTable(table) = func.dfg.branch_info(term)?.branch_kind() else {

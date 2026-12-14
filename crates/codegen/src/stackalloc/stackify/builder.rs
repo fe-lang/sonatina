@@ -4,9 +4,9 @@ use crate::{
     cfg_scc::CfgSccAnalysis,
     domtree::DomTree,
     isa::evm::{
-        ImmediateMaterializationMode, RunsTarget, immediate_materialization_code_len_for_mode,
-        immediate_materialization_plan_for_mode, immediate_materialization_plan_for_runs,
-        static_arena_alloc::StackObjId,
+        DenseJumpTableMode, ImmediateMaterializationMode, RunsTarget,
+        immediate_materialization_code_len_for_mode, immediate_materialization_plan_for_mode,
+        immediate_materialization_plan_for_runs, static_arena_alloc::StackObjId,
     },
     liveness::Liveness,
     stackalloc::{Action, normalize_value_alias_map},
@@ -173,7 +173,7 @@ pub struct StackifyBuilder<'a> {
     hot_immediate_min_materialization_bytes: usize,
     runs_target: Option<RunsTarget>,
     record_entry_stacks: bool,
-    use_jump_tables: bool,
+    jump_table_mode: DenseJumpTableMode,
     imm_mode: ImmediateMaterializationMode,
 }
 
@@ -202,7 +202,7 @@ pub(super) struct StackifyContext<'a> {
     pub(super) stack_cached_immediates: FxHashSet<I256>,
     pub(super) runs_target: Option<RunsTarget>,
     pub(super) record_entry_stacks: bool,
-    pub(super) use_jump_tables: bool,
+    pub(super) jump_table_mode: DenseJumpTableMode,
     pub(super) imm_mode: ImmediateMaterializationMode,
 }
 
@@ -257,13 +257,13 @@ impl<'a> StackifyBuilder<'a> {
                 HOT_IMMEDIATE_DEFAULT_MIN_MATERIALIZATION_BYTES,
             runs_target: None,
             record_entry_stacks: false,
-            use_jump_tables: false,
+            jump_table_mode: DenseJumpTableMode::Disabled,
             imm_mode: ImmediateMaterializationMode::Balanced,
         }
     }
 
-    pub(crate) fn with_jump_tables(mut self, enable: bool) -> Self {
-        self.use_jump_tables = enable;
+    pub(crate) fn with_jump_tables(mut self, mode: DenseJumpTableMode) -> Self {
+        self.jump_table_mode = mode;
         self
     }
 
@@ -446,7 +446,7 @@ impl<'a> StackifyBuilder<'a> {
             stack_cached_immediates,
             runs_target: self.runs_target,
             record_entry_stacks: self.record_entry_stacks,
-            use_jump_tables: self.use_jump_tables,
+            jump_table_mode: self.jump_table_mode,
             imm_mode: self.imm_mode,
         };
 
