@@ -47,7 +47,7 @@ fn compile_required_sections_into_cache(
     };
 
     let mut cache: FxHashMap<SectionId, super::artifact::SectionArtifact> = FxHashMap::default();
-    for section_id in order {
+    for &section_id in &order {
         if required.is_none_or(|required| required.contains(&section_id)) {
             let _span = trace_span!(
                 "sonatina.codegen.object.compile_section_if_required",
@@ -59,7 +59,188 @@ fn compile_required_sections_into_cache(
         }
     }
 
+    if let Some(limit) = backend.max_runtime_bytes()
+        && !backend.is_size_recovery()
+    {
+        recover_overflowing_embedded_dependencies(
+            program, backend, &order, required, limit, &mut cache, opts,
+        );
+    }
+
     Ok(cache)
+}
+
+/// If a runtime section that embeds other sections still exceeds `limit` after
+/// its own backend recovery, retry minimum-size lowering across its transitive
+/// embed dependency closure (and re-link any other dependents of changed
+/// children) using the same optimized IR.
+///
+/// Each overflowing parent is evaluated independently and committed only when
+/// it actually brings that parent within `limit` (without pushing any other
+/// runtime section over `limit`), so hopeless parents never downgrade their
+/// separately deployable children.
+fn recover_overflowing_embedded_dependencies(
+    program: &ResolvedProgram<'_>,
+    backend: &EvmBackend,
+    order: &[SectionId],
+    required: Option<&FxHashSet<SectionId>>,
+    limit: usize,
+    cache: &mut FxHashMap<SectionId, super::artifact::SectionArtifact>,
+    opts: &CompileOptions,
+) {
+    let required_order: Vec<SectionId> = order
+        .iter()
+        .copied()
+        .filter(|id| required.is_none_or(|req| req.contains(id)))
+        .collect();
+    let overflowing: Vec<SectionId> = required_order
+        .iter()
+        .copied()
+        .filter(|&id| {
+            is_resolved_runtime_section(program, id)
+                && !program.section(id).embeds.is_empty()
+                && cache.get(&id).is_some_and(|art| art.bytes.len() > limit)
+        })
+        .collect();
+    if overflowing.is_empty() {
+        return;
+    }
+
+    let size_backend = backend.for_size_recovery();
+
+    for parent_id in overflowing {
+        if cache[&parent_id].bytes.len() <= limit {
+            continue;
+        }
+
+        let mut shrink_set: FxHashSet<SectionId> = FxHashSet::default();
+        collect_embed_deps(program, parent_id, &mut shrink_set);
+
+        let mut rebuild_set: FxHashSet<SectionId> = FxHashSet::default();
+        for &id in &required_order {
+            if shrink_set.contains(&id)
+                || program
+                    .section(id)
+                    .embeds
+                    .iter()
+                    .any(|embed| rebuild_set.contains(&embed.source))
+            {
+                rebuild_set.insert(id);
+            }
+        }
+
+        let mut trial_cache = cache.clone();
+        for id in &rebuild_set {
+            trial_cache.remove(id);
+        }
+
+        let mut changed_embeds: FxHashSet<SectionId> = FxHashSet::default();
+        let mut trial_failed = false;
+
+        for &id in &required_order {
+            if !rebuild_set.contains(&id) {
+                continue;
+            }
+            let embeds_changed = program
+                .section(id)
+                .embeds
+                .iter()
+                .any(|embed| changed_embeds.contains(&embed.source));
+
+            if id == parent_id {
+                if !embeds_changed {
+                    trial_cache.insert(id, cache[&id].clone());
+                } else {
+                    // Re-link the parent against the shrunk children using the
+                    // full backend (normal -> speed recovery -> size recovery)
+                    // so we compare all candidates rather than forcing size mode
+                    // when a smaller or fitting non-size build exists.
+                    if let Err(errors) =
+                        compile_section(program, backend, id, &mut trial_cache, opts)
+                    {
+                        tracing::warn!(
+                            target: "sonatina.optim.cost_policy",
+                            section_object = id.object.0,
+                            section = id.section,
+                            error_count = errors.len(),
+                            "Parent re-link after dependency-closure size recovery failed; keeping initial section cache"
+                        );
+                        trial_failed = true;
+                        break;
+                    }
+                }
+            } else if shrink_set.contains(&id) {
+                if let Err(errors) =
+                    compile_section(program, &size_backend, id, &mut trial_cache, opts)
+                {
+                    tracing::warn!(
+                        target: "sonatina.optim.cost_policy",
+                        section_object = id.object.0,
+                        section = id.section,
+                        error_count = errors.len(),
+                        "Dependency-closure size recovery failed; keeping initial section cache"
+                    );
+                    trial_failed = true;
+                    break;
+                }
+                if embeds_changed {
+                    // Compare against normal/speed-recovered relink on the new
+                    // children in case size recovery is larger.
+                    let mut alt_cache = trial_cache.clone();
+                    alt_cache.remove(&id);
+                    if compile_section(program, backend, id, &mut alt_cache, opts).is_ok()
+                        && alt_cache[&id].bytes.len() < trial_cache[&id].bytes.len()
+                    {
+                        trial_cache.insert(id, alt_cache.remove(&id).expect("alt artifact"));
+                    }
+                } else if trial_cache[&id].bytes.len() >= cache[&id].bytes.len() {
+                    trial_cache.insert(id, cache[&id].clone());
+                }
+            } else if !embeds_changed {
+                trial_cache.insert(id, cache[&id].clone());
+            } else if let Err(errors) =
+                compile_section(program, backend, id, &mut trial_cache, opts)
+            {
+                tracing::warn!(
+                    target: "sonatina.optim.cost_policy",
+                    section_object = id.object.0,
+                    section = id.section,
+                    error_count = errors.len(),
+                    "Dependent re-link after dependency-closure size recovery failed; keeping initial section cache"
+                );
+                trial_failed = true;
+                break;
+            }
+
+            if trial_cache[&id].bytes != cache[&id].bytes {
+                changed_embeds.insert(id);
+            }
+        }
+
+        if trial_failed || trial_cache[&parent_id].bytes.len() > limit {
+            continue;
+        }
+
+        let introduced_overflow = required_order.iter().any(|&id| {
+            is_resolved_runtime_section(program, id)
+                && cache[&id].bytes.len() <= limit
+                && trial_cache[&id].bytes.len() > limit
+        });
+        if introduced_overflow {
+            continue;
+        }
+
+        tracing::debug!(
+            target: "sonatina.optim.cost_policy",
+            parent_object = parent_id.object.0,
+            parent_section = parent_id.section,
+            orig_bytes = cache[&parent_id].bytes.len(),
+            recovered_bytes = trial_cache[&parent_id].bytes.len(),
+            limit,
+            "Dependency-closure size recovery brought overflowing parent within runtime limit"
+        );
+        *cache = trial_cache;
+    }
 }
 
 fn verify_module_for_codegen(
@@ -2083,5 +2264,254 @@ object @O {{
         );
         assert_eq!(calls, 1);
         assert_eq!(artifact_tag(&winner), 3);
+    }
+
+    #[test]
+    fn overflowing_parent_retries_size_recovery_on_embedded_dependency_closure() {
+        use sonatina_ir::object::SectionName;
+
+        let src = r#"
+target = "evm-ethereum-osaka"
+
+func public %runtime() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = evm_calldata_load 32.i256;
+    jump block1;
+block1:
+    v100.i256 = evm_calldata_load 64.i256;
+    v101.i1 = is_zero v100;
+    br v101 block2 block3;
+block2:
+    v102.i256 = xor v0 0x4101000000000000000000000000000000000000000000000000000000000000.i256;
+    v103.i256 = add v102 0x4102000000000000000000000000000000000000000000000000000000000000.i256;
+    mstore 0.i256 v103 i256;
+    mstore 32.i256 v1 i256;
+    v104.i256 = evm_keccak256 0.i256 64.i256;
+    mstore 0.i256 v104 i256;
+    v105.i256 = evm_keccak256 0.i256 64.i256;
+    jump block99;
+block3:
+    v110.i256 = evm_calldata_load 96.i256;
+    v111.i1 = is_zero v110;
+    br v111 block4 block5;
+block4:
+    v112.i256 = xor v0 0x4103000000000000000000000000000000000000000000000000000000000000.i256;
+    v113.i256 = add v112 0x4104000000000000000000000000000000000000000000000000000000000000.i256;
+    mstore 0.i256 v113 i256;
+    mstore 32.i256 v1 i256;
+    v114.i256 = evm_keccak256 0.i256 64.i256;
+    mstore 0.i256 v114 i256;
+    v115.i256 = evm_keccak256 0.i256 64.i256;
+    jump block99;
+block5:
+    v120.i256 = evm_calldata_load 128.i256;
+    v121.i1 = is_zero v120;
+    br v121 block6 block7;
+block6:
+    v122.i256 = xor v0 0x4105000000000000000000000000000000000000000000000000000000000000.i256;
+    v123.i256 = add v122 0x4106000000000000000000000000000000000000000000000000000000000000.i256;
+    mstore 0.i256 v123 i256;
+    mstore 32.i256 v1 i256;
+    v124.i256 = evm_keccak256 0.i256 64.i256;
+    mstore 0.i256 v124 i256;
+    v125.i256 = evm_keccak256 0.i256 64.i256;
+    jump block99;
+block7:
+    v130.i256 = evm_calldata_load 160.i256;
+    v131.i1 = is_zero v130;
+    br v131 block8 block9;
+block8:
+    v132.i256 = xor v0 0x4107000000000000000000000000000000000000000000000000000000000000.i256;
+    v133.i256 = add v132 0x4108000000000000000000000000000000000000000000000000000000000000.i256;
+    mstore 0.i256 v133 i256;
+    mstore 32.i256 v1 i256;
+    v134.i256 = evm_keccak256 0.i256 64.i256;
+    mstore 0.i256 v134 i256;
+    v135.i256 = evm_keccak256 0.i256 64.i256;
+    jump block99;
+block9:
+    v140.i256 = evm_calldata_load 192.i256;
+    v141.i1 = is_zero v140;
+    br v141 block10 block11;
+block10:
+    v142.i256 = xor v0 0x4109000000000000000000000000000000000000000000000000000000000000.i256;
+    v143.i256 = add v142 0x410a000000000000000000000000000000000000000000000000000000000000.i256;
+    mstore 0.i256 v143 i256;
+    mstore 32.i256 v1 i256;
+    v144.i256 = evm_keccak256 0.i256 64.i256;
+    mstore 0.i256 v144 i256;
+    v145.i256 = evm_keccak256 0.i256 64.i256;
+    jump block99;
+block11:
+    v150.i256 = evm_calldata_load 224.i256;
+    v151.i1 = is_zero v150;
+    br v151 block12 block14;
+block12:
+    v152.i256 = xor v0 0x410b000000000000000000000000000000000000000000000000000000000000.i256;
+    v153.i256 = add v152 0x410c000000000000000000000000000000000000000000000000000000000000.i256;
+    mstore 0.i256 v153 i256;
+    mstore 32.i256 v1 i256;
+    v154.i256 = evm_keccak256 0.i256 64.i256;
+    mstore 0.i256 v154 i256;
+    v155.i256 = evm_keccak256 0.i256 64.i256;
+    jump block99;
+block14:
+    v290.i256 = xor v0 0x4132000000000000000000000000000000000000000000000000000000000000.i256;
+    mstore 0.i256 v290 i256;
+    mstore 32.i256 v1 i256;
+    v291.i256 = evm_keccak256 0.i256 64.i256;
+    mstore 0.i256 v291 i256;
+    v292.i256 = evm_keccak256 0.i256 64.i256;
+    jump block99;
+block99:
+    v300.i256 = phi (v105 block2) (v115 block4) (v125 block6) (v135 block8) (v145 block10) (v155 block12) (v292 block14);
+    v310.i256 = xor v300 0x413c000000000000000000000000000000000000000000000000000000000000.i256;
+    v311.i256 = add v310 0x413d000000000000000000000000000000000000000000000000000000000000.i256;
+    v312.i256 = xor v311 0x413e000000000000000000000000000000000000000000000000000000000000.i256;
+    v313.i256 = add v312 0x413f000000000000000000000000000000000000000000000000000000000000.i256;
+    v314.i256 = xor v313 0x4140000000000000000000000000000000000000000000000000000000000000.i256;
+    v315.i256 = add v314 0x4141000000000000000000000000000000000000000000000000000000000000.i256;
+    v316.i256 = xor v315 0x4142000000000000000000000000000000000000000000000000000000000000.i256;
+    v317.i256 = add v316 0x4143000000000000000000000000000000000000000000000000000000000000.i256;
+    v318.i256 = xor v317 0x4144000000000000000000000000000000000000000000000000000000000000.i256;
+    v319.i256 = add v318 0x4145000000000000000000000000000000000000000000000000000000000000.i256;
+    mstore 0.i256 v319 i256;
+    evm_return 0.i256 32.i256;
+}
+
+func public %parent() {
+block0:
+    v0.i256 = sym_addr &payload;
+    v1.i256 = sym_size &payload;
+    evm_code_copy 0.i256 v0 v1;
+    evm_return 0.i256 v1;
+}
+
+func public %sibling_init() {
+block0:
+    v0.i256 = sym_addr &payload;
+    v1.i256 = sym_size &payload;
+    evm_code_copy 0.i256 v0 v1;
+    evm_return 0.i256 v1;
+}
+
+object @Child {
+    section runtime {
+        entry %runtime;
+    }
+}
+
+object @Parent {
+    section runtime {
+        entry %parent;
+        embed @Child.runtime as &payload;
+    }
+}
+
+object @SiblingDeployer {
+    section init {
+        entry %sibling_init;
+        embed @Child.runtime as &payload;
+    }
+}
+"#;
+        let parsed = parse_module(src).expect("parse module");
+        let opts = CompileOptions::default();
+
+        // Measure child size under speed recovery vs size recovery so the cap
+        // sits strictly between speed-recovered parent and size-recovered parent.
+        let probe_backend = high_runs_speed_backend(usize::MAX);
+        let speed_child = compile_object(
+            &parsed.module,
+            &probe_backend.for_speed_recovery(),
+            "Child",
+            &opts,
+        )
+        .expect("speed child");
+        let size_child = compile_object(
+            &parsed.module,
+            &probe_backend.for_size_recovery(),
+            "Child",
+            &opts,
+        )
+        .expect("size child");
+        let size_parent = compile_object(
+            &parsed.module,
+            &probe_backend.for_size_recovery(),
+            "Parent",
+            &opts,
+        )
+        .expect("size parent");
+        let speed_len = speed_child.sections[&SectionName::from("runtime")]
+            .bytes
+            .len();
+        let size_child_len = size_child.sections[&SectionName::from("runtime")]
+            .bytes
+            .len();
+        let size_parent_len = size_parent.sections[&SectionName::from("runtime")]
+            .bytes
+            .len();
+        assert!(
+            size_child_len < speed_len && size_parent_len < speed_len,
+            "expected size_child ({size_child_len}) and size_parent ({size_parent_len}) < speed_child ({speed_len})"
+        );
+
+        // Cap fits speed-recovered child, but parent embedding speed-recovered child overflows.
+        let cap = speed_len + 2;
+        let backend = high_runs_speed_backend(cap);
+        let artifacts = compile_all_objects(&parsed.module, &backend, &opts)
+            .expect("compile_all_objects succeeds");
+
+        let child = artifacts
+            .iter()
+            .find(|a| a.object.0 == "Child")
+            .expect("Child");
+        let parent = artifacts
+            .iter()
+            .find(|a| a.object.0 == "Parent")
+            .expect("Parent");
+        let sibling = artifacts
+            .iter()
+            .find(|a| a.object.0 == "SiblingDeployer")
+            .expect("SiblingDeployer");
+
+        let child_bytes = &child.sections[&SectionName::from("runtime")].bytes;
+        let parent_bytes = &parent.sections[&SectionName::from("runtime")].bytes;
+        let sibling_bytes = &sibling.sections[&SectionName::from("init")].bytes;
+
+        assert!(
+            parent_bytes.len() <= cap,
+            "Parent ({}) must fit within cap ({cap}) after dependency-closure size recovery",
+            parent_bytes.len()
+        );
+        assert_eq!(child_bytes.len(), size_child_len);
+        assert!(
+            parent_bytes.ends_with(child_bytes),
+            "Parent must embed the final Child runtime bytes"
+        );
+        assert!(
+            sibling_bytes.ends_with(child_bytes),
+            "Shared-child consumer must be re-linked with the final Child runtime bytes"
+        );
+
+        // Hopeless parent: when even the size-recovered parent exceeds the cap,
+        // do not downgrade Child from speed recovery.
+        let impossible_cap = size_parent_len - 1;
+        let hopeless_backend = high_runs_speed_backend(impossible_cap);
+        let hopeless_artifacts = compile_all_objects(&parsed.module, &hopeless_backend, &opts)
+            .expect("compile_all_objects succeeds");
+        let hopeless_child = hopeless_artifacts
+            .iter()
+            .find(|a| a.object.0 == "Child")
+            .expect("Child");
+        let hopeless_child_bytes = &hopeless_child.sections[&SectionName::from("runtime")].bytes;
+        if size_child_len <= impossible_cap && speed_len <= impossible_cap {
+            assert_eq!(
+                hopeless_child_bytes.len(),
+                speed_len,
+                "hopeless parent must not downgrade fitting speed-recovered child"
+            );
+        }
     }
 }
