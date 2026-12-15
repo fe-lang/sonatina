@@ -6,8 +6,8 @@ input_file: test_files/evm/chz_castling_rights_gvn_regression_noopt.sntn
 evm.config: stack_reach=16 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false
 
 object: Contract
-  section runtime: 3272 bytes
-  total: 3272 bytes
+  section runtime: 3271 bytes
+  total: 3271 bytes
 
 functions:
   mem: global_dyn_base=0xc40 arena_base=0xa0 scratch_peak_words=7 stable_chain_peak_words=86
@@ -93,7 +93,7 @@ functions:
     mem: scratch_words=1 stable_words=0 stable_mode=None entry_abs_words=79 abs_words_end=1
 
 evm:
-  case captured_rook_clears_castling_rights: calldata_len=0 success reason=Return gas_used=30619 gas_refunded=0 logs=0 output=call len=32 tx_gas=21000 runtime_gas=9619
+  case captured_rook_clears_castling_rights: calldata_len=0 success reason=Return gas_used=30616 gas_refunded=0 logs=0 output=call len=32 tx_gas=21000 runtime_gas=9616
 
 
 --------------- DEBUG ---------------
@@ -409,13 +409,12 @@ apply_rook:
     PUSH0  // evm_mstore 352.i256 v22;
     PUSH2 0x160 (352)
     MSTORE
+    PUSH1 0xe0 (224)  // evm_mcopy v112 v14 224.i256;
+    PUSH1 0xa0 (160)
     PUSH1 0x20 (32)  // v112.i256 = add v0 v25;
-    DUP2
+    DUP4
     ADD
-    PUSH1 0xa0 (160)  // evm_mcopy v112 v14 224.i256;
-    PUSH1 0xe0 (224)
-    SWAP2
-    MCOPY
+    MCOPY  // evm_mcopy v112 v14 224.i256;
     PUSH1 0x1 (1)  // evm_mstore v0 1.i256;
     SWAP1
     MSTORE
