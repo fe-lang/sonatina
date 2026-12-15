@@ -61,8 +61,10 @@ pub(crate) use immediate::{
     immediate_materialization_plan_for_runs, u32_to_be, u256_to_be,
 };
 pub(crate) use jump_table::{
-    MAX_DENSE_ENTRIES, compress_rel8_jump_tables, dense_jump_table, known_u64_upper_bound,
-    qualifies_for_dense_jump_table,
+    ABS16_DISPATCH_BYTES, ABS16_DISPATCH_GAS, DenseJumpTableMode, FOUR_TARGET_ENTRIES,
+    MAX_DENSE_ENTRIES, compress_rel8_jump_tables, dense_jump_table_for_mode,
+    four_target_direct_is_profitable, is_bare_jump_trampoline, known_u64_upper_bound,
+    qualifies_for_dense_jump_table, resolve_branch_outcome,
 };
 pub(crate) use local_malloc::promote_local_mallocs;
 pub(crate) use memory_plan::{

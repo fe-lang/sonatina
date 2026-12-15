@@ -1,7 +1,7 @@
 use crate::{
     cfg_scc::CfgSccAnalysis,
     domtree::DomTree,
-    isa::evm::ImmediateMaterializationMode,
+    isa::evm::{DenseJumpTableMode, ImmediateMaterializationMode},
     liveness::Liveness,
     stackalloc::{
         normalize_value_alias_map,
@@ -73,7 +73,7 @@ pub(super) fn build_stackify_test_context<'a>(
         stack_cached_immediates: Default::default(),
         runs_target: None,
         record_entry_stacks: false,
-        use_jump_tables: false,
+        jump_table_mode: DenseJumpTableMode::Disabled,
         imm_mode: ImmediateMaterializationMode::Balanced,
     }
 }

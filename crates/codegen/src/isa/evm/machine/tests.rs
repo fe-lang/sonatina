@@ -31,7 +31,10 @@ use sonatina_parser::parse_module;
 use sonatina_verifier::{VerificationLevel, VerifierConfig, verify_function};
 
 use super::{
-    super::{ImmediateMaterializationMode, LateCleanupProfile, SwitchLoweringStrategy},
+    super::{
+        DenseJumpTableMode, ImmediateMaterializationMode, LateCleanupProfile,
+        SwitchLoweringStrategy,
+    },
     branch::canonicalize_machine_branch_conditions,
     pipeline::run_machine_opt_pipeline,
     switch::lower_switches,
@@ -109,7 +112,12 @@ fn machine_switch_tree_preserves_phi_inputs_and_attribution() {
             .iter_block()
             .flat_map(|block| func.layout.iter_inst(block))
             .collect();
-        lower_switches(func, 16, false, ImmediateMaterializationMode::Balanced);
+        lower_switches(
+            func,
+            16,
+            DenseJumpTableMode::Disabled,
+            ImmediateMaterializationMode::Balanced,
+        );
         verify_machine_function(func_ref, func).unwrap();
         // General SSA/dominance/user checks apply to machine IR too; its target-specific
         // word result types are checked above instead of using high-level type rules.
@@ -152,7 +160,12 @@ fn machine_switch_tree_preserves_phi_inputs_and_attribution() {
             assert_eq!(func.inst_provenance(inst), Some("selector-provenance"));
         }
         let once = FuncWriter::new(func_ref, func).dump_string();
-        lower_switches(func, 16, false, ImmediateMaterializationMode::Balanced);
+        lower_switches(
+            func,
+            16,
+            DenseJumpTableMode::Disabled,
+            ImmediateMaterializationMode::Balanced,
+        );
         assert_eq!(FuncWriter::new(func_ref, func).dump_string(), once);
     });
 }
@@ -221,7 +234,12 @@ fn machine_switch_pressure_includes_phi_edges_and_respects_reach() {
         builder.finish();
         let module = mb.build();
         module.func_store.modify(func_ref, |func| {
-            lower_switches(func, reach, false, ImmediateMaterializationMode::Balanced);
+            lower_switches(
+                func,
+                reach,
+                DenseJumpTableMode::Disabled,
+                ImmediateMaterializationMode::Balanced,
+            );
             verify_machine_function(func_ref, func).unwrap();
             let pivots = func
                 .layout
@@ -273,7 +291,12 @@ fn machine_switch_without_default_is_unchanged() {
     let module = mb.build();
     module.func_store.modify(func_ref, |func| {
         let before = FuncWriter::new(func_ref, func).dump_string();
-        lower_switches(func, 16, false, ImmediateMaterializationMode::Balanced);
+        lower_switches(
+            func,
+            16,
+            DenseJumpTableMode::Disabled,
+            ImmediateMaterializationMode::Balanced,
+        );
         assert_eq!(FuncWriter::new(func_ref, func).dump_string(), before);
     });
 }

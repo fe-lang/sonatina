@@ -16,7 +16,8 @@ use crate::{
 
 use super::{
     super::{
-        DYN_SP_SLOT, dense_jump_table, machine::lazy_frame::FrameSite, opcode::OpCode, u32_to_be,
+        DYN_SP_SLOT, dense_jump_table_for_mode, machine::lazy_frame::FrameSite, opcode::OpCode,
+        u32_to_be,
     },
     EvmMachineFunctionLowering,
     stack::{
@@ -130,8 +131,9 @@ impl EvmMachineFunctionLowering<'_> {
                 emit_pre_actions(ctx, alloc.pre_inst(insn));
 
                 if alloc.br_table_uses_jump_table(insn) {
-                    let jt = dense_jump_table(ctx.function(), insn)
-                        .expect("jump table planned by stackify");
+                    let jt =
+                        dense_jump_table_for_mode(ctx.function(), insn, self.jump_table_mode())
+                            .expect("jump table planned by stackify");
                     let labels: SmallVec<[Label; 16]> = jt
                         .targets
                         .iter()

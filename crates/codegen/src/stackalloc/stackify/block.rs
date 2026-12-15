@@ -4,7 +4,7 @@ use cranelift_entity::SecondaryMap;
 use smallvec::SmallVec;
 use sonatina_ir::{BlockId, Function, InstId, ValueId, inst::control_flow::BranchKind};
 
-use crate::{bitset::BitSet, isa::evm::dense_jump_table, stackalloc::Actions};
+use crate::{bitset::BitSet, isa::evm::dense_jump_table_for_mode, stackalloc::Actions};
 
 use super::{
     br_table::plan_br_table_compare_chain,
@@ -316,8 +316,12 @@ impl<'d, 'a, 'ctx, O: StackifyObserver> BlockPlanner<'d, 'a, 'ctx, O> {
         table: Vec<(ValueId, BlockId)>,
         default: BlockId,
     ) {
-        if self.driver.ctx().use_jump_tables
-            && dense_jump_table(self.driver.ctx().func, inst).is_some()
+        if dense_jump_table_for_mode(
+            self.driver.ctx().func,
+            inst,
+            self.driver.ctx().jump_table_mode,
+        )
+        .is_some()
         {
             self.driver.mark_jump_table(inst);
             let after_cleanup_len = self.driver.pre_actions_len(inst);

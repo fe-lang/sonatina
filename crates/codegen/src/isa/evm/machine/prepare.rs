@@ -16,8 +16,7 @@ use crate::{
 
 use super::{
     super::{
-        EvmBackend, ImmediateMaterializationMode, LateCleanupProfile, RunsTarget,
-        SwitchLoweringStrategy,
+        EvmBackend, ImmediateMaterializationMode, RunsTarget,
         fixed_slots::{FixedSlotConflicts, FixedSlotSummaries, SlotBytes},
         memory_plan::MachineStackifyAnalysis,
     },
@@ -173,18 +172,14 @@ fn prepare_machine_stackify_analysis(
     cfg.compute(function);
 
     let runs_target = backend.effective_runs_for_func(function.ctx(), func);
-    let use_jump_tables = backend.switch_lowering_strategy == SwitchLoweringStrategy::Auto
-        && match runs_target {
-            Some(target) => !target.is_min_size(),
-            None => backend.late_cleanup_profile == LateCleanupProfile::Speed,
-        };
+    let jump_table_mode = backend.dense_jump_table_mode_for_func(function.ctx(), func);
 
     // `StackifyEdgeSplitter` subsumes critical-edge splitting and additionally splits in-cycle
     // multiway edges, establishing stackify's edge preconditions (see `stackalloc::stackify`).
     // Split first, then compute domtree/liveness over the post-split CFG below.
     // The lowering record takes the split function to be the prepared one:
     // nothing after the splitter may change `function`.
-    StackifyEdgeSplitter::run_with_jump_tables(function, &mut cfg, use_jump_tables);
+    StackifyEdgeSplitter::run_with_jump_tables(function, &mut cfg, jump_table_mode);
     // The split is the last change to the function before emission, which verifies it again.
     verify_machine_function(func, function)?;
 
@@ -224,7 +219,7 @@ fn prepare_machine_stackify_analysis(
     .with_runs_target(runs_target)
     .with_entry_stack_record(backend.record_lowering)
     .with_immediate_materialization_mode(backend.immediate_materialization_mode)
-    .with_jump_tables(use_jump_tables);
+    .with_jump_tables(jump_table_mode);
     if !preserve_hot_zero_word {
         builder = builder.with_scratch_slots(barred);
     }

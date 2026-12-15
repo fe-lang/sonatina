@@ -4,8 +4,10 @@ use cranelift_entity::SecondaryMap;
 use sonatina_ir::{BlockId, ControlFlowGraph, Function};
 
 use crate::{
-    cfg_edit::CfgEditor, critical_edge::CriticalEdgeSplitter, domtree::DomTree,
-    isa::evm::dense_jump_table,
+    cfg_edit::CfgEditor,
+    critical_edge::CriticalEdgeSplitter,
+    domtree::DomTree,
+    isa::evm::{DenseJumpTableMode, dense_jump_table_for_mode},
 };
 
 /// Establishes the edge preconditions of the stackify allocator (`stackalloc::stackify`).
@@ -30,13 +32,13 @@ pub struct StackifyEdgeSplitter;
 
 impl StackifyEdgeSplitter {
     pub fn run(func: &mut Function, cfg: &mut ControlFlowGraph) {
-        Self::run_with_jump_tables(func, cfg, false);
+        Self::run_with_jump_tables(func, cfg, DenseJumpTableMode::Disabled);
     }
 
     pub(crate) fn run_with_jump_tables(
         func: &mut Function,
         cfg: &mut ControlFlowGraph,
-        use_jump_tables: bool,
+        jump_table_mode: DenseJumpTableMode,
     ) {
         // An all-identical multiway terminator has one semantic destination and needs no per-edge
         // stack state. Canonicalize it before classifying critical or retreating edges; duplicate
@@ -84,11 +86,9 @@ impl StackifyEdgeSplitter {
             for &edge in outgoing {
                 *dest_counts.entry(cfg.edge_data(edge).to).or_default() += 1;
             }
-            let is_jump_table = use_jump_tables
-                && func
-                    .layout
-                    .last_inst_of(from)
-                    .is_some_and(|term| dense_jump_table(func, term).is_some());
+            let is_jump_table = func.layout.last_inst_of(from).is_some_and(|term| {
+                dense_jump_table_for_mode(func, term, jump_table_mode).is_some()
+            });
 
             for &edge in outgoing {
                 let edge = cfg.edge_data(edge);

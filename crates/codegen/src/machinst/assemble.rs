@@ -866,4 +866,131 @@ mod tests {
             Err(LayoutError::JumpTableOffsetOverflow { .. })
         ));
     }
+
+    #[test]
+    fn jump_table_validation_rejects_backward_rel8_and_checks_exact_boundaries() {
+        let func = FuncRef::from_u32(0);
+        let b0 = BlockId(0);
+        let b1 = BlockId(1);
+        let b2 = BlockId(2);
+        let b3 = BlockId(3);
+        let b4 = BlockId(4);
+
+        // 4-target Rel8 packing and exact 255 / 256 delta boundary.
+        let build_rel8_delta = |padding_in_b1: usize| {
+            let mut vcode = VCode::<OpCode>::default();
+            let push_tbl = vcode.add_inst_to_block(OpCode::PUSH32, None, b0);
+            vcode.inst_imm_bytes.insert((push_tbl, smallvec![0u8; 32]));
+            vcode.add_inst_to_block(OpCode::SWAP1, None, b0);
+            vcode.add_inst_to_block(OpCode::BYTE, None, b0);
+            let pc_inst = vcode.add_inst_to_block(OpCode::PC, None, b0);
+            vcode.add_inst_to_block(OpCode::ADD, None, b0);
+            vcode.add_inst_to_block(OpCode::JUMP, None, b0);
+            let labels = smallvec![
+                vcode.labels.push(Label::Block(b1)),
+                vcode.labels.push(Label::Block(b2)),
+                vcode.labels.push(Label::Block(b3)),
+                vcode.labels.push(Label::Block(b4)),
+            ];
+            vcode.fixups.insert((
+                push_tbl,
+                VCodeFixup::JumpTable(JumpTableFixup::Rel8 { pc_inst, labels }),
+            ));
+            vcode.add_inst_to_block(OpCode::JUMPDEST, None, b1);
+            for _ in 0..padding_in_b1 {
+                vcode.add_inst_to_block(OpCode::STOP, None, b1);
+            }
+            for b in [b2, b3, b4] {
+                vcode.add_inst_to_block(OpCode::JUMPDEST, None, b);
+                vcode.add_inst_to_block(OpCode::STOP, None, b);
+            }
+            let mut layout =
+                ObjectLayout::new(vec![(func, vcode, vec![b0, b1, b2, b3, b4])], Vec::new(), 0);
+            while layout
+                .resize(&mut |_, _| smallvec![], &mut |_, _| {}, 0)
+                .unwrap()
+            {}
+            (layout, push_tbl)
+        };
+
+        // PC is at 35, b1 at 38 (+3), b2 at 38+1+247=286 (+251), b3 at 288 (+253), b4 at 290 (+255).
+        let (ok_layout, pt_ok) = build_rel8_delta(247);
+        ok_layout
+            .validate_jump_tables()
+            .expect("delta 255 fits in u8");
+        let (_, bytes) = ok_layout
+            .func_layout(func)
+            .unwrap()
+            .vcode()
+            .inst_imm_bytes
+            .get(pt_ok)
+            .unwrap();
+        assert_eq!(&bytes[..4], &[3, 251, 253, 255]);
+        assert!(bytes[4..].iter().all(|&b| b == 0));
+
+        // One more byte pushes b4 to delta 256 -> JumpTableOffsetOverflow.
+        let (bad_layout, _) = build_rel8_delta(248);
+        assert!(matches!(
+            bad_layout.validate_jump_tables(),
+            Err(LayoutError::JumpTableOffsetOverflow { .. })
+        ));
+
+        // Backward Rel8 target (address < pc) -> JumpTableOffsetOverflow.
+        let mut back = VCode::<OpCode>::default();
+        back.add_inst_to_block(OpCode::JUMPDEST, None, b1);
+        back.add_inst_to_block(OpCode::STOP, None, b1);
+        let pt_back = back.add_inst_to_block(OpCode::PUSH32, None, b0);
+        back.inst_imm_bytes.insert((pt_back, smallvec![0u8; 32]));
+        back.add_inst_to_block(OpCode::SWAP1, None, b0);
+        back.add_inst_to_block(OpCode::BYTE, None, b0);
+        let pc_back = back.add_inst_to_block(OpCode::PC, None, b0);
+        back.add_inst_to_block(OpCode::ADD, None, b0);
+        back.add_inst_to_block(OpCode::JUMP, None, b0);
+        let lbl_back = back.labels.push(Label::Block(b1));
+        back.fixups.insert((
+            pt_back,
+            VCodeFixup::JumpTable(JumpTableFixup::Rel8 {
+                pc_inst: pc_back,
+                labels: smallvec![lbl_back],
+            }),
+        ));
+        let mut back_layout = ObjectLayout::new(vec![(func, back, vec![b1, b0])], Vec::new(), 0);
+        while back_layout
+            .resize(&mut |_, _| smallvec![], &mut |_, _| {}, 0)
+            .unwrap()
+        {}
+        assert!(matches!(
+            back_layout.validate_jump_tables(),
+            Err(LayoutError::JumpTableOffsetOverflow { .. })
+        ));
+
+        // Exact Abs16 boundary: target at 0xffff succeeds, target at 0x10000 fails.
+        let build_abs16_at = |start_offset: u32| {
+            let mut v = VCode::<OpCode>::default();
+            let pt = v.add_inst_to_block(OpCode::PUSH32, None, b0);
+            v.inst_imm_bytes.insert((pt, smallvec![0u8; 32]));
+            let lbl = v.labels.push(Label::Block(b1));
+            v.fixups.insert((
+                pt,
+                VCodeFixup::JumpTable(JumpTableFixup::Abs16(smallvec![lbl])),
+            ));
+            v.add_inst_to_block(OpCode::JUMPDEST, None, b1);
+            v.add_inst_to_block(OpCode::STOP, None, b1);
+            let mut layout =
+                ObjectLayout::new(vec![(func, v, vec![b0, b1])], Vec::new(), start_offset);
+            while layout
+                .resize(&mut |_, _| smallvec![], &mut |_, _| {}, start_offset)
+                .unwrap()
+            {}
+            layout
+        };
+        // PUSH32 is 33 bytes, so start_offset = 0xffff - 33 puts b1 at exact 0xffff.
+        build_abs16_at(0xffff - 33)
+            .validate_jump_tables()
+            .expect("Abs16 target at 0xffff fits");
+        assert!(matches!(
+            build_abs16_at(0x1_0000 - 33).validate_jump_tables(),
+            Err(LayoutError::JumpTableOffsetOverflow { offset: 0x1_0000 })
+        ));
+    }
 }

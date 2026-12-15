@@ -28,8 +28,8 @@ use sonatina_ir::{BlockId, Function, Module, module::FuncRef};
 
 use self::stack::{enter_frame_initialized, leave_frame};
 use super::{
-    DYN_SP_SLOT, DynSpInitKind, DynamicFrameLayout, EvmBackend, EvmFunctionPlan, EvmSectionPlan,
-    FREE_PTR_SLOT, LateCleanupProfile, RunsTarget,
+    DYN_SP_SLOT, DenseJumpTableMode, DynSpInitKind, DynamicFrameLayout, EvmBackend,
+    EvmFunctionPlan, EvmSectionPlan, FREE_PTR_SLOT, LateCleanupProfile, RunsTarget,
     late_block_merge::run_late_block_merge_for_runs,
     machine::{
         lazy_frame::{FrameSite, LazyFramePlan},
@@ -62,6 +62,14 @@ impl<'a> EvmMachineFunctionLowering<'a> {
 
     fn dyn_base(&self) -> u32 {
         self.section_plan.dyn_base
+    }
+
+    fn jump_table_mode(&self) -> DenseJumpTableMode {
+        DenseJumpTableMode::for_policy(
+            self.backend.switch_lowering_strategy,
+            self.backend.late_cleanup_profile,
+            self.runs_target,
+        )
     }
 
     fn frame_layout(&self) -> Option<DynamicFrameLayout> {

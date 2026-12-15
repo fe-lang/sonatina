@@ -19,7 +19,10 @@
 //! recover dense `0..16` switches via [`SwitchFormation::run_evm_dense`] for
 //! packed `PUSH32` jump tables.
 
+use std::collections::BTreeSet;
+
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 use sonatina_ir::{
     BlockId, Function, I256, Immediate, InstId, Type, U256, ValueId,
     inst::{
@@ -28,10 +31,21 @@ use sonatina_ir::{
     },
 };
 
-use super::branch_canonicalize::{compare_value, remove_dead_single_result_inst};
+use super::{
+    branch_canonicalize::{compare_value, remove_dead_single_result_inst},
+    evm_cost::{
+        JUMP_BYTES, JUMP_GAS, JUMPDEST_BYTES, JUMPDEST_GAS, STACK_DUP_GAS, STACK_OP_BYTES,
+        apply_growth_margin, immediate_cost, opcode_cost,
+    },
+};
 use crate::{
     cfg_edit::{CfgEditor, iter_phis_in_block},
-    isa::evm::{MAX_DENSE_ENTRIES, known_u64_upper_bound, qualifies_for_dense_jump_table},
+    isa::evm::{
+        ABS16_DISPATCH_BYTES, ABS16_DISPATCH_GAS, DenseJumpTableMode, FOUR_TARGET_ENTRIES,
+        MAX_DENSE_ENTRIES, RunsTarget, four_target_direct_is_profitable, is_bare_jump_trampoline,
+        known_u64_upper_bound, qualifies_for_dense_jump_table, resolve_branch_outcome,
+    },
+    liveness::{Liveness, phi_args_for_edge},
 };
 
 /// The fewest comparisons worth a table.
@@ -91,29 +105,48 @@ impl SwitchFormation {
     }
 
     pub fn run(&mut self, func: &mut Function) -> bool {
-        self.run_impl(func, false)
+        self.run_impl(func, DenseJumpTableMode::Disabled, 16)
     }
 
     /// Form `br_table` switches from dense `0..16` unsigned comparison trees
     /// (including `i256` machine IR) so EVM can lower them to a packed `PUSH32`
     /// jump table.
     pub fn run_evm_dense(&mut self, func: &mut Function) -> bool {
-        self.run_impl(func, true)
+        self.run_evm_dense_with_mode(func, DenseJumpTableMode::Standard, 16)
     }
 
-    fn run_impl(&mut self, func: &mut Function, evm_dense: bool) -> bool {
+    /// Form `br_table` switches for dense EVM jump tables according to `jt_mode`.
+    pub(crate) fn run_evm_dense_with_mode(
+        &mut self,
+        func: &mut Function,
+        jt_mode: DenseJumpTableMode,
+        reach_depth: u8,
+    ) -> bool {
+        if !jt_mode.is_enabled() {
+            return false;
+        }
+        self.run_impl(func, jt_mode, reach_depth)
+    }
+
+    fn run_impl(
+        &mut self,
+        func: &mut Function,
+        jt_mode: DenseJumpTableMode,
+        reach_depth: u8,
+    ) -> bool {
         let mut editor = CfgEditor::new(func);
         let mut blocks: Vec<_> = editor.cfg().post_order().collect();
         blocks.reverse();
         let mut changed = false;
-        let allow_i256 = self.small_i256_keys || evm_dense;
+        let allow_i256 = self.small_i256_keys || jt_mode.is_enabled();
         for block in blocks {
             changed |= editor.func().layout.is_block_inserted(block)
                 && form_switch(
                     &mut editor,
                     block,
                     allow_i256,
-                    evm_dense,
+                    jt_mode,
+                    reach_depth,
                     self.max_keys_per_test,
                     self.preserve_small_trees,
                 );
@@ -230,10 +263,12 @@ fn form_switch(
     editor: &mut CfgEditor<'_>,
     root: BlockId,
     allow_i256: bool,
-    evm_dense: bool,
+    jt_mode: DenseJumpTableMode,
+    reach_depth: u8,
     max_keys_per_test: u128,
     preserve_small_trees: bool,
 ) -> bool {
+    let evm_dense = jt_mode.is_enabled();
     let func = editor.func();
     let Some(root_test) = test_of(func, root, allow_i256) else {
         return false;
@@ -406,14 +441,32 @@ fn form_switch(
             .iter()
             .filter(|(_, _, values)| !values.is_empty())
             .count();
-        if keys > max_entries as u128
-            || !qualifies_for_dense_jump_table(func, value, keys as usize, tests, reachable_targets)
-            || targets
+        let keys_in_range = keys <= max_entries as u128
+            && !targets
                 .iter()
                 .enumerate()
                 .filter(|(idx, _)| *idx != default)
-                .any(|(_, (_, _, values))| values.iter().any(|k| k >= max_entries))
-        {
+                .any(|(_, (_, _, values))| values.iter().any(|k| k >= max_entries));
+        let standard_ok = keys_in_range
+            && qualifies_for_dense_jump_table(func, value, keys as usize, tests, reachable_targets);
+        let four_target_ok = !standard_ok
+            && jt_mode.four_target_runs().is_some_and(|runs| {
+                qualifies_for_four_target_tree(
+                    editor,
+                    root,
+                    &root_test,
+                    &region,
+                    &targets,
+                    default,
+                    value,
+                    keys,
+                    tests,
+                    reachable_targets,
+                    runs,
+                    reach_depth,
+                )
+            });
+        if !standard_ok && !four_target_ok {
             return false;
         }
     }
@@ -500,6 +553,220 @@ fn form_switch(
     }
     editor.recompute_cfg();
     true
+}
+
+#[allow(clippy::too_many_arguments)]
+fn qualifies_for_four_target_tree(
+    editor: &CfgEditor<'_>,
+    root: BlockId,
+    root_test: &Test,
+    region: &FxHashMap<BlockId, Test>,
+    targets: &[(BlockId, Vec<ValueId>, Values)],
+    default: usize,
+    value: ValueId,
+    keys: u128,
+    tests: usize,
+    reachable_targets: usize,
+    runs: RunsTarget,
+    reach_depth: u8,
+) -> bool {
+    let func = editor.func();
+    if func.dfg.value_is_imm(value)
+        || tests < 3
+        || keys != 3
+        || reachable_targets != FOUR_TARGET_ENTRIES
+        || known_u64_upper_bound(func, value, 4) != Some((FOUR_TARGET_ENTRIES - 1) as u64)
+    {
+        return false;
+    }
+
+    // Form and validate the exact 4-lane mapping before editing: 3 unique
+    // in-range keys in `0..=3` plus default covering the missing 4th lane,
+    // with 4 distinct resolved semantic outcomes matching `dense_jump_table_for_mode`.
+    let mut seen_mask: u8 = 0;
+    let mut sorted_keys = SmallVec::<[usize; FOUR_TARGET_ENTRIES]>::new();
+    let mut outcomes = SmallVec::<[(BlockId, SmallVec<[ValueId; 4]>); FOUR_TARGET_ENTRIES]>::new();
+
+    for (idx, (dest, inputs, values)) in targets.iter().enumerate() {
+        if idx != default && values.is_empty() {
+            continue;
+        }
+        if values.len() != 1 {
+            return false;
+        }
+        let key = values.iter().next().expect("singleton target");
+        if key >= FOUR_TARGET_ENTRIES as u64 {
+            return false;
+        }
+        let key_usize = key as usize;
+        if (seen_mask & (1u8 << key_usize)) != 0 {
+            return false;
+        }
+        seen_mask |= 1u8 << key_usize;
+        if idx != default {
+            sorted_keys.push(key_usize);
+        }
+
+        let outcome = if is_bare_jump_trampoline(func, *dest) {
+            resolve_branch_outcome(func, root, *dest)
+        } else {
+            (*dest, SmallVec::from_slice(inputs))
+        };
+        if outcomes.contains(&outcome) {
+            return false;
+        }
+        outcomes.push(outcome);
+    }
+
+    if seen_mask != 0b1111 || sorted_keys.len() != 3 || outcomes.len() != FOUR_TARGET_ENTRIES {
+        return false;
+    }
+    sorted_keys.sort_unstable();
+
+    // Require the emitted 3-key `br_table` to pass downstream direct-table
+    // admission in `switch.rs`, `edge_split.rs`, `stackify`, and `emit/insn.rs`.
+    if !four_target_direct_is_profitable(&sorted_keys, runs) {
+        return false;
+    }
+
+    // Price the actual decision tree paths against the conservative uncompressed
+    // Abs16 jump table plus any newly created phi edge blocks.
+    if !four_target_tree_is_profitable(func, root, root_test, region, targets, default, tests, runs)
+    {
+        return false;
+    }
+
+    // Skip pressured trees before converting, matching `switch.rs`'s live-set heuristic.
+    let mut liveness = Liveness::default();
+    liveness.compute(func, editor.cfg());
+    let live: BTreeSet<_> = liveness
+        .block_live_outs(root)
+        .iter()
+        .chain(
+            editor
+                .cfg()
+                .succs_of(root)
+                .flat_map(|&succ| phi_args_for_edge(func, root, succ)),
+        )
+        .chain([value])
+        .filter(|&val| !func.dfg.value_is_imm(val))
+        .collect();
+    live.len() + 2 <= usize::from(reach_depth)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn four_target_tree_is_profitable(
+    func: &Function,
+    root: BlockId,
+    root_test: &Test,
+    region: &FxHashMap<BlockId, Test>,
+    targets: &[(BlockId, Vec<ValueId>, Values)],
+    default: usize,
+    tests: usize,
+    runs: RunsTarget,
+) -> bool {
+    let mut block_costs: FxHashMap<BlockId, (u64, u64)> = FxHashMap::default();
+    for (&block, test) in region.iter().chain(std::iter::once((&root, root_test))) {
+        let has_region_child = region.contains_key(&test.nz) || region.contains_key(&test.z);
+        block_costs.insert(
+            block,
+            four_target_test_cost(func, test, has_region_child, runs),
+        );
+    }
+
+    // Uniform distribution over the 4 reachable lanes (`0..=3`) as a documented
+    // heuristic: sum the exact path gas for each input through the decision tree.
+    let mut old_gas_x4: u64 = 0;
+    for k in 0..FOUR_TARGET_ENTRIES as u64 {
+        let mut cur = root;
+        let mut steps = 0usize;
+        loop {
+            steps += 1;
+            if steps > tests {
+                return false;
+            }
+            let test = region.get(&cur).unwrap_or(root_test);
+            let (t_gas, _) = block_costs[&cur];
+            old_gas_x4 += t_gas;
+            let next = if test.taken.contains(k) {
+                old_gas_x4 += JUMPDEST_GAS;
+                test.nz
+            } else {
+                test.z
+            };
+            if region.contains_key(&next) {
+                cur = next;
+            } else {
+                break;
+            }
+        }
+    }
+
+    let mut old_bytes: u64 = block_costs.values().map(|&(_, b)| b).sum();
+    let nz_targets: FxHashSet<BlockId> = region.values().chain([root_test]).map(|t| t.nz).collect();
+    old_bytes += (nz_targets.len() as u64) * JUMPDEST_BYTES;
+
+    // Count new phi edge blocks that `form_switch` will insert when multiple
+    // reachable targets share a destination block with differing phi inputs.
+    let mut unique_dests = FxHashSet::default();
+    let mut extra_bridges = 0u64;
+    for (idx, (dest, _, values)) in targets.iter().enumerate() {
+        if idx != default && values.is_empty() {
+            continue;
+        }
+        if !unique_dests.insert(*dest) {
+            extra_bridges += 1;
+        }
+    }
+
+    let new_gas_x4 = (FOUR_TARGET_ENTRIES as u64) * (ABS16_DISPATCH_GAS + JUMPDEST_GAS)
+        + extra_bridges * (JUMPDEST_GAS + JUMP_GAS);
+    let new_bytes = ABS16_DISPATCH_BYTES
+        + (FOUR_TARGET_ENTRIES as u64) * JUMPDEST_BYTES
+        + extra_bridges * (JUMPDEST_BYTES + JUMP_BYTES);
+
+    let gas_saved_x4 = i128::from(old_gas_x4) - i128::from(new_gas_x4);
+    let bytes_added = apply_growth_margin(new_bytes as i64 - old_bytes as i64);
+    runs.pays_scaled(gas_saved_x4, bytes_added, FOUR_TARGET_ENTRIES as i128)
+}
+
+fn four_target_test_cost(
+    func: &Function,
+    test: &Test,
+    has_region_child: bool,
+    runs: RunsTarget,
+) -> (u64, u64) {
+    let mut gas = 0u64;
+    let mut bytes = 0u64;
+
+    if let Some(ci) = test.cond_inst
+        && func
+            .dfg
+            .inst_result(ci)
+            .is_some_and(|res| func.dfg.users_num(res) == 1)
+    {
+        let op = opcode_cost(func, ci);
+        gas += op.gas;
+        bytes += op.bytes;
+        func.dfg.inst(ci).for_each_value(&mut |val| {
+            if let Some(imm) = func.dfg.value_imm(val) {
+                let imm_c = immediate_cost(imm, runs);
+                gas += imm_c.gas;
+                bytes += imm_c.bytes;
+            }
+        });
+    }
+
+    if has_region_child {
+        gas += STACK_DUP_GAS;
+        bytes += STACK_OP_BYTES;
+    }
+
+    // Conditional branch: conservative PUSH1 target (3 gas, 2 B) + JUMPI (10 gas, 1 B).
+    gas += 13;
+    bytes += 3;
+
+    (gas, bytes)
 }
 
 /// `k kind v` as `v kind' k`.
@@ -988,5 +1255,418 @@ block6:
             .func_store
             .modify(f2, |func| SwitchFormation::new().run_evm_dense(func));
         assert!(!changed2);
+    }
+
+    #[test]
+    fn evm_dense_four_target_tree_admission_and_negatives() {
+        use super::SwitchFormation;
+        use crate::isa::evm::{
+            DenseJumpTableMode, RunsTarget, dense_jump_table_for_mode, test_util::osaka_triple,
+        };
+        use smallvec::smallvec;
+        use sonatina_ir::{
+            I256, Immediate, Linkage, Signature, Type,
+            builder::ModuleBuilder,
+            func_cursor::InstInserter,
+            inst::{
+                arith::Add,
+                cmp::{Eq, IsZero, Lt, Slt},
+                control_flow::{Br, BrTable, Jump, Phi, Return},
+                evm::{EvmMstore, EvmUmod},
+                logic::And,
+            },
+            isa::{Isa, evm::EvmMachine},
+            module::ModuleCtx,
+        };
+        use sonatina_verifier::{VerificationLevel, VerifierConfig, verify_function};
+
+        let machine_verifier_cfg = VerifierConfig {
+            check_dominance: true,
+            allow_detached_entities: false,
+            ..VerifierConfig::for_level(VerificationLevel::Fast)
+        };
+        let i256_imm = |n: u32| Immediate::from_i256(I256::from(n), Type::I256);
+
+        let build_cascade = |ub_mode: &str| {
+            let mb = ModuleBuilder::new(ModuleCtx::new(&EvmMachine::new(osaka_triple())));
+            let f = mb
+                .declare_function(Signature::new(
+                    "cascade",
+                    Linkage::Public,
+                    &[Type::I256],
+                    &[Type::I256],
+                ))
+                .unwrap();
+            let mut fb = mb.func_builder::<InstInserter>(f);
+            let is = EvmMachine::new(osaka_triple()).inst_set();
+            let entry = fb.append_block();
+            let b1 = fb.append_block();
+            let b2 = fb.append_block();
+            let leaves: Vec<_> = (0..4).map(|_| fb.append_block()).collect();
+
+            fb.switch_to_block(entry);
+            let arg = fb.args()[0];
+            let scrut = match ub_mode {
+                "ub3" => {
+                    let c3 = fb.make_imm_value(i256_imm(3));
+                    fb.insert_inst(And::new(is, arg, c3), Type::I256)
+                }
+                "ub4" => {
+                    let c5 = fb.make_imm_value(i256_imm(5));
+                    fb.insert_inst(EvmUmod::new(is, arg, c5), Type::I256)
+                }
+                "unbounded" => arg,
+                _ => unreachable!(),
+            };
+            let c3 = fb.make_imm_value(i256_imm(3));
+            let lt3 = fb.insert_inst(Lt::new(is, scrut, c3), Type::I256);
+            fb.insert_inst_no_result(Br::new(is, lt3, b1, leaves[3]));
+
+            fb.switch_to_block(b1);
+            let c2 = fb.make_imm_value(i256_imm(2));
+            let lt2 = fb.insert_inst(Lt::new(is, scrut, c2), Type::I256);
+            fb.insert_inst_no_result(Br::new(is, lt2, b2, leaves[2]));
+
+            fb.switch_to_block(b2);
+            let iz = fb.insert_inst(IsZero::new(is, scrut), Type::I256);
+            fb.insert_inst_no_result(Br::new(is, iz, leaves[0], leaves[1]));
+
+            for (i, &leaf) in leaves.iter().enumerate() {
+                fb.switch_to_block(leaf);
+                let val = fb.make_imm_value(i256_imm(17 + i as u32));
+                fb.insert_inst_no_result(Return::new_single(is, val));
+            }
+            fb.seal_all();
+            fb.finish();
+            (mb.build(), f, entry, leaves)
+        };
+
+        let high = DenseJumpTableMode::StandardWithFourTarget(RunsTarget::Finite(1_000_000));
+        let max_rt = DenseJumpTableMode::StandardWithFourTarget(RunsTarget::MaxRuntime);
+        let low = DenseJumpTableMode::StandardWithFourTarget(RunsTarget::Finite(50));
+        let balanced = DenseJumpTableMode::StandardWithFourTarget(RunsTarget::Finite(200));
+
+        // 1) Bounded 0..=3 cascade forms 3-key + default BrTable at high runs and MaxRuntime,
+        //    and downstream `dense_jump_table_for_mode` agrees on exact 4-lane mapping.
+        for mode in [high, max_rt] {
+            let (module, f, entry, leaves) = build_cascade("ub3");
+            let changed = module.func_store.modify(f, |func| {
+                let c = SwitchFormation::new().run_evm_dense_with_mode(func, mode, 16);
+                let report = verify_function(&module.ctx, f, func, &machine_verifier_cfg);
+                assert!(report.is_ok(), "invalid IR after formation: {report}");
+                c
+            });
+            assert!(changed);
+            module.func_store.view(f, |func| {
+                let term = func.layout.last_inst_of(entry).unwrap();
+                let table = func.dfg.downcast::<&BrTable>(term).expect("br_table");
+                assert_eq!(table.table().len(), 3);
+                let jt = dense_jump_table_for_mode(func, term, mode)
+                    .expect("downstream jump table must accept formed br_table");
+                assert!(!jt.needs_bounds_check);
+                assert_eq!(jt.targets.as_slice(), leaves.as_slice());
+            });
+        }
+
+        // 2) Standard, Disabled, low runs, and balanced runs reject the 4-target cascade.
+        for mode in [
+            DenseJumpTableMode::Disabled,
+            DenseJumpTableMode::Standard,
+            low,
+            balanced,
+        ] {
+            let (module, f, _, _) = build_cascade("ub3");
+            let changed = module.func_store.modify(f, |func| {
+                SwitchFormation::new().run_evm_dense_with_mode(func, mode, 16)
+            });
+            assert!(!changed, "mode {mode:?} must not form 4-target switch");
+        }
+
+        // 3) ub == 4 and unbounded scrutinees are rejected even at MaxRuntime.
+        for ub_mode in ["ub4", "unbounded"] {
+            let (module, f, _, _) = build_cascade(ub_mode);
+            let changed = module.func_store.modify(f, |func| {
+                SwitchFormation::new().run_evm_dense_with_mode(func, max_rt, 16)
+            });
+            assert!(!changed, "{ub_mode} must not form 4-target switch");
+        }
+
+        // 4) Non-3 default lane (bare `br scrut` exits lane 0 first -> default = lane 0).
+        {
+            let mb = ModuleBuilder::new(ModuleCtx::new(&EvmMachine::new(osaka_triple())));
+            let f = mb
+                .declare_function(Signature::new(
+                    "def0",
+                    Linkage::Public,
+                    &[Type::I256],
+                    &[Type::I256],
+                ))
+                .unwrap();
+            let mut fb = mb.func_builder::<InstInserter>(f);
+            let is = EvmMachine::new(osaka_triple()).inst_set();
+            let entry = fb.append_block();
+            let b1 = fb.append_block();
+            let b2 = fb.append_block();
+            let leaves: Vec<_> = (0..4).map(|_| fb.append_block()).collect();
+
+            fb.switch_to_block(entry);
+            let arg = fb.args()[0];
+            let c3 = fb.make_imm_value(Immediate::from(3u32));
+            let scrut = fb.insert_inst(And::new(is, arg, c3), Type::I256);
+            fb.insert_inst_no_result(Br::new(is, scrut, b1, leaves[0]));
+
+            fb.switch_to_block(b1);
+            let c1 = fb.make_imm_value(Immediate::from(1u32));
+            let eq1 = fb.insert_inst(Eq::new(is, scrut, c1), Type::I256);
+            fb.insert_inst_no_result(Br::new(is, eq1, leaves[1], b2));
+
+            fb.switch_to_block(b2);
+            let c2 = fb.make_imm_value(Immediate::from(2u32));
+            let eq2 = fb.insert_inst(Eq::new(is, scrut, c2), Type::I256);
+            fb.insert_inst_no_result(Br::new(is, eq2, leaves[2], leaves[3]));
+
+            for (i, &leaf) in leaves.iter().enumerate() {
+                fb.switch_to_block(leaf);
+                let val = fb.make_imm_value(Immediate::from((100 + i) as u32));
+                fb.insert_inst_no_result(Return::new_single(is, val));
+            }
+            fb.seal_all();
+            fb.finish();
+
+            let module = mb.build();
+            let changed = module.func_store.modify(f, |func| {
+                SwitchFormation::new().run_evm_dense_with_mode(func, high, 16)
+            });
+            assert!(changed);
+            module.func_store.view(f, |func| {
+                let term = func.layout.last_inst_of(entry).unwrap();
+                let table = func.dfg.downcast::<&BrTable>(term).expect("br_table");
+                assert_eq!(*table.default(), Some(leaves[0]));
+                let jt = dense_jump_table_for_mode(func, term, high).expect("qualifies");
+                assert_eq!(jt.targets.as_slice(), leaves.as_slice());
+            });
+        }
+
+        // 5) Duplicate destination with 4 differing phi inputs forms a valid 4-target switch
+        //    with edge blocks; repeating the same phi input (only 3 outcomes) is rejected.
+        for duplicate_phi in [false, true] {
+            let mb = ModuleBuilder::new(ModuleCtx::new(&EvmMachine::new(osaka_triple())));
+            let f = mb
+                .declare_function(Signature::new(
+                    "phi_join",
+                    Linkage::Public,
+                    &[Type::I256],
+                    &[Type::I256],
+                ))
+                .unwrap();
+            let mut fb = mb.func_builder::<InstInserter>(f);
+            let is = EvmMachine::new(osaka_triple()).inst_set();
+            let entry = fb.append_block();
+            let b1 = fb.append_block();
+            let b2 = fb.append_block();
+            let leaf0 = fb.append_block();
+            let join = fb.append_block();
+
+            fb.switch_to_block(entry);
+            let arg = fb.args()[0];
+            let c3 = fb.make_imm_value(i256_imm(3));
+            let scrut = fb.insert_inst(And::new(is, arg, c3), Type::I256);
+            let lt3 = fb.insert_inst(Lt::new(is, scrut, c3), Type::I256);
+            fb.insert_inst_no_result(Br::new(is, lt3, b1, join));
+
+            fb.switch_to_block(b1);
+            let c2 = fb.make_imm_value(i256_imm(2));
+            let lt2 = fb.insert_inst(Lt::new(is, scrut, c2), Type::I256);
+            fb.insert_inst_no_result(Br::new(is, lt2, b2, join));
+
+            fb.switch_to_block(b2);
+            let iz = fb.insert_inst(IsZero::new(is, scrut), Type::I256);
+            fb.insert_inst_no_result(Br::new(is, iz, leaf0, join));
+
+            fb.switch_to_block(leaf0);
+            fb.insert_inst_no_result(Jump::new(is, join));
+
+            fb.switch_to_block(join);
+            let v10 = fb.make_imm_value(i256_imm(10));
+            let v20 = fb.make_imm_value(i256_imm(20));
+            let v30 = fb.make_imm_value(i256_imm(30));
+            let v40 = fb.make_imm_value(i256_imm(40));
+            let phi_val = fb.insert_inst(
+                Phi::new(
+                    is,
+                    smallvec![
+                        (v40, entry),
+                        (v30, b1),
+                        (v20, b2),
+                        (if duplicate_phi { v40 } else { v10 }, leaf0),
+                    ],
+                ),
+                Type::I256,
+            );
+            fb.insert_inst_no_result(Return::new_single(is, phi_val));
+            fb.seal_all();
+            fb.finish();
+
+            let module = mb.build();
+            let changed = module.func_store.modify(f, |func| {
+                let c = SwitchFormation::new().run_evm_dense_with_mode(func, high, 16);
+                let report = verify_function(&module.ctx, f, func, &machine_verifier_cfg);
+                assert!(report.is_ok(), "invalid IR: {report}");
+                c
+            });
+            if duplicate_phi {
+                assert!(!changed, "duplicate phi outcome must be rejected");
+            } else {
+                assert!(
+                    changed,
+                    "4 distinct phi outcomes should form 4-target switch"
+                );
+                module.func_store.view(f, |func| {
+                    let term = func.layout.last_inst_of(entry).unwrap();
+                    assert!(dense_jump_table_for_mode(func, term, high).is_some());
+                });
+            }
+        }
+
+        // 6) Signed comparison (`slt`), non-bare side-effect block, and stack-pressured
+        //    trees are rejected even at MaxRuntime.
+        {
+            // Signed `slt` tree on `and arg 3`.
+            let mb = ModuleBuilder::new(ModuleCtx::new(&EvmMachine::new(osaka_triple())));
+            let f = mb
+                .declare_function(Signature::new(
+                    "signed",
+                    Linkage::Public,
+                    &[Type::I256],
+                    &[Type::I256],
+                ))
+                .unwrap();
+            let mut fb = mb.func_builder::<InstInserter>(f);
+            let is = EvmMachine::new(osaka_triple()).inst_set();
+            let entry = fb.append_block();
+            let b1 = fb.append_block();
+            let b2 = fb.append_block();
+            let leaves: Vec<_> = (0..4).map(|_| fb.append_block()).collect();
+            fb.switch_to_block(entry);
+            let c3 = fb.make_imm_value(Immediate::from(3u32));
+            let scrut = fb.insert_inst(And::new(is, fb.args()[0], c3), Type::I256);
+            let slt3 = fb.insert_inst(Slt::new(is, scrut, c3), Type::I256);
+            fb.insert_inst_no_result(Br::new(is, slt3, b1, leaves[3]));
+            fb.switch_to_block(b1);
+            let c2 = fb.make_imm_value(Immediate::from(2u32));
+            let slt2 = fb.insert_inst(Slt::new(is, scrut, c2), Type::I256);
+            fb.insert_inst_no_result(Br::new(is, slt2, b2, leaves[2]));
+            fb.switch_to_block(b2);
+            let iz = fb.insert_inst(IsZero::new(is, scrut), Type::I256);
+            fb.insert_inst_no_result(Br::new(is, iz, leaves[0], leaves[1]));
+            for (i, &leaf) in leaves.iter().enumerate() {
+                fb.switch_to_block(leaf);
+                let v = fb.make_imm_value(Immediate::from(i as u32));
+                fb.insert_inst_no_result(Return::new_single(is, v));
+            }
+            fb.seal_all();
+            fb.finish();
+            let module = mb.build();
+            let changed = module.func_store.modify(f, |func| {
+                SwitchFormation::new().run_evm_dense_with_mode(func, max_rt, 16)
+            });
+            assert!(!changed, "signed i256 comparisons must be rejected");
+        }
+        {
+            // Non-bare internal block with `evm_mstore` before `lt 2` (XMSS-144 shape).
+            let mb = ModuleBuilder::new(ModuleCtx::new(&EvmMachine::new(osaka_triple())));
+            let f = mb
+                .declare_function(Signature::new(
+                    "side_effect",
+                    Linkage::Public,
+                    &[Type::I256],
+                    &[Type::I256],
+                ))
+                .unwrap();
+            let mut fb = mb.func_builder::<InstInserter>(f);
+            let is = EvmMachine::new(osaka_triple()).inst_set();
+            let entry = fb.append_block();
+            let b1 = fb.append_block();
+            let b2 = fb.append_block();
+            let leaves: Vec<_> = (0..4).map(|_| fb.append_block()).collect();
+            fb.switch_to_block(entry);
+            let c3 = fb.make_imm_value(Immediate::from(3u32));
+            let scrut = fb.insert_inst(And::new(is, fb.args()[0], c3), Type::I256);
+            let lt3 = fb.insert_inst(Lt::new(is, scrut, c3), Type::I256);
+            fb.insert_inst_no_result(Br::new(is, lt3, b1, leaves[3]));
+            fb.switch_to_block(b1);
+            let addr = fb.make_imm_value(Immediate::from(0x40u32));
+            fb.insert_inst_no_result(EvmMstore::new(is, addr, scrut));
+            let c2 = fb.make_imm_value(Immediate::from(2u32));
+            let lt2 = fb.insert_inst(Lt::new(is, scrut, c2), Type::I256);
+            fb.insert_inst_no_result(Br::new(is, lt2, b2, leaves[2]));
+            fb.switch_to_block(b2);
+            let iz = fb.insert_inst(IsZero::new(is, scrut), Type::I256);
+            fb.insert_inst_no_result(Br::new(is, iz, leaves[0], leaves[1]));
+            for (i, &leaf) in leaves.iter().enumerate() {
+                fb.switch_to_block(leaf);
+                let v = fb.make_imm_value(Immediate::from(i as u32));
+                fb.insert_inst_no_result(Return::new_single(is, v));
+            }
+            fb.seal_all();
+            fb.finish();
+            let module = mb.build();
+            let changed = module.func_store.modify(f, |func| {
+                SwitchFormation::new().run_evm_dense_with_mode(func, max_rt, 16)
+            });
+            assert!(!changed, "non-bare side-effect block must be rejected");
+        }
+        {
+            // Stack-pressured 4-target tree (`live.len() + 2 > reach_depth`) is rejected.
+            let mb = ModuleBuilder::new(ModuleCtx::new(&EvmMachine::new(osaka_triple())));
+            let f = mb
+                .declare_function(Signature::new(
+                    "pressured",
+                    Linkage::Public,
+                    &[Type::I256, Type::I256, Type::I256, Type::I256],
+                    &[Type::I256],
+                ))
+                .unwrap();
+            let mut fb = mb.func_builder::<InstInserter>(f);
+            let is = EvmMachine::new(osaka_triple()).inst_set();
+            let entry = fb.append_block();
+            let b1 = fb.append_block();
+            let b2 = fb.append_block();
+            let leaves: Vec<_> = (0..4).map(|_| fb.append_block()).collect();
+            let [a0, a1, a2, a3] = [fb.args()[0], fb.args()[1], fb.args()[2], fb.args()[3]];
+            fb.switch_to_block(entry);
+            let c3 = fb.make_imm_value(Immediate::from(3u32));
+            let scrut = fb.insert_inst(And::new(is, a0, c3), Type::I256);
+            let lt3 = fb.insert_inst(Lt::new(is, scrut, c3), Type::I256);
+            fb.insert_inst_no_result(Br::new(is, lt3, b1, leaves[3]));
+            fb.switch_to_block(b1);
+            let c2 = fb.make_imm_value(Immediate::from(2u32));
+            let lt2 = fb.insert_inst(Lt::new(is, scrut, c2), Type::I256);
+            fb.insert_inst_no_result(Br::new(is, lt2, b2, leaves[2]));
+            fb.switch_to_block(b2);
+            let iz = fb.insert_inst(IsZero::new(is, scrut), Type::I256);
+            fb.insert_inst_no_result(Br::new(is, iz, leaves[0], leaves[1]));
+            for (i, &leaf) in leaves.iter().enumerate() {
+                fb.switch_to_block(leaf);
+                let s1 = fb.insert_inst(Add::new(is, a1, a2), Type::I256);
+                let s2 = fb.insert_inst(Add::new(is, s1, a3), Type::I256);
+                let ci = fb.make_imm_value(Immediate::from(i as u32));
+                let s3 = fb.insert_inst(Add::new(is, s2, ci), Type::I256);
+                fb.insert_inst_no_result(Return::new_single(is, s3));
+            }
+            fb.seal_all();
+            fb.finish();
+            let module = mb.build();
+            // 4 live values (scrut, a1, a2, a3) + 2 = 6 > reach_depth 5 -> rejected.
+            let changed_pressured = module.func_store.modify(f, |func| {
+                SwitchFormation::new().run_evm_dense_with_mode(func, max_rt, 5)
+            });
+            assert!(!changed_pressured, "pressured tree must be rejected");
+            // Same tree with reach_depth 6 -> accepted.
+            let changed_unpressured = module.func_store.modify(f, |func| {
+                SwitchFormation::new().run_evm_dense_with_mode(func, max_rt, 6)
+            });
+            assert!(changed_unpressured, "unpressured tree should be accepted");
+        }
     }
 }
