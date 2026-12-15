@@ -196,6 +196,39 @@ impl EvmBackend {
             && self.cost_policy.is_some_and(|p| p.is_min_size())
     }
 
+    /// Returns whether an oversized runtime section should try an intermediate
+    /// speed-preserving recovery pass (compact `Balanced` immediates without an
+    /// explicit high-runs cost policy) before falling back to full size
+    /// recovery.
+    pub(crate) fn can_try_speed_recovery(&self) -> bool {
+        self.late_cleanup_profile == LateCleanupProfile::Speed
+            && self.cost_policy.is_some_and(|policy| {
+                matches!(
+                    policy.target_runs,
+                    RunsTarget::Finite(1_001..) | RunsTarget::MaxRuntime
+                )
+            })
+    }
+
+    /// Clone this backend configured for an intermediate speed-preserving
+    /// recovery retry (`Balanced` immediates, `Speed` late cleanup, cleared
+    /// cost policy, and disabled internal runtime size limit).
+    pub(crate) fn for_speed_recovery(&self) -> Self {
+        Self {
+            isa: Evm::new(self.isa.triple()),
+            stackify_reach_depth: self.stackify_reach_depth,
+            stackify_search_profile: self.stackify_search_profile,
+            arena_cost_model: self.arena_cost_model,
+            late_cleanup_profile: LateCleanupProfile::Speed,
+            switch_lowering_strategy: self.switch_lowering_strategy,
+            immediate_materialization_mode: ImmediateMaterializationMode::Balanced,
+            cost_policy: None,
+            max_runtime_bytes: None,
+            capture_stackify_trace: self.capture_stackify_trace,
+            record_lowering: self.record_lowering,
+        }
+    }
+
     /// Clone this backend configured for Tier 1 backend-only size recovery
     /// (`runs = 0`, full size cleanup, linear switches, size immediates).
     pub(crate) fn for_size_recovery(&self) -> Self {
@@ -568,10 +601,139 @@ fn u32_to_evm_push_bytes(value: u32, policy: PushWidthPolicy) -> SmallVec<[u8; 4
 
 #[cfg(test)]
 mod tests {
-    use super::PushWidthPolicy;
+    use sonatina_ir::isa::{Isa, evm::Evm};
+    use sonatina_triple::{Architecture, EvmVersion, OperatingSystem, TargetTriple, Vendor};
+
+    use crate::{
+        isa::evm::{
+            EvmBackend, EvmCostPolicy, ImmediateMaterializationMode, LateCleanupProfile,
+            PushWidthPolicy, RunsTarget, SwitchLoweringStrategy, memory_plan::ArenaCostModel,
+        },
+        stackalloc::StackifySearchProfile,
+    };
+
+    fn osaka_isa() -> Evm {
+        Evm::new(TargetTriple::new(
+            Architecture::Evm,
+            Vendor::Ethereum,
+            OperatingSystem::Evm(EvmVersion::Osaka),
+        ))
+    }
 
     #[test]
     fn default_push_width_policy_is_minimal_relax() {
         assert_eq!(PushWidthPolicy::default(), PushWidthPolicy::MinimalRelax);
+    }
+
+    #[test]
+    fn speed_recovery_preserves_speed_config_and_disables_recursive_retries() {
+        let arena_cost_model = ArenaCostModel {
+            w_mem: 3,
+            w_save: 5,
+            w_code: 11,
+            w_stack: 13,
+            max_save_words_per_call: 64,
+        };
+        let backend = EvmBackend::new(osaka_isa())
+            .with_stackify_reach_depth(12)
+            .with_stackify_search_profile(StackifySearchProfile::GreedyWide)
+            .with_arena_cost_model(arena_cost_model)
+            .with_late_cleanup_profile(LateCleanupProfile::Speed)
+            .with_switch_lowering_strategy(SwitchLoweringStrategy::Tree)
+            .with_immediate_materialization_mode(ImmediateMaterializationMode::Gas)
+            .with_cost_policy(EvmCostPolicy::for_runs(1_000_000).with_max_runtime_bytes(Some(1024)))
+            .with_stackify_trace_capture(true)
+            .with_lowering_record(true);
+
+        assert!(backend.can_try_speed_recovery());
+
+        let speed = backend.for_speed_recovery();
+        assert_eq!(speed.isa.triple(), backend.isa.triple());
+        assert_eq!(speed.stackify_reach_depth, 12);
+        assert_eq!(
+            speed.stackify_search_profile,
+            StackifySearchProfile::GreedyWide
+        );
+        assert_eq!(speed.arena_cost_model.w_mem, arena_cost_model.w_mem);
+        assert_eq!(speed.arena_cost_model.w_save, arena_cost_model.w_save);
+        assert_eq!(speed.arena_cost_model.w_code, arena_cost_model.w_code);
+        assert_eq!(speed.arena_cost_model.w_stack, arena_cost_model.w_stack);
+        assert_eq!(
+            speed.arena_cost_model.max_save_words_per_call,
+            arena_cost_model.max_save_words_per_call
+        );
+        assert_eq!(speed.late_cleanup_profile, LateCleanupProfile::Speed);
+        assert_eq!(speed.switch_lowering_strategy, SwitchLoweringStrategy::Tree);
+        assert_eq!(
+            speed.immediate_materialization_mode,
+            ImmediateMaterializationMode::Balanced
+        );
+        assert_eq!(speed.cost_policy, None);
+        assert_eq!(speed.max_runtime_bytes, None);
+        assert!(speed.capture_stackify_trace);
+        assert!(speed.record_lowering);
+        assert!(!speed.can_try_speed_recovery());
+        assert!(!speed.is_size_recovery());
+    }
+
+    #[test]
+    fn speed_recovery_eligibility_requires_speed_profile_and_high_runs() {
+        let base =
+            EvmBackend::new(osaka_isa()).with_late_cleanup_profile(LateCleanupProfile::Speed);
+        assert!(!base.can_try_speed_recovery());
+
+        for (profile, policy, expected) in [
+            (
+                LateCleanupProfile::Off,
+                Some(EvmCostPolicy::for_runs(1_000_000)),
+                false,
+            ),
+            (
+                LateCleanupProfile::Size,
+                Some(EvmCostPolicy::for_runs(1_000_000)),
+                false,
+            ),
+            (LateCleanupProfile::Speed, None, false),
+            (
+                LateCleanupProfile::Speed,
+                Some(EvmCostPolicy::min_size()),
+                false,
+            ),
+            (
+                LateCleanupProfile::Speed,
+                Some(EvmCostPolicy::for_runs(200)),
+                false,
+            ),
+            (
+                LateCleanupProfile::Speed,
+                Some(EvmCostPolicy::for_runs(1_000)),
+                false,
+            ),
+            (
+                LateCleanupProfile::Speed,
+                Some(EvmCostPolicy::for_runs(1_001)),
+                true,
+            ),
+            (
+                LateCleanupProfile::Speed,
+                Some(EvmCostPolicy::for_runs(1_000_000)),
+                true,
+            ),
+            (
+                LateCleanupProfile::Speed,
+                Some(EvmCostPolicy::for_target(RunsTarget::MaxRuntime)),
+                true,
+            ),
+        ] {
+            let mut backend = EvmBackend::new(osaka_isa()).with_late_cleanup_profile(profile);
+            if let Some(policy) = policy {
+                backend = backend.with_cost_policy(policy);
+            }
+            assert_eq!(
+                backend.can_try_speed_recovery(),
+                expected,
+                "unexpected eligibility for profile={profile:?} policy={policy:?}"
+            );
+        }
     }
 }
