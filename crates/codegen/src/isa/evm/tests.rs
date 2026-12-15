@@ -5615,64 +5615,293 @@ block2:
     }
 }
 
+fn compile_and_run_runtime_revm(source: &str, calldata: &[u8]) -> (Vec<u8>, Vec<u8>, u64) {
+    use revm::{
+        Context, EvmContext, Handler,
+        handler::register::EvmHandler,
+        interpreter::{Host, InstructionResult, Interpreter},
+        primitives::{
+            AccountInfo, Address, Bytecode, Bytes, Env, ExecutionResult, OsakaSpec, Output,
+            TransactTo, U256,
+        },
+    };
+
+    let parsed = parse_module(source).expect("module parses");
+    let backend = osaka_backend();
+    let artifact = crate::object::compile_object(
+        &parsed.module,
+        &backend,
+        "Contract",
+        &CompileOptions::default(),
+    )
+    .expect("contract compiles");
+    let recorded = crate::object::compile_object(
+        &parsed.module,
+        &backend,
+        "Contract",
+        &CompileOptions {
+            emit_lowering: true,
+            ..CompileOptions::default()
+        },
+    )
+    .expect("contract compiles with lowering record");
+    let runtime_bytes = artifact
+        .sections
+        .iter()
+        .find(|(name, _)| name.0 == "runtime")
+        .expect("missing runtime section")
+        .1
+        .bytes
+        .clone();
+    let recorded_bytes = &recorded
+        .sections
+        .iter()
+        .find(|(name, _)| name.0 == "runtime")
+        .expect("missing recorded runtime section")
+        .1
+        .bytes;
+    assert_eq!(
+        &runtime_bytes, recorded_bytes,
+        "emit_lowering_record must produce byte-identical runtime bytecode"
+    );
+
+    fn clz<H: Host + ?Sized>(interpreter: &mut Interpreter, _: &mut H) {
+        if !interpreter.gas.record_cost(5) {
+            interpreter.instruction_result = InstructionResult::OutOfGas;
+            return;
+        }
+        match interpreter.stack.pop() {
+            Ok(word) => {
+                let _ = interpreter.stack.push(U256::from(word.leading_zeros()));
+            }
+            Err(result) => interpreter.instruction_result = result,
+        }
+    }
+    fn register<EXT, DB: revm::Database>(handler: &mut EvmHandler<'_, EXT, DB>) {
+        handler
+            .instruction_table
+            .insert(super::opcode::OpCode::CLZ as u8, clz::<Context<EXT, DB>>);
+    }
+
+    struct NoopInspector;
+    impl<DB: revm::Database> revm::Inspector<DB> for NoopInspector {}
+
+    let mut db = revm::InMemoryDB::default();
+    let revm_bytecode = Bytecode::new_raw(Bytes::copy_from_slice(&runtime_bytes));
+    let contract = Address::repeat_byte(0x12);
+    db.insert_account_info(
+        contract,
+        AccountInfo {
+            balance: U256::ZERO,
+            nonce: 0,
+            code_hash: revm_bytecode.hash_slow(),
+            code: Some(revm_bytecode),
+        },
+    );
+
+    let mut env = Env::default();
+    env.tx.clear();
+    env.tx.transact_to = TransactTo::Call(contract);
+    env.tx.data = Bytes::copy_from_slice(calldata);
+
+    let mut handler = Handler::mainnet::<OsakaSpec>();
+    handler.append_handler_register_plain(register);
+    let context = Context::new(EvmContext::new_with_env(db, Box::new(env)), NoopInspector);
+    let mut evm = revm::Evm::new(context, handler);
+    let res = evm.transact_commit().expect("evm executes");
+    match res {
+        ExecutionResult::Success {
+            output: Output::Call(out),
+            gas_used,
+            ..
+        } => (runtime_bytes, out.to_vec(), gas_used),
+        other => panic!("unexpected revm execution result: {other:?}"),
+    }
+}
+
 #[test]
 fn private_callee_i256_allocation_arg_keeps_arena_base_zero_and_places_hot_buffer_at_zero() {
-    let parsed = parse_module(
-        r#"
+    use revm::primitives::keccak256;
+
+    let build_module = |large_size: u32, hot_size: u32, large_first: bool| {
+        let large_tail = large_size - 32;
+        let allocs = if large_first {
+            format!(
+                "    v0.*i8 = evm_malloc {large_size}.i256;\n\
+                     v1.i256 = ptr_to_int v0 i256;\n\
+                     v2.*i8 = evm_malloc {hot_size}.i256;\n\
+                     v3.i256 = ptr_to_int v2 i256;"
+            )
+        } else {
+            format!(
+                "    v2.*i8 = evm_malloc {hot_size}.i256;\n\
+                     v3.i256 = ptr_to_int v2 i256;\n\
+                     v0.*i8 = evm_malloc {large_size}.i256;\n\
+                     v1.i256 = ptr_to_int v0 i256;"
+            )
+        };
+        format!(
+            r#"
 target = "evm-ethereum-osaka"
 evm_fixed_memory_limit = 0x40
 
-func private %hash_both(v0.i256, v1.i256) -> i256 {
+func private %hash_both(v0.i256, v1.i256) -> i256 {{
 block0:
-    v2.i256 = add v1 32.i256;
-    mstore v2 1.i256 i256;
-    v3.i256 = evm_keccak256 v1 64.i256;
-    v4.i256 = evm_keccak256 v0 64.i256;
-    v5.i256 = xor v3 v4;
-    return v5;
-}
+    v2.i256 = add v0 {large_tail}.i256;
+    mstore v2 33.i256 i256;
+    v3.i256 = add v1 32.i256;
+    mstore v3 1.i256 i256;
+    v4.i256 = evm_keccak256 v1 {hot_size}.i256;
+    v5.i256 = evm_keccak256 v0 {large_size}.i256;
+    v6.i256 = xor v4 v5;
+    return v6;
+}}
 
-func public %entry() {
+func public %entry() {{
 block0:
-    v0.*i8 = evm_malloc 64.i256;
-    v1.i256 = ptr_to_int v0 i256;
-    v2.*i8 = evm_malloc 64.i256;
-    v3.i256 = ptr_to_int v2 i256;
+{allocs}
     mstore v1 10.i256 i256;
     mstore v3 20.i256 i256;
     mstore v3 21.i256 i256;
     mstore v3 22.i256 i256;
-    v4.i256 = evm_keccak256 v3 64.i256;
+    v4.i256 = evm_keccak256 v3 {hot_size}.i256;
     mstore v3 v4 i256;
     v5.i256 = call %hash_both v1 v3;
+    v8.i256 = mload v3 i256;
+    v9.i256 = xor v5 v8;
     v6.*i8 = evm_malloc 32.i256;
     v7.i256 = ptr_to_int v6 i256;
-    mstore v7 v5 i256;
+    mstore v7 v9 i256;
     evm_return v7 32.i256;
-}
-"#,
-    )
-    .expect("module parses");
+}}
+
+object @Contract {{
+    section runtime {{
+        entry %entry;
+    }}
+}}
+"#
+        )
+    };
+
+    let expected_output = |large_size: u32, hot_size: u32| -> [u8; 32] {
+        let mut hot = vec![0u8; hot_size as usize];
+        hot[31] = 22;
+        let first_hot_hash = keccak256(&hot);
+        hot[0..32].copy_from_slice(first_hot_hash.as_slice());
+        hot[63] = 1;
+        let second_hot_hash = keccak256(&hot);
+
+        let mut large = vec![0u8; large_size as usize];
+        large[31] = 10;
+        large[(large_size as usize) - 1] = 33;
+        let large_hash = keccak256(&large);
+
+        let mut out = [0u8; 32];
+        for i in 0..32 {
+            out[i] = second_hot_hash[i] ^ large_hash[i] ^ first_hot_hash[i];
+        }
+        out
+    };
+
     let backend = osaka_backend();
-    let entry = find_func(&parsed.module, "entry");
-    let prepared =
-        super::test_util::prepare_root(&parsed.module, &backend, entry).expect("prepare succeeds");
-    assert_eq!(prepared.section_plan().arena_base, 0);
-    assert_eq!(prepared.section_plan().scratch_peak_words, 0);
-    // The hotter second buffer (`v3`) should land at address 0 despite being
-    // declared after `v1`.
-    let dumped = prepared
-        .module()
-        .func_store
-        .view(entry, |func| FuncWriter::new(entry, func).dump_string());
+    let mut xmss144_metrics = None;
+    for (large_size, hot_size) in [
+        (64u32, 64u32),
+        (1024, 64),
+        (1025, 64),
+        (1088, 112),
+        (1368, 154),
+        (1894, 154),
+    ] {
+        for large_first in [true, false] {
+            let source = build_module(large_size, hot_size, large_first);
+            let parsed = parse_module(&source).expect("module parses");
+            let entry = find_func(&parsed.module, "entry");
+            let prepared = super::test_util::prepare_root(&parsed.module, &backend, entry)
+                .expect("prepare succeeds");
+            assert_eq!(
+                prepared.section_plan().arena_base,
+                0,
+                "large={large_size} hot={hot_size} large_first={large_first}"
+            );
+            assert_eq!(prepared.section_plan().scratch_peak_words, 0);
+            assert!(!prepared.section_plan().shares_free_ptr);
+            assert!(
+                prepared
+                    .function_plan(entry)
+                    .expect("entry plan")
+                    .entry_free_ptr
+                    .is_none(),
+                "expected no heap free-pointer init for large={large_size} hot={hot_size}"
+            );
+            assert_eq!(
+                prepared.section_plan().stable_chain_peak_words,
+                hot_size.div_ceil(32) + large_size.div_ceil(32),
+                "rounded stable word peak for large={large_size} hot={hot_size}"
+            );
+            let dumped = prepared
+                .module()
+                .func_store
+                .view(entry, |func| FuncWriter::new(entry, func).dump_string());
+            assert!(
+                !dumped.contains("evm_malloc"),
+                "expected no remaining heap mallocs:\n{dumped}"
+            );
+            assert!(
+                dumped.contains(&format!("evm_keccak256 0.i256 {hot_size}.i256")),
+                "expected hotter buffer at address 0 (large={large_size}, hot={hot_size}, large_first={large_first}):\n{dumped}"
+            );
+
+            let (runtime, out, gas) = compile_and_run_runtime_revm(&source, &[]);
+            assert_eq!(
+                out.as_slice(),
+                &expected_output(large_size, hot_size),
+                "revm hash mismatch for large={large_size} hot={hot_size} large_first={large_first}"
+            );
+            if large_size == 1368 && hot_size == 154 && large_first {
+                xmss144_metrics = Some((runtime.len(), gas));
+            }
+        }
+    }
+
+    // Heap control: 2049 bytes exceeds MAX_STATIC_LOCAL_MALLOC_FUNC_BYTES and stays on heap.
+    let heap_source = build_module(2049, 154, true);
+    let heap_parsed = parse_module(&heap_source).expect("heap control parses");
+    let heap_entry = find_func(&heap_parsed.module, "entry");
+    let heap_prepared = super::test_util::prepare_root(&heap_parsed.module, &backend, heap_entry)
+        .expect("heap control prepares");
     assert!(
-        dumped.contains("evm_keccak256 0.i256 64.i256"),
-        "expected hotter buffer at address 0:\n{dumped}"
+        heap_prepared.section_plan().arena_base >= 0x60,
+        "2049-byte buffer must stay on heap and reserve free pointer slot"
+    );
+    assert!(
+        heap_prepared
+            .function_plan(heap_entry)
+            .expect("entry plan")
+            .entry_free_ptr
+            .is_some(),
+        "heap control must initialize free pointer"
+    );
+    let (heap_runtime, heap_out, heap_gas) = compile_and_run_runtime_revm(&heap_source, &[]);
+    assert_eq!(heap_out.as_slice(), &expected_output(2049, 154));
+
+    let (promoted_bytes, promoted_gas) = xmss144_metrics.expect("recorded 1368+154 metrics");
+    assert!(
+        promoted_bytes < heap_runtime.len(),
+        "promoted 1368-byte contract ({promoted_bytes} B) should be smaller than heap control ({} B)",
+        heap_runtime.len()
+    );
+    assert!(
+        promoted_gas < heap_gas,
+        "promoted 1368-byte contract ({promoted_gas} gas) should cost less gas than heap control ({heap_gas} gas)"
     );
 }
 
 #[test]
 fn hot_zero_word_alloca_keeps_arena_base_zero_under_spill_pressure() {
+    use revm::primitives::{U256, keccak256};
+
     let parsed = parse_module(
         r#"
 target = "evm-ethereum-osaka"
@@ -5761,6 +5990,610 @@ block0:
         dumped.contains("evm_keccak256 0.i256 64.i256"),
         "expected hot buffer to stay at address 0 despite spill pressure:\n{dumped}"
     );
+
+    // Same spill pressure with a promoted 1368-byte buffer passed to a private callee
+    // and both buffers kept live across the call and forced spills.
+    let wots_spill_source = r#"
+target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
+
+func private %fill_wots(v0.i256, v1.i256) -> i256 {
+block0:
+    mstore v0 v1 i256;
+    v2.i256 = add v0 1336.i256;
+    mstore v2 99.i256 i256;
+    v3.i256 = evm_keccak256 v0 1368.i256;
+    return v3;
+}
+
+func public %entry() {
+block0:
+    v100.*i8 = evm_malloc 1368.i256;
+    v101.i256 = ptr_to_int v100 i256;
+    v0.*i8 = evm_malloc 154.i256;
+    v1.i256 = ptr_to_int v0 i256;
+    v2.i256 = evm_calldata_load 0.i256;
+    v3.i256 = evm_calldata_load 32.i256;
+    v4.i256 = evm_calldata_load 64.i256;
+    v5.i256 = evm_calldata_load 96.i256;
+    v6.i256 = evm_calldata_load 128.i256;
+    v7.i256 = evm_calldata_load 160.i256;
+    v8.i256 = evm_calldata_load 192.i256;
+    v9.i256 = evm_calldata_load 224.i256;
+    v10.i256 = evm_calldata_load 256.i256;
+    v11.i256 = evm_calldata_load 288.i256;
+    v12.i256 = evm_calldata_load 320.i256;
+    v13.i256 = evm_calldata_load 352.i256;
+    v14.i256 = evm_calldata_load 384.i256;
+    v15.i256 = evm_calldata_load 416.i256;
+    v16.i256 = evm_calldata_load 448.i256;
+    v17.i256 = evm_calldata_load 480.i256;
+    v18.i256 = evm_calldata_load 512.i256;
+    v19.i256 = evm_calldata_load 544.i256;
+    mstore v1 v2 i256;
+    v20.i256 = evm_keccak256 v1 154.i256;
+    mstore v1 v20 i256;
+    v21.i256 = evm_keccak256 v1 154.i256;
+    mstore v1 v21 i256;
+    v22.i256 = evm_keccak256 v1 154.i256;
+    mstore v1 v22 i256;
+    v23.i256 = evm_keccak256 v1 154.i256;
+    mstore v1 v23 i256;
+    v24.i256 = evm_keccak256 v1 154.i256;
+    mstore v1 v24 i256;
+    v25.i256 = evm_keccak256 v1 154.i256;
+    mstore v1 v25 i256;
+    v26.i256 = evm_keccak256 v1 154.i256;
+    mstore v1 v26 i256;
+    v27.i256 = evm_keccak256 v1 154.i256;
+    mstore v1 v27 i256;
+    v28.i256 = evm_keccak256 v1 154.i256;
+    mstore v1 v28 i256;
+    v29.i256 = evm_keccak256 v1 154.i256;
+    mstore v1 v29 i256;
+    v30.i256 = evm_keccak256 v1 154.i256;
+    mstore v1 v30 i256;
+    v31.i256 = evm_keccak256 v1 154.i256;
+    v102.i256 = call %fill_wots v101 v31;
+    v103.i256 = mload v1 i256;
+    v104.i256 = add v101 1336.i256;
+    v105.i256 = mload v104 i256;
+    v32.i256 = add v102 v2;
+    v33.i256 = add v32 v3;
+    v34.i256 = add v33 v4;
+    v35.i256 = add v34 v5;
+    v36.i256 = add v35 v6;
+    v37.i256 = add v36 v7;
+    v38.i256 = add v37 v8;
+    v39.i256 = add v38 v9;
+    v40.i256 = add v39 v10;
+    v41.i256 = add v40 v11;
+    v42.i256 = add v41 v12;
+    v43.i256 = add v42 v13;
+    v44.i256 = add v43 v14;
+    v45.i256 = add v44 v15;
+    v46.i256 = add v45 v16;
+    v47.i256 = add v46 v17;
+    v48.i256 = add v47 v18;
+    v49.i256 = add v48 v19;
+    v50.i256 = xor v49 v103;
+    v51.i256 = add v50 v105;
+    v52.*i8 = evm_malloc 32.i256;
+    v53.i256 = ptr_to_int v52 i256;
+    mstore v53 v51 i256;
+    evm_return v53 32.i256;
+}
+
+object @Contract {
+    section runtime {
+        entry %entry;
+    }
+}
+"#;
+    let wots_parsed = parse_module(wots_spill_source).expect("wots spill module parses");
+    let wots_entry = find_func(&wots_parsed.module, "entry");
+    let wots_prepared = super::test_util::prepare_root(&wots_parsed.module, &backend, wots_entry)
+        .expect("wots spill prepare succeeds");
+    assert_eq!(wots_prepared.section_plan().arena_base, 0);
+    assert!(!wots_prepared.section_plan().shares_free_ptr);
+    assert!(
+        wots_prepared
+            .function_plan(wots_entry)
+            .expect("entry plan")
+            .entry_free_ptr
+            .is_none()
+    );
+    let wots_dumped = wots_prepared.module().func_store.view(wots_entry, |func| {
+        FuncWriter::new(wots_entry, func).dump_string()
+    });
+    assert!(
+        wots_dumped.contains("evm_keccak256 0.i256 154.i256"),
+        "expected hot 154-byte buffer at address 0 under spill pressure with 1368-byte callee buffer:\n{wots_dumped}"
+    );
+
+    let mut calldata = vec![0u8; 18 * 32];
+    let mut sum = U256::ZERO;
+    for i in 0..18usize {
+        let word = U256::from((i + 1) as u64 * 17);
+        calldata[i * 32..(i + 1) * 32].copy_from_slice(&word.to_be_bytes::<32>());
+        sum = sum.wrapping_add(word);
+    }
+    let mut hot = vec![0u8; 154];
+    hot[0..32].copy_from_slice(&calldata[0..32]);
+    let mut last_stored = [0u8; 32];
+    let mut h = [0u8; 32];
+    for step in 0..12 {
+        h = keccak256(&hot).0;
+        if step < 11 {
+            hot[0..32].copy_from_slice(&h);
+            last_stored = h;
+        }
+    }
+    let mut wots = vec![0u8; 1368];
+    wots[0..32].copy_from_slice(&h);
+    wots[1367] = 99;
+    let wots_hash = U256::from_be_bytes(keccak256(&wots).0);
+    let expected = (wots_hash.wrapping_add(sum) ^ U256::from_be_bytes(last_stored))
+        .wrapping_add(U256::from(99u64));
+
+    let (_, out, _) = compile_and_run_runtime_revm(wots_spill_source, &calldata);
+    assert_eq!(out.as_slice(), &expected.to_be_bytes::<32>());
+}
+
+#[test]
+fn oversized_local_malloc_safety_and_budget_controls() {
+    use revm::primitives::{U256, keccak256};
+
+    let backend = osaka_backend();
+
+    // 1. Real fixed write at 0x00 prevents arena_base == 0 even when the 1368-byte buffer promotes.
+    let fixed_write_source = r#"
+target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
+
+func public %entry() {
+block0:
+    mstore 0.i256 4660.i256 i256;
+    v0.*i8 = evm_malloc 1368.i256;
+    v1.i256 = ptr_to_int v0 i256;
+    mstore v1 7.i256 i256;
+    v2.i256 = add v1 1336.i256;
+    mstore v2 9.i256 i256;
+    v3.i256 = evm_keccak256 v1 1368.i256;
+    v4.i256 = mload 0.i256 i256;
+    v5.i256 = add v3 v4;
+    v6.*i8 = evm_malloc 32.i256;
+    v7.i256 = ptr_to_int v6 i256;
+    mstore v7 v5 i256;
+    evm_return v7 32.i256;
+}
+
+object @Contract {
+    section runtime {
+        entry %entry;
+    }
+}
+"#;
+    let parsed = parse_module(fixed_write_source).expect("parses");
+    let entry = find_func(&parsed.module, "entry");
+    let prepared = super::test_util::prepare_root(&parsed.module, &backend, entry).expect("prep");
+    assert!(
+        prepared.section_plan().arena_base >= 0x20,
+        "real fixed write at 0x00 must keep arena_base >= 0x20"
+    );
+    assert!(
+        prepared
+            .function_plan(entry)
+            .expect("entry plan")
+            .entry_free_ptr
+            .is_none(),
+        "promoted 1368-byte buffer needs no heap"
+    );
+    let mut expected_buf = vec![0u8; 1368];
+    expected_buf[31] = 7;
+    expected_buf[1367] = 9;
+    let expected =
+        U256::from_be_bytes(keccak256(&expected_buf).0).wrapping_add(U256::from(4660u64));
+    let (_, out, _) = compile_and_run_runtime_revm(fixed_write_source, &[]);
+    assert_eq!(out.as_slice(), &expected.to_be_bytes::<32>());
+
+    // 2a. MSIZE in the section keeps a 1368-byte callee-passed buffer on the heap.
+    let msize_source = r#"
+target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
+
+func private %fill(v0.i256) {
+block0:
+    mstore v0 7.i256 i256;
+    v1.i256 = add v0 1336.i256;
+    mstore v1 9.i256 i256;
+    return;
+}
+
+func private %mem_len() -> i256 {
+block0:
+    v0.i256 = evm_msize;
+    return v0;
+}
+
+func public %entry() {
+block0:
+    v0.*i8 = evm_malloc 1368.i256;
+    v1.i256 = ptr_to_int v0 i256;
+    call %fill v1;
+    v2.i256 = evm_keccak256 v1 1368.i256;
+    v3.i256 = call %mem_len;
+    v4.i256 = xor v2 v3;
+    v5.*i8 = evm_malloc 32.i256;
+    v6.i256 = ptr_to_int v5 i256;
+    mstore v6 v4 i256;
+    evm_return v6 32.i256;
+}
+
+object @Contract {
+    section runtime {
+        entry %entry;
+    }
+}
+"#;
+    let parsed = parse_module(msize_source).expect("parses");
+    let entry = find_func(&parsed.module, "entry");
+    let prepared = super::test_util::prepare_root(&parsed.module, &backend, entry).expect("prep");
+    assert!(
+        prepared.section_plan().arena_base >= 0x60,
+        "section touching MSIZE must keep 1368-byte callee buffer on heap (arena_base=0x{:x})",
+        prepared.section_plan().arena_base
+    );
+    assert_eq!(
+        prepared.section_plan().stable_chain_peak_words,
+        0,
+        "section touching MSIZE must not promote 1368-byte buffer into static arena"
+    );
+    let (_, out, _) = compile_and_run_runtime_revm(msize_source, &[]);
+    assert_eq!(out.len(), 32);
+
+    // 2b. Literal free-pointer read (`mload 0x40`) keeps 1368-byte callee buffer on heap
+    // and marks the section as sharing the free pointer.
+    let shared_fp_source = r#"
+target = "evm-ethereum-osaka"
+
+func private %fill(v0.i256) {
+block0:
+    mstore v0 7.i256 i256;
+    v1.i256 = add v0 1336.i256;
+    mstore v1 9.i256 i256;
+    return;
+}
+
+func private %peek_fp() -> i256 {
+block0:
+    v0.i256 = mload 64.i256 i256;
+    return v0;
+}
+
+func public %entry() {
+block0:
+    v0.*i8 = evm_malloc 1368.i256;
+    v1.i256 = ptr_to_int v0 i256;
+    call %fill v1;
+    v2.i256 = evm_keccak256 v1 1368.i256;
+    v3.i256 = call %peek_fp;
+    v4.i256 = xor v2 v3;
+    v5.*i8 = evm_malloc 32.i256;
+    v6.i256 = ptr_to_int v5 i256;
+    mstore v6 v4 i256;
+    evm_return v6 32.i256;
+}
+
+object @Contract {
+    section runtime {
+        entry %entry;
+    }
+}
+"#;
+    let parsed = parse_module(shared_fp_source).expect("parses");
+    let entry = find_func(&parsed.module, "entry");
+    let prepared = super::test_util::prepare_root(&parsed.module, &backend, entry).expect("prep");
+    assert!(prepared.section_plan().arena_base >= 0x60);
+    assert!(prepared.section_plan().shares_free_ptr);
+    assert!(
+        prepared
+            .function_plan(entry)
+            .expect("entry plan")
+            .entry_free_ptr
+            .is_some(),
+        "section reading 0x40 must keep 1368-byte buffer on heap and initialize free pointer"
+    );
+    let (_, out, _) = compile_and_run_runtime_revm(shared_fp_source, &[]);
+    assert_eq!(out.len(), 32);
+
+    // 3. One out-of-bounds callee access (1337 + 32 > 1368) keeps 1368-byte buffer on heap.
+    let oob_callee_source = r#"
+target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
+
+func private %write_oob(v0.i256) {
+block0:
+    mstore v0 7.i256 i256;
+    v1.i256 = add v0 1337.i256;
+    mstore v1 9.i256 i256;
+    return;
+}
+
+func public %entry() {
+block0:
+    v0.*i8 = evm_malloc 1368.i256;
+    v1.i256 = ptr_to_int v0 i256;
+    call %write_oob v1;
+    v2.i256 = evm_keccak256 v1 1368.i256;
+    v3.*i8 = evm_malloc 32.i256;
+    v4.i256 = ptr_to_int v3 i256;
+    mstore v4 v2 i256;
+    evm_return v4 32.i256;
+}
+
+object @Contract {
+    section runtime {
+        entry %entry;
+    }
+}
+"#;
+    let parsed = parse_module(oob_callee_source).expect("parses");
+    let entry = find_func(&parsed.module, "entry");
+    let prepared = super::test_util::prepare_root(&parsed.module, &backend, entry).expect("prep");
+    assert!(prepared.section_plan().arena_base >= 0x60);
+    assert!(
+        prepared
+            .function_plan(entry)
+            .expect("entry plan")
+            .entry_free_ptr
+            .is_some(),
+        "callee with one OOB access must keep 1368-byte buffer on heap"
+    );
+    let (_, out, _) = compile_and_run_runtime_revm(oob_callee_source, &[]);
+    assert_eq!(out.len(), 32);
+
+    // 4. Mixed arguments: private callee invoked with both a 1368-byte buffer and a fixed address.
+    let mixed_args_source = r#"
+target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
+
+func private %stamp(v0.i256, v1.i256) {
+block0:
+    mstore v0 v1 i256;
+    return;
+}
+
+func public %entry() {
+block0:
+    v0.*i8 = evm_malloc 1368.i256;
+    v1.i256 = ptr_to_int v0 i256;
+    call %stamp v1 11.i256;
+    call %stamp 32.i256 22.i256;
+    v2.i256 = evm_keccak256 v1 1368.i256;
+    v3.i256 = mload 32.i256 i256;
+    v4.i256 = add v2 v3;
+    v5.*i8 = evm_malloc 32.i256;
+    v6.i256 = ptr_to_int v5 i256;
+    mstore v6 v4 i256;
+    evm_return v6 32.i256;
+}
+
+object @Contract {
+    section runtime {
+        entry %entry;
+    }
+}
+"#;
+    let parsed = parse_module(mixed_args_source).expect("parses");
+    let entry = find_func(&parsed.module, "entry");
+    let prepared = super::test_util::prepare_root(&parsed.module, &backend, entry).expect("prep");
+    assert!(
+        prepared.section_plan().arena_base >= 0x40,
+        "callee called with fixed address 0x20 must protect fixed region"
+    );
+    let mut mixed_buf = vec![0u8; 1368];
+    mixed_buf[31] = 11;
+    let expected_mixed =
+        U256::from_be_bytes(keccak256(&mixed_buf).0).wrapping_add(U256::from(22u64));
+    let (_, out, _) = compile_and_run_runtime_revm(mixed_args_source, &[]);
+    assert_eq!(out.as_slice(), &expected_mixed.to_be_bytes::<32>());
+
+    // 5. Direct terminal payload of 1368 bytes stays on terminal fixed-buffer path.
+    let terminal_source = r#"
+target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
+
+func public %entry() {
+block0:
+    v0.*i8 = evm_malloc 1368.i256;
+    v1.i256 = ptr_to_int v0 i256;
+    mstore v1 55.i256 i256;
+    v2.i256 = add v1 1336.i256;
+    mstore v2 66.i256 i256;
+    evm_return v1 1368.i256;
+}
+
+object @Contract {
+    section runtime {
+        entry %entry;
+    }
+}
+"#;
+    let parsed = parse_module(terminal_source).expect("parses");
+    let entry = find_func(&parsed.module, "entry");
+    let prepared = super::test_util::prepare_root(&parsed.module, &backend, entry).expect("prep");
+    assert_eq!(prepared.section_plan().arena_base, 0);
+    assert!(
+        prepared
+            .function_plan(entry)
+            .expect("entry plan")
+            .entry_free_ptr
+            .is_none()
+    );
+    let (_, out, _) = compile_and_run_runtime_revm(terminal_source, &[]);
+    let mut expected_term = vec![0u8; 1368];
+    expected_term[31] = 55;
+    expected_term[1367] = 66;
+    assert_eq!(out, expected_term);
+
+    // 6. Cold large sibling: hot path hashes 64-byte buffer at 0x00 without expanding to 1368 bytes.
+    let cold_large_source = r#"
+target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
+
+func public %entry() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.*i8 = evm_malloc 64.i256;
+    v2.i256 = ptr_to_int v1 i256;
+    mstore v2 v0 i256;
+    v3.i256 = evm_keccak256 v2 64.i256;
+    mstore v2 v3 i256;
+    v4.i256 = evm_keccak256 v2 64.i256;
+    mstore v2 v4 i256;
+    v5.i256 = evm_keccak256 v2 64.i256;
+    v6.i1 = is_zero v0;
+    br v6 block1 block2;
+
+block1:
+    v7.*i8 = evm_malloc 32.i256;
+    v8.i256 = ptr_to_int v7 i256;
+    mstore v8 v5 i256;
+    evm_return v8 32.i256;
+
+block2:
+    v9.*i8 = evm_malloc 1368.i256;
+    v10.i256 = ptr_to_int v9 i256;
+    mstore v10 v5 i256;
+    v11.i256 = add v10 1336.i256;
+    mstore v11 88.i256 i256;
+    v12.i256 = evm_keccak256 v10 1368.i256;
+    v13.*i8 = evm_malloc 32.i256;
+    v14.i256 = ptr_to_int v13 i256;
+    mstore v14 v12 i256;
+    evm_return v14 32.i256;
+}
+
+object @Contract {
+    section runtime {
+        entry %entry;
+    }
+}
+"#;
+    let parsed = parse_module(cold_large_source).expect("parses");
+    let entry = find_func(&parsed.module, "entry");
+    let prepared = super::test_util::prepare_root(&parsed.module, &backend, entry).expect("prep");
+    assert_eq!(prepared.section_plan().arena_base, 0);
+    assert!(
+        prepared
+            .function_plan(entry)
+            .expect("entry plan")
+            .entry_free_ptr
+            .is_none()
+    );
+    let dumped = prepared
+        .module()
+        .func_store
+        .view(entry, |func| FuncWriter::new(entry, func).dump_string());
+    assert!(
+        dumped.contains("evm_keccak256 0.i256 64.i256"),
+        "hot buffer must remain at 0x00 alongside cold 1368-byte sibling:\n{dumped}"
+    );
+    // Hot path (calldata = 0)
+    let mut hot64 = [0u8; 64];
+    let h1 = keccak256(hot64);
+    hot64[0..32].copy_from_slice(h1.as_slice());
+    let h2 = keccak256(hot64);
+    hot64[0..32].copy_from_slice(h2.as_slice());
+    let h3 = keccak256(hot64);
+    let (_, hot_out, hot_gas) = compile_and_run_runtime_revm(cold_large_source, &[0u8; 32]);
+    assert_eq!(hot_out.as_slice(), h3.as_slice());
+
+    // Cold path (calldata = 1)
+    let mut cd1 = [0u8; 32];
+    cd1[31] = 1;
+    let mut hot64_c = [0u8; 64];
+    hot64_c[31] = 1;
+    let c1 = keccak256(hot64_c);
+    hot64_c[0..32].copy_from_slice(c1.as_slice());
+    let c2 = keccak256(hot64_c);
+    hot64_c[0..32].copy_from_slice(c2.as_slice());
+    let c3 = keccak256(hot64_c);
+    let mut cold_buf = vec![0u8; 1368];
+    cold_buf[0..32].copy_from_slice(c3.as_slice());
+    cold_buf[1367] = 88;
+    let (_, cold_out, cold_gas) = compile_and_run_runtime_revm(cold_large_source, &cd1);
+    assert_eq!(cold_out.as_slice(), keccak256(&cold_buf).as_slice());
+    assert!(
+        hot_gas < cold_gas,
+        "untaken cold 1368-byte branch must not pay cold expansion gas on hot path (hot={hot_gas}, cold={cold_gas})"
+    );
+
+    // 7. Combined budget exhaustion end-to-end: earlier 1500-byte callee buffer + two later
+    //    800-byte buffers -> both 800-byte buffers promote (50 stable words), 1500-byte stays heap.
+    let budget_source = r#"
+target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
+
+func private %touch(v0.i256, v1.i256) {
+block0:
+    mstore v0 v1 i256;
+    return;
+}
+
+func public %entry() {
+block0:
+    v0.*i8 = evm_malloc 1500.i256;
+    v1.i256 = ptr_to_int v0 i256;
+    v2.*i8 = evm_malloc 800.i256;
+    v3.i256 = ptr_to_int v2 i256;
+    v4.*i8 = evm_malloc 800.i256;
+    v5.i256 = ptr_to_int v4 i256;
+    call %touch v1 1.i256;
+    call %touch v3 2.i256;
+    call %touch v5 3.i256;
+    v6.i256 = evm_keccak256 v1 1500.i256;
+    v7.i256 = evm_keccak256 v3 800.i256;
+    v8.i256 = evm_keccak256 v5 800.i256;
+    v9.i256 = xor v6 v7;
+    v10.i256 = xor v9 v8;
+    v11.*i8 = evm_malloc 32.i256;
+    v12.i256 = ptr_to_int v11 i256;
+    mstore v12 v10 i256;
+    evm_return v12 32.i256;
+}
+
+object @Contract {
+    section runtime {
+        entry %entry;
+    }
+}
+"#;
+    let parsed = parse_module(budget_source).expect("parses");
+    let entry = find_func(&parsed.module, "entry");
+    let prepared = super::test_util::prepare_root(&parsed.module, &backend, entry).expect("prep");
+    assert!(prepared.section_plan().arena_base >= 0x60);
+    assert_eq!(
+        prepared.section_plan().stable_chain_peak_words,
+        800u32.div_ceil(32) * 2,
+        "two 800-byte buffers should win Tier 1 (50 words) while earlier 1500-byte stays heap"
+    );
+    let mut b1500 = vec![0u8; 1500];
+    b1500[31] = 1;
+    let mut b800_a = vec![0u8; 800];
+    b800_a[31] = 2;
+    let mut b800_b = vec![0u8; 800];
+    b800_b[31] = 3;
+    let h1500 = keccak256(&b1500);
+    let h800_a = keccak256(&b800_a);
+    let h800_b = keccak256(&b800_b);
+    let mut expected_budget = [0u8; 32];
+    for i in 0..32 {
+        expected_budget[i] = h1500[i] ^ h800_a[i] ^ h800_b[i];
+    }
+    let (_, out, _) = compile_and_run_runtime_revm(budget_source, &[]);
+    assert_eq!(out.as_slice(), &expected_budget);
 }
 
 #[test]
