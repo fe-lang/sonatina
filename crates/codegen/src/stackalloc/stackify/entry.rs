@@ -194,6 +194,13 @@ impl EntryTable {
         matches!(self.entries[block].state, EntryState::Frozen(_))
     }
 
+    pub(super) fn pending_params(&self, block: BlockId) -> Option<&[ValueId]> {
+        match &self.entries[block].state {
+            EntryState::Pending { params, .. } => Some(params),
+            EntryState::Frozen(_) => None,
+        }
+    }
+
     /// The frozen template for `block`. Panics if the block has not been planned yet.
     pub(super) fn template(&self, block: BlockId) -> &BlockTemplate {
         match &self.entries[block].state {

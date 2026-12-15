@@ -282,6 +282,7 @@ impl<'d, 'a, 'ctx, O: StackifyObserver> BlockPlanner<'d, 'a, 'ctx, O> {
         let consume_last_use = self.state.uses.last_uses_in(self.driver.ctx(), &[cond]);
 
         self.rescue_reachability(inst, &[cond]);
+        let prep_start = self.driver.pre_actions_len(inst);
         self.driver.with_planner(
             &mut self.state.stack,
             &mut self.state.free_slots,
@@ -290,6 +291,8 @@ impl<'d, 'a, 'ctx, O: StackifyObserver> BlockPlanner<'d, 'a, 'ctx, O> {
                 planner.prepare_operands(&[cond], &consume_last_use, &BitSet::default());
             },
         );
+        self.driver
+            .align_branch(inst, &mut self.state.stack, prep_start);
 
         {
             let (observer, alloc) = self.driver.trace_actions();

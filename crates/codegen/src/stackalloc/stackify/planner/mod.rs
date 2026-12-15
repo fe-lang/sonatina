@@ -1,4 +1,5 @@
 mod control_flow;
+pub(super) mod diamond;
 mod normalize;
 mod normalize_search;
 mod operand_prep;
