@@ -1752,3 +1752,1145 @@ object @Contract {
         "LoopUnrollHint::Never must prevent policy-driven unrolling"
     );
 }
+
+fn plan_and_unroll_bounded(func: &mut Function) -> Option<BoundedPlan> {
+    let mut cfg = ControlFlowGraph::new();
+    let mut domtree = DomTree::new();
+    let mut lpt = LoopTree::new();
+    cfg.compute(func);
+    domtree.compute(&cfg);
+    lpt.compute(&cfg, &domtree);
+    let lp = lpt.loops().next()?;
+    let plan = plan_bounded(
+        func,
+        &cfg,
+        &domtree,
+        &lpt,
+        lp,
+        MAX_GENERAL_UNROLLED_INSTS,
+        MAX_GENERAL_FUNC_INSTS,
+    )?;
+    unroll_bounded(func, &plan);
+    Some(plan)
+}
+
+fn assert_bounded_equiv_imms(src: &str, name: &str, cases: &[Vec<Immediate>]) -> BoundedPlan {
+    let baseline = parse(src);
+    let unrolled = parse(src);
+    let f_unrolled = find_func(&unrolled, name);
+    let plan = unrolled.func_store.modify(f_unrolled, |func| {
+        plan_and_unroll_bounded(func).unwrap_or_else(|| panic!("expected %{name} to plan bounded"))
+    });
+    verify_module_or_panic(
+        &unrolled,
+        &VerifierConfig::for_level(VerificationLevel::Full),
+    );
+    assert_eq!(
+        count_loops(&unrolled, f_unrolled),
+        0,
+        "expected no remaining loops in %{name}"
+    );
+
+    // Verify the emitted BrTable has explicit keys `0..=(end - 2)` and a default.
+    unrolled.func_store.view(f_unrolled, |func| {
+        use sonatina_ir::inst::control_flow::BranchKind;
+        let br_tables: Vec<_> = func
+            .layout
+            .iter_block()
+            .filter_map(|b| {
+                let term = func.layout.last_inst_of(b)?;
+                let BranchKind::BrTable(t) = func.dfg.branch_info(term)?.branch_kind() else {
+                    return None;
+                };
+                Some((t.table().len(), t.default().is_some()))
+            })
+            .collect();
+        assert_eq!(
+            br_tables,
+            vec![(plan.end - 1, true)],
+            "expected one BrTable with end-1 explicit keys + default in %{name}"
+        );
+    });
+
+    let mut base_machine = Machine::new(baseline);
+    let mut opt_machine = Machine::new(unrolled);
+    let f_base = base_machine
+        .funcs
+        .keys()
+        .copied()
+        .find(|&f| {
+            base_machine
+                .module_ctx
+                .func_sig(f, |sig| sig.name() == name)
+        })
+        .unwrap();
+    let f_opt = opt_machine
+        .funcs
+        .keys()
+        .copied()
+        .find(|&f| opt_machine.module_ctx.func_sig(f, |sig| sig.name() == name))
+        .unwrap();
+
+    for args in cases {
+        base_machine.clear_state();
+        opt_machine.clear_state();
+        let eval_args: Vec<_> = args.iter().copied().map(EvalValue::Imm).collect();
+        let expected = base_machine.run(f_base, eval_args.clone());
+        let actual = opt_machine.run(f_opt, eval_args);
+        assert_eq!(
+            actual, expected,
+            "mismatch for %{name} on args {args:?}: unrolled={actual:?}, rolled={expected:?}"
+        );
+    }
+
+    plan
+}
+
+fn bounded_loop_with_setup_src(end: usize) -> String {
+    format!(
+        r#"
+target = "evm-ethereum-osaka"
+
+func public %ladder(v0.i256, v1.i256) -> i256 {{
+block0:
+    v2.i1 = lt v0 {end}.i256;
+    br v2 block1 block4;
+
+block1:
+    v10.i256 = add v1 1000.i256;
+    jump block2;
+
+block2:
+    v3.i256 = phi (v0 block1) (v6 block3);
+    v4.i256 = phi (v10 block1) (v5 block3);
+    v7.i256 = mul v4 3.i256;
+    v5.i256 = add v7 v3;
+    v6.i256 = add v3 1.i256;
+    v8.i1 = lt v6 {end}.i256;
+    br v8 block3 block4;
+
+block3:
+    jump block2;
+
+block4:
+    v9.i256 = phi (v1 block0) (v5 block2);
+    return v9;
+}}
+"#
+    )
+}
+
+#[test]
+fn exec_bounded_ends_2_3_4_15_16_and_reject_17() {
+    use sonatina_ir::{I256, U256};
+
+    for end in [2usize, 3, 4, 15, 16] {
+        let src = bounded_loop_with_setup_src(end);
+        let starts = [
+            U256::from(0u64),
+            U256::from(1u64),
+            U256::from((end - 1) as u64),
+            U256::from(end as u64),
+            U256::from((end + 1) as u64),
+            U256::MAX,
+        ];
+        let cases: Vec<Vec<Immediate>> = starts
+            .into_iter()
+            .map(|s| {
+                vec![
+                    Immediate::I256(I256::from_u256(s)),
+                    Immediate::I256(I256::from(17u64)),
+                ]
+            })
+            .collect();
+        let plan = assert_bounded_equiv_imms(&src, "ladder", &cases);
+        assert_eq!(plan.end, end);
+        assert!(!plan.dispatch_needs_split);
+        assert!(plan.backedge.is_some());
+    }
+
+    // Negative boundary checks: end = 17 and end = 1 must be rejected.
+    for bad_end in [1usize, 17] {
+        let src = bounded_loop_with_setup_src(bad_end);
+        let module = parse(&src);
+        let f = find_func(&module, "ladder");
+        module.func_store.modify(f, |func| {
+            assert!(
+                plan_and_unroll_bounded(func).is_none(),
+                "end = {bad_end} must be rejected by plan_bounded"
+            );
+        });
+    }
+}
+
+#[test]
+fn exec_bounded_direct_guard_split_self_loop_and_narrow_i8() {
+    // 1. Direct `guard -> header` without separate setup block (`dispatch_needs_split == true`)
+    //    and self-loop (`backedge == None`), plus `gt(end, start)` and narrow `i8` IV.
+    let src = r#"
+target = "evm-ethereum-osaka"
+
+func public %narrow(v0.i8, v1.i64) -> i64 {
+block0:
+    v2.i1 = gt 15.i8 v0;
+    br v2 block1 block2;
+
+block1:
+    v3.i8 = phi (v0 block0) (v6 block1);
+    v4.i64 = phi (v1 block0) (v5 block1);
+    v7.i64 = zext v3 i64;
+    v8.i64 = mul v4 5.i64;
+    v5.i64 = add v8 v7;
+    v6.i8 = add v3 1.i8;
+    v9.i1 = lt v6 15.i8;
+    br v9 block1 block2;
+
+block2:
+    v10.i64 = phi (v1 block0) (v5 block1);
+    return v10;
+}
+"#;
+    let starts: [u8; 6] = [0, 1, 14, 15, 16, 255];
+    let cases: Vec<Vec<Immediate>> = starts
+        .into_iter()
+        .map(|s| vec![Immediate::I8(s as i8), Immediate::I64(9)])
+        .collect();
+    let plan = assert_bounded_equiv_imms(src, "narrow", &cases);
+    assert_eq!(plan.end, 15);
+    assert!(plan.dispatch_needs_split);
+    assert!(plan.backedge.is_none());
+}
+
+#[test]
+fn exec_bounded_taken_only_setup_not_executed_on_skip_and_overlapping_stores() {
+    use sonatina_ir::{I256, U256};
+
+    // Taken-only setup writes a marker `0xaa` at ptr+0; the loop writes overlapping
+    // bytes/words at ptr+1..ptr+8 and ptr+0..ptr+8; skip must leave ptr+0 untouched (0).
+    let src = r#"
+target = "evm-ethereum-osaka"
+
+func public %mem_ladder(v0.i256, v1.i64) -> i64 {
+block0:
+    v2.*i64 = alloca i64;
+    mstore v2 0.i64 i64;
+    v3.i1 = lt v0 4.i256;
+    br v3 block1 block4;
+
+block1:
+    mstore v2 77.i64 i64;
+    jump block2;
+
+block2:
+    v4.i256 = phi (v0 block1) (v8 block3);
+    v5.i64 = phi (v1 block1) (v7 block3);
+    v6.i64 = mload v2 i64;
+    v11.i64 = trunc v4 i64;
+    v12.i64 = add v6 v5;
+    v7.i64 = add v12 v11;
+    mstore v2 v7 i64;
+    v8.i256 = add v4 1.i256;
+    v9.i1 = lt v8 4.i256;
+    br v9 block3 block4;
+
+block3:
+    jump block2;
+
+block4:
+    v10.i64 = mload v2 i64;
+    return v10;
+}
+"#;
+    let starts = [
+        U256::from(0u64),
+        U256::from(1u64),
+        U256::from(3u64),
+        U256::from(4u64),
+        U256::from(5u64),
+        U256::MAX,
+    ];
+    let cases: Vec<Vec<Immediate>> = starts
+        .into_iter()
+        .map(|s| vec![Immediate::I256(I256::from_u256(s)), Immediate::I64(10)])
+        .collect();
+    assert_bounded_equiv_imms(src, "mem_ladder", &cases);
+}
+
+#[test]
+fn exec_bounded_simultaneous_swapped_and_shadowed_carries_and_live_outs() {
+    use sonatina_ir::{I256, U256};
+
+    // Simultaneous swap between `a` and `b`, shadowed `prev_iv` carrying previous `iv`,
+    // unrelated third exit predecessor, and live-out `iv`, `next`, pre-step `a`, and
+    // post-step `b_next` all distinguished in exit phis!
+    let src = r#"
+target = "evm-ethereum-osaka"
+
+func public %multi(v0.i256, v1.i256, v2.i256, v3.i1) -> i256 {
+block0:
+    br v3 block5 block1;
+
+block5:
+    jump block4;
+
+block1:
+    v4.i1 = lt v0 4.i256;
+    br v4 block2 block4;
+
+block2:
+    jump block3;
+
+block3:
+    v10.i256 = phi (v0 block2) (v15 block3);
+    v11.i256 = phi (v1 block2) (v12 block3);
+    v12.i256 = phi (v2 block2) (v14 block3);
+    v13.i256 = phi (99.i256 block2) (v10 block3);
+    v16.i256 = add v11 v10;
+    v14.i256 = add v16 v13;
+    v15.i256 = add v10 1.i256;
+    v17.i1 = lt v15 4.i256;
+    br v17 block3 block4;
+
+block4:
+    v20.i256 = phi (v0 block1) (v10 block3) (777.i256 block5);
+    v21.i256 = phi (v0 block1) (v15 block3) (888.i256 block5);
+    v22.i256 = phi (v1 block1) (v11 block3) (111.i256 block5);
+    v23.i256 = phi (v2 block1) (v14 block3) (222.i256 block5);
+    v24.i256 = phi (99.i256 block1) (v13 block3) (333.i256 block5);
+    v25.i256 = mul v20 100000.i256;
+    v26.i256 = mul v21 10000.i256;
+    v27.i256 = mul v22 100.i256;
+    v28.i256 = add v25 v26;
+    v29.i256 = add v28 v27;
+    v30.i256 = add v29 v23;
+    v31.i256 = add v30 v24;
+    return v31;
+}
+"#;
+    // Note: `sonatina-interpreter` evaluates a block's phis sequentially rather than
+    // simultaneously, so on a self-loop where phi `v13` reads earlier phi `v10`, we
+    // verify the unrolled IR directly against exact SSA reference semantics here (and
+    // cross-check rolled vs unrolled simultaneous swaps end-to-end in REVM).
+    let unrolled = parse(src);
+    let f_unrolled = find_func(&unrolled, "multi");
+    let plan = unrolled.func_store.modify(f_unrolled, |func| {
+        plan_and_unroll_bounded(func).expect("expected %multi to plan bounded")
+    });
+    assert_eq!(plan.carries.len(), 3);
+    assert_eq!(plan.exit_inputs.len(), 5);
+    verify_module_or_panic(
+        &unrolled,
+        &VerifierConfig::for_level(VerificationLevel::Full),
+    );
+    assert_eq!(count_loops(&unrolled, f_unrolled), 0);
+
+    let mut opt_machine = Machine::new(unrolled);
+    let f_opt = opt_machine
+        .funcs
+        .keys()
+        .copied()
+        .find(|&f| {
+            opt_machine
+                .module_ctx
+                .func_sig(f, |sig| sig.name() == "multi")
+        })
+        .unwrap();
+
+    for &flag in &[false, true] {
+        for s in [
+            U256::from(0u64),
+            U256::from(1u64),
+            U256::from(3u64),
+            U256::from(4u64),
+            U256::from(5u64),
+            U256::MAX,
+        ] {
+            let expected = if flag {
+                let v20 = U256::from(777u64);
+                let v21 = U256::from(888u64);
+                let v22 = U256::from(111u64);
+                let v23 = U256::from(222u64);
+                let v24 = U256::from(333u64);
+                v20.overflowing_mul(U256::from(100_000u64))
+                    .0
+                    .overflowing_add(v21.overflowing_mul(U256::from(10_000u64)).0)
+                    .0
+                    .overflowing_add(v22.overflowing_mul(U256::from(100u64)).0)
+                    .0
+                    .overflowing_add(v23)
+                    .0
+                    .overflowing_add(v24)
+                    .0
+            } else if s >= U256::from(4u64) {
+                let v20 = s;
+                let v21 = s;
+                let v22 = U256::from(3u64);
+                let v23 = U256::from(7u64);
+                let v24 = U256::from(99u64);
+                v20.overflowing_mul(U256::from(100_000u64))
+                    .0
+                    .overflowing_add(v21.overflowing_mul(U256::from(10_000u64)).0)
+                    .0
+                    .overflowing_add(v22.overflowing_mul(U256::from(100u64)).0)
+                    .0
+                    .overflowing_add(v23)
+                    .0
+                    .overflowing_add(v24)
+                    .0
+            } else {
+                let mut iv = s.as_u64();
+                let mut a = 3u64;
+                let mut b = 7u64;
+                let mut prev_iv = 99u64;
+                loop {
+                    let b_next = a + iv + prev_iv;
+                    let next_iv = iv + 1;
+                    if next_iv < 4 {
+                        // Simultaneous phi updates:
+                        let (new_iv, new_a, new_b, new_prev_iv) = (next_iv, b, b_next, iv);
+                        iv = new_iv;
+                        a = new_a;
+                        b = new_b;
+                        prev_iv = new_prev_iv;
+                    } else {
+                        break U256::from(
+                            iv * 100_000 + next_iv * 10_000 + a * 100 + b_next + prev_iv,
+                        );
+                    }
+                }
+            };
+
+            opt_machine.clear_state();
+            let actual = opt_machine.run(
+                f_opt,
+                vec![
+                    EvalValue::Imm(Immediate::I256(I256::from_u256(s))),
+                    EvalValue::Imm(Immediate::I256(I256::from(3u64))),
+                    EvalValue::Imm(Immediate::I256(I256::from(7u64))),
+                    EvalValue::Imm(Immediate::I1(flag)),
+                ],
+            );
+            assert_eq!(
+                actual,
+                EvalValue::Imm(Immediate::I256(I256::from_u256(expected))),
+                "mismatch for %multi (flag={flag}, start={s})"
+            );
+        }
+    }
+}
+
+#[test]
+fn exec_bounded_trapping_step_zero_does_not_trap_on_later_start_or_skip() {
+    // `udiv v1 v_iv` traps if step 0 executes (`iv == 0`), but must NOT trap when
+    // `start >= 1` or on skip (`start >= 4`).
+    let src = r#"
+target = "evm-ethereum-osaka"
+
+func public %div_loop(v0.i64, v1.i64) -> i64 {
+block0:
+    v2.i1 = lt v0 4.i64;
+    br v2 block1 block2;
+
+block1:
+    v3.i64 = phi (v0 block0) (v6 block1);
+    v4.i64 = phi (v1 block0) (v5 block1);
+    v7.i64 = udiv v4 v3;
+    v5.i64 = add v4 v7;
+    v6.i64 = add v3 1.i64;
+    v8.i1 = lt v6 4.i64;
+    br v8 block1 block2;
+
+block2:
+    v9.i64 = phi (v1 block0) (v5 block1);
+    return v9;
+}
+"#;
+    let cases: Vec<Vec<Immediate>> = [1i64, 2, 3, 4, 5, i64::MAX, -1]
+        .into_iter()
+        .map(|s| vec![Immediate::I64(s), Immediate::I64(120)])
+        .collect();
+    assert_bounded_equiv_imms(src, "div_loop", &cases);
+}
+
+#[test]
+fn exec_bounded_direct_non_phi_exit_use() {
+    use sonatina_ir::{I256, U256};
+
+    // Guard skips to `block3`; `block2` has `block1` as its sole predecessor and uses
+    // loop-defined `v4`, `v6`, `v5` directly without phis.
+    let src = r#"
+target = "evm-ethereum-osaka"
+
+func public %direct_exit(v0.i256, v1.i256) -> i256 {
+block0:
+    v2.i1 = lt v0 4.i256;
+    br v2 block1 block3;
+
+block1:
+    v4.i256 = phi (v0 block0) (v6 block1);
+    v5.i256 = phi (v1 block0) (v7 block1);
+    v7.i256 = add v5 v4;
+    v6.i256 = add v4 1.i256;
+    v8.i1 = lt v6 4.i256;
+    br v8 block1 block2;
+
+block2:
+    v9.i256 = add v7 v4;
+    v10.i256 = add v9 v6;
+    return v10;
+
+block3:
+    return v1;
+}
+"#;
+    let cases: Vec<Vec<Immediate>> = [0u64, 1, 3, 4, 5]
+        .into_iter()
+        .map(|s| {
+            vec![
+                Immediate::I256(I256::from(s)),
+                Immediate::I256(I256::from(11u64)),
+            ]
+        })
+        .chain(std::iter::once(vec![
+            Immediate::I256(I256::from_u256(U256::MAX)),
+            Immediate::I256(I256::from(11u64)),
+        ]))
+        .collect();
+    assert_bounded_equiv_imms(src, "direct_exit", &cases);
+}
+
+#[test]
+fn bounded_rejects_unsafe_shapes() {
+    let cases = [
+        (
+            "unchecked_do_while_no_entry_guard",
+            r#"
+target = "evm-ethereum-osaka"
+func public %f(v0.i256, v1.i256) -> i256 {
+block0:
+    jump block1;
+block1:
+    v2.i256 = phi (v0 block0) (v4 block1);
+    v3.i256 = phi (v1 block0) (v5 block1);
+    v5.i256 = add v3 v2;
+    v4.i256 = add v2 1.i256;
+    v6.i1 = lt v4 4.i256;
+    br v6 block1 block2;
+block2:
+    return v5;
+}
+"#,
+        ),
+        (
+            "guard_end_mismatch",
+            r#"
+target = "evm-ethereum-osaka"
+func public %f(v0.i256, v1.i256) -> i256 {
+block0:
+    v9.i1 = lt v0 5.i256;
+    br v9 block1 block2;
+block1:
+    v2.i256 = phi (v0 block0) (v4 block1);
+    v3.i256 = phi (v1 block0) (v5 block1);
+    v5.i256 = add v3 v2;
+    v4.i256 = add v2 1.i256;
+    v6.i1 = lt v4 4.i256;
+    br v6 block1 block2;
+block2:
+    v7.i256 = phi (v1 block0) (v5 block1);
+    return v7;
+}
+"#,
+        ),
+        (
+            "guard_ne_instead_of_lt",
+            r#"
+target = "evm-ethereum-osaka"
+func public %f(v0.i256, v1.i256) -> i256 {
+block0:
+    v9.i1 = ne v0 4.i256;
+    br v9 block1 block2;
+block1:
+    v2.i256 = phi (v0 block0) (v4 block1);
+    v3.i256 = phi (v1 block0) (v5 block1);
+    v5.i256 = add v3 v2;
+    v4.i256 = add v2 1.i256;
+    v6.i1 = lt v4 4.i256;
+    br v6 block1 block2;
+block2:
+    v7.i256 = phi (v1 block0) (v5 block1);
+    return v7;
+}
+"#,
+        ),
+        (
+            "guard_signed_slt",
+            r#"
+target = "evm-ethereum-osaka"
+func public %f(v0.i256, v1.i256) -> i256 {
+block0:
+    v9.i1 = slt v0 4.i256;
+    br v9 block1 block2;
+block1:
+    v2.i256 = phi (v0 block0) (v4 block1);
+    v3.i256 = phi (v1 block0) (v5 block1);
+    v5.i256 = add v3 v2;
+    v4.i256 = add v2 1.i256;
+    v6.i1 = lt v4 4.i256;
+    br v6 block1 block2;
+block2:
+    v7.i256 = phi (v1 block0) (v5 block1);
+    return v7;
+}
+"#,
+        ),
+        (
+            "checked_uaddo_iv",
+            r#"
+target = "evm-ethereum-osaka"
+func public %f(v0.i256, v1.i256) -> i256 {
+block0:
+    v9.i1 = lt v0 4.i256;
+    br v9 block1 block2;
+block1:
+    v2.i256 = phi (v0 block0) (v4 block1);
+    v3.i256 = phi (v1 block0) (v5 block1);
+    v5.i256 = add v3 v2;
+    (v4.i256, v10.i1) = uaddo v2 1.i256;
+    v6.i1 = lt v4 4.i256;
+    br v6 block1 block2;
+block2:
+    v7.i256 = phi (v1 block0) (v5 block1);
+    return v7;
+}
+"#,
+        ),
+        (
+            "stride_two_iv",
+            r#"
+target = "evm-ethereum-osaka"
+func public %f(v0.i256, v1.i256) -> i256 {
+block0:
+    v9.i1 = lt v0 4.i256;
+    br v9 block1 block2;
+block1:
+    v2.i256 = phi (v0 block0) (v4 block1);
+    v3.i256 = phi (v1 block0) (v5 block1);
+    v5.i256 = add v3 v2;
+    v4.i256 = add v2 2.i256;
+    v6.i1 = lt v4 4.i256;
+    br v6 block1 block2;
+block2:
+    v7.i256 = phi (v1 block0) (v5 block1);
+    return v7;
+}
+"#,
+        ),
+        (
+            "loop_local_alloca",
+            r#"
+target = "evm-ethereum-osaka"
+func public %f(v0.i256, v1.i256) -> i256 {
+block0:
+    v9.i1 = lt v0 4.i256;
+    br v9 block1 block2;
+block1:
+    v2.i256 = phi (v0 block0) (v4 block1);
+    v3.i256 = phi (v1 block0) (v5 block1);
+    v11.*i256 = alloca i256;
+    mstore v11 v3 i256;
+    v5.i256 = mload v11 i256;
+    v4.i256 = add v2 1.i256;
+    v6.i1 = lt v4 4.i256;
+    br v6 block1 block2;
+block2:
+    v7.i256 = phi (v1 block0) (v5 block1);
+    return v7;
+}
+"#,
+        ),
+        (
+            "internal_diamond",
+            r#"
+target = "evm-ethereum-osaka"
+func public %f(v0.i256, v1.i256) -> i256 {
+block0:
+    v9.i1 = lt v0 4.i256;
+    br v9 block1 block5;
+block1:
+    v2.i256 = phi (v0 block0) (v4 block4);
+    v3.i256 = phi (v1 block0) (v5 block4);
+    v10.i1 = eq v2 1.i256;
+    br v10 block2 block3;
+block2:
+    v11.i256 = add v3 10.i256;
+    jump block4;
+block3:
+    v12.i256 = add v3 20.i256;
+    jump block4;
+block4:
+    v5.i256 = phi (v11 block2) (v12 block3);
+    v4.i256 = add v2 1.i256;
+    v6.i1 = lt v4 4.i256;
+    br v6 block1 block5;
+block5:
+    v7.i256 = phi (v1 block0) (v5 block4);
+    return v7;
+}
+"#,
+        ),
+        (
+            "non_empty_backedge_block",
+            r#"
+target = "evm-ethereum-osaka"
+func public %f(v0.i256, v1.i256) -> i256 {
+block0:
+    v9.i1 = lt v0 4.i256;
+    br v9 block1 block3;
+block1:
+    v2.i256 = phi (v0 block0) (v4 block2);
+    v3.i256 = phi (v1 block0) (v5 block2);
+    v4.i256 = add v2 1.i256;
+    v6.i1 = lt v4 4.i256;
+    br v6 block2 block3;
+block2:
+    v5.i256 = add v3 v2;
+    jump block1;
+block3:
+    v7.i256 = phi (v1 block0) (v3 block1);
+    return v7;
+}
+"#,
+        ),
+    ];
+
+    for (name, src) in cases {
+        let module = parse(src);
+        let f = find_func(&module, "f");
+        module.func_store.modify(f, |func| {
+            assert!(
+                plan_and_unroll_bounded(func).is_none(),
+                "expected bounded recognizer to reject {name}"
+            );
+        });
+    }
+}
+
+#[test]
+fn bounded_policy_hints_idempotence_and_non_policy_unchanged() {
+    use crate::isa::evm::{EvmCostPolicy, RunsTarget};
+    use sonatina_ir::LoopUnrollHint;
+
+    let src = r#"
+target = "evm-ethereum-osaka"
+
+func public %entry() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = evm_calldata_load 32.i256;
+    v2.i256 = shr 252.i256 v0;
+    v3.i1 = lt v2 15.i256;
+    br v3 block1 block4;
+block1:
+    evm_mstore8 35.i256 0.i8;
+    jump block2;
+block2:
+    v4.i256 = phi (v1 block1) (v7 block3);
+    v5.i256 = phi (v2 block1) (v8 block3);
+    v6.i8 = trunc v5 i8;
+    evm_mstore8 39.i256 v6;
+    mstore 64.i256 v4 i256;
+    v7.i256 = evm_keccak256 0.i256 96.i256;
+    v8.i256 = add v5 1.i256;
+    v9.i1 = lt v8 15.i256;
+    br v9 block3 block4;
+block3:
+    jump block2;
+block4:
+    v10.i256 = phi (v1 block0) (v7 block2);
+    mstore 0.i256 v10 i256;
+    evm_return 0.i256 32.i256;
+}
+
+object @Contract {
+  section runtime {
+    entry %entry;
+  }
+}
+"#;
+
+    // 1. Non-policy `LoopUnroll::default()` (O2 / pre-growth) and `LoopUnroll::small()` (Os)
+    //    must leave runtime-start bounded loops untouched, even with `LoopUnrollHint::Always`!
+    for small in [false, true] {
+        let module = parse(src);
+        let entry = find_func(&module, "entry");
+        module.func_store.modify(entry, |func| {
+            let mut cfg = ControlFlowGraph::new();
+            let mut dom = DomTree::new();
+            let mut lpt = LoopTree::new();
+            cfg.compute(func);
+            dom.compute(&cfg);
+            lpt.compute(&cfg, &dom);
+            let header = lpt.loop_header(lpt.loops().next().unwrap());
+            func.set_loop_unroll_hint(header, LoopUnrollHint::Always);
+            let mut pass = if small {
+                LoopUnroll::small()
+            } else {
+                LoopUnroll::default()
+            };
+            assert!(
+                !pass.run(func),
+                "non-policy LoopUnroll(small={small}) must not transform bounded ladder"
+            );
+        });
+        assert_eq!(count_loops(&module, entry), 1);
+    }
+
+    // 1b. Native O2 and size pipelines must leave runtime-start bounded loops untouched.
+    {
+        use crate::{compile::OptLevel, optim::pipeline::Pipeline};
+        for pipeline in [Pipeline::native(OptLevel::O2), Pipeline::size()] {
+            let mut module = parse(src);
+            let entry = find_func(&module, "entry");
+            pipeline.run(&mut module);
+            assert_eq!(
+                count_loops(&module, entry),
+                1,
+                "native/size pipeline must leave runtime-start bounded loop untouched"
+            );
+        }
+    }
+
+    // 2. `LoopUnrollHint::Never` blocks policy-driven bounded unrolling even at MaxRuntime.
+    {
+        let module = parse(src);
+        let entry = find_func(&module, "entry");
+        module.func_store.modify(entry, |func| {
+            let mut cfg = ControlFlowGraph::new();
+            let mut dom = DomTree::new();
+            let mut lpt = LoopTree::new();
+            cfg.compute(func);
+            dom.compute(&cfg);
+            lpt.compute(&cfg, &dom);
+            let header = lpt.loop_header(lpt.loops().next().unwrap());
+            func.set_loop_unroll_hint(header, LoopUnrollHint::Never);
+        });
+        let stats = run_loop_unroll_for_policy(
+            &module,
+            EvmCostPolicy::max_runtime(),
+            &RuntimeSizeBudget::uniform(24_576),
+        );
+        assert_eq!(stats.unrolled_loops, 0);
+        assert_eq!(count_loops(&module, entry), 1);
+    }
+
+    // 3. `LoopUnrollHint::Always` prioritizes eligible bounded loop under Finite(50),
+    //    clears consumed hint, respects RuntimeSizeBudget, and never forces Finite(0).
+    {
+        // Tight budget rejects even with `Always`.
+        let module = parse(src);
+        let entry = find_func(&module, "entry");
+        module.func_store.modify(entry, |func| {
+            let mut cfg = ControlFlowGraph::new();
+            let mut dom = DomTree::new();
+            let mut lpt = LoopTree::new();
+            cfg.compute(func);
+            dom.compute(&cfg);
+            lpt.compute(&cfg, &dom);
+            let header = lpt.loop_header(lpt.loops().next().unwrap());
+            func.set_loop_unroll_hint(header, LoopUnrollHint::Always);
+        });
+        let tight_stats = run_loop_unroll_for_policy(
+            &module,
+            EvmCostPolicy::for_target(RunsTarget::Finite(50)),
+            &RuntimeSizeBudget::uniform(10),
+        );
+        assert_eq!(tight_stats.unrolled_loops, 0);
+        assert_eq!(count_loops(&module, entry), 1);
+
+        // Min-size policy `Finite(0)` never grows even with `Always`.
+        let min_stats = run_loop_unroll_for_policy(
+            &module,
+            EvmCostPolicy::for_target(RunsTarget::Finite(0)),
+            &RuntimeSizeBudget::uniform(24_576),
+        );
+        assert_eq!(min_stats.unrolled_loops, 0);
+        assert_eq!(count_loops(&module, entry), 1);
+
+        // Generous budget at Finite(50) unrolls because of `Always`, clears hint,
+        // and a repeated pass is idempotent.
+        let ok_stats = run_loop_unroll_for_policy(
+            &module,
+            EvmCostPolicy::for_target(RunsTarget::Finite(50)),
+            &RuntimeSizeBudget::uniform(24_576),
+        );
+        assert_eq!(ok_stats.unrolled_loops, 1);
+        assert_eq!(count_loops(&module, entry), 0);
+        verify_module_or_panic(&module, &VerifierConfig::for_level(VerificationLevel::Full));
+        module.func_store.view(entry, |func| {
+            assert!(
+                !func.has_loop_unroll_hints(),
+                "consumed LoopUnrollHint::Always must be cleared after bounded unroll"
+            );
+        });
+
+        let repeat_stats = run_loop_unroll_for_policy(
+            &module,
+            EvmCostPolicy::max_runtime(),
+            &RuntimeSizeBudget::uniform(24_576),
+        );
+        assert!(!repeat_stats.changed);
+        assert_eq!(repeat_stats.unrolled_loops, 0);
+    }
+}
+
+#[test]
+fn bounded_cold_func_and_shared_section_copies_cost_controls() {
+    use crate::{
+        isa::evm::{EvmCostPolicy, RunsTarget},
+        optim::evm_cost::{collect_runtime_sections, estimate_function_bytes},
+    };
+    use sonatina_ir::module::FuncHints;
+
+    // 1. COLD discount applies once (~16x breakeven shift, not 256x).
+    let cold_src = r#"
+target = "evm-ethereum-osaka"
+
+func private %chain(v0.i256, v1.i256) -> i256 {
+block0:
+    v2.i256 = shr 252.i256 v0;
+    v3.i1 = lt v2 15.i256;
+    br v3 block1 block4;
+block1:
+    evm_mstore8 35.i256 0.i8;
+    jump block2;
+block2:
+    v4.i256 = phi (v1 block1) (v7 block3);
+    v5.i256 = phi (v2 block1) (v8 block3);
+    v6.i8 = trunc v5 i8;
+    evm_mstore8 39.i256 v6;
+    mstore 64.i256 v4 i256;
+    v7.i256 = evm_keccak256 0.i256 96.i256;
+    v8.i256 = add v5 1.i256;
+    v9.i1 = lt v8 15.i256;
+    br v9 block3 block4;
+block3:
+    jump block2;
+block4:
+    v10.i256 = phi (v1 block0) (v7 block2);
+    return v10;
+}
+
+func public %entry() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = evm_calldata_load 32.i256;
+    v2.i256 = call %chain v0 v1;
+    mstore 0.i256 v2 i256;
+    evm_return 0.i256 32.i256;
+}
+
+object @Contract {
+  section runtime {
+    entry %entry;
+  }
+}
+"#;
+    let unrolls_at = |cold: bool, runs: u64| -> bool {
+        let module = parse(cold_src);
+        let chain = find_func(&module, "chain");
+        if cold {
+            module.ctx.set_func_hints(chain, FuncHints::COLD);
+        }
+        let stats = run_loop_unroll_for_policy(
+            &module,
+            EvmCostPolicy::for_target(RunsTarget::Finite(runs)),
+            &RuntimeSizeBudget::uniform(20_000),
+        );
+        stats.unrolled_loops > 0
+    };
+    let find_be = |cold: bool| -> u64 {
+        let mut lo = 1u64;
+        let mut hi = 50_000u64;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if unrolls_at(cold, mid) {
+                hi = mid;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        lo
+    };
+    let normal_be = find_be(false);
+    let cold_be = find_be(true);
+    let ratio = cold_be as f64 / normal_be as f64;
+    assert!(
+        (14.0..=18.0).contains(&ratio),
+        "COLD must scale bounded-ladder breakeven by ~16x, got normal={normal_be}, cold={cold_be} ({ratio:.1}x)"
+    );
+
+    // 2. Shared bounded helper across two sections accounts for both deployed copies.
+    let shared_src = r#"
+target = "evm-ethereum-osaka"
+
+func private %shared(v0.i256, v1.i256) -> i256 {
+block0:
+    v2.i256 = shr 252.i256 v0;
+    v3.i1 = lt v2 15.i256;
+    br v3 block1 block4;
+block1:
+    evm_mstore8 35.i256 0.i8;
+    jump block2;
+block2:
+    v4.i256 = phi (v1 block1) (v7 block3);
+    v5.i256 = phi (v2 block1) (v8 block3);
+    v6.i8 = trunc v5 i8;
+    evm_mstore8 39.i256 v6;
+    mstore 64.i256 v4 i256;
+    v7.i256 = evm_keccak256 0.i256 96.i256;
+    v8.i256 = add v5 1.i256;
+    v9.i1 = lt v8 15.i256;
+    br v9 block3 block4;
+block3:
+    jump block2;
+block4:
+    v10.i256 = phi (v1 block0) (v7 block2);
+    return v10;
+}
+
+func private %local_a(v0.i256, v1.i256) -> i256 {
+block0:
+    v2.i256 = shr 252.i256 v0;
+    v3.i1 = lt v2 15.i256;
+    br v3 block1 block4;
+block1:
+    evm_mstore8 35.i256 0.i8;
+    jump block2;
+block2:
+    v4.i256 = phi (v1 block1) (v7 block3);
+    v5.i256 = phi (v2 block1) (v8 block3);
+    v6.i8 = trunc v5 i8;
+    evm_mstore8 39.i256 v6;
+    mstore 64.i256 v4 i256;
+    v7.i256 = evm_keccak256 0.i256 96.i256;
+    v8.i256 = add v5 1.i256;
+    v9.i1 = lt v8 15.i256;
+    br v9 block3 block4;
+block3:
+    jump block2;
+block4:
+    v10.i256 = phi (v1 block0) (v7 block2);
+    return v10;
+}
+
+func private %local_b(v0.i256, v1.i256) -> i256 {
+block0:
+    v2.i256 = shr 252.i256 v0;
+    v3.i1 = lt v2 15.i256;
+    br v3 block1 block4;
+block1:
+    evm_mstore8 35.i256 0.i8;
+    jump block2;
+block2:
+    v4.i256 = phi (v1 block1) (v7 block3);
+    v5.i256 = phi (v2 block1) (v8 block3);
+    v6.i8 = trunc v5 i8;
+    evm_mstore8 39.i256 v6;
+    mstore 64.i256 v4 i256;
+    v7.i256 = evm_keccak256 0.i256 96.i256;
+    v8.i256 = add v5 1.i256;
+    v9.i1 = lt v8 15.i256;
+    br v9 block3 block4;
+block3:
+    jump block2;
+block4:
+    v10.i256 = phi (v1 block0) (v7 block2);
+    return v10;
+}
+
+func public %rt_a() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = evm_calldata_load 32.i256;
+    v2.i256 = call %local_a v0 v1;
+    br_table v0 block4 (0.i256 block1) (1.i256 block2) (2.i256 block3);
+block1:
+    v3.i256 = call %shared v0 v2;
+    mstore 0.i256 v3 i256;
+    evm_return 0.i256 32.i256;
+block2:
+    v4.i256 = call %shared v0 v2;
+    mstore 0.i256 v4 i256;
+    evm_return 0.i256 32.i256;
+block3:
+    mstore 0.i256 v2 i256;
+    evm_return 0.i256 32.i256;
+block4:
+    evm_revert 0.i256 0.i256;
+}
+
+func public %rt_b() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = evm_calldata_load 32.i256;
+    v2.i256 = call %local_b v0 v1;
+    br_table v0 block4 (0.i256 block1) (1.i256 block2) (2.i256 block3);
+block1:
+    v3.i256 = call %shared v0 v2;
+    mstore 0.i256 v3 i256;
+    evm_return 0.i256 32.i256;
+block2:
+    v4.i256 = call %shared v0 v2;
+    mstore 0.i256 v4 i256;
+    evm_return 0.i256 32.i256;
+block3:
+    mstore 0.i256 v2 i256;
+    evm_return 0.i256 32.i256;
+block4:
+    evm_revert 0.i256 0.i256;
+}
+
+object @ContractA {
+  section runtime {
+    entry %rt_a;
+  }
+}
+
+object @ContractB {
+  section runtime {
+    entry %rt_b;
+  }
+}
+"#;
+    let module = parse(shared_src);
+    let shared = find_func(&module, "shared");
+    let local_a = find_func(&module, "local_a");
+    let local_b = find_func(&module, "local_b");
+
+    let one_unroll_bytes = module.func_store.view(local_a, |f| {
+        super::estimate_loop_unroll_costs(f, FuncHints::empty())[0]
+            .1
+            .bytes_added as usize
+    });
+    let sections = collect_runtime_sections(&module);
+    let base_sec_bytes: usize = sections[0]
+        .funcs
+        .iter()
+        .map(|&f| {
+            module.func_store.view(f, |func| {
+                estimate_function_bytes(func, RunsTarget::MaxRuntime)
+            })
+        })
+        .sum();
+    let tight_budget = base_sec_bytes + one_unroll_bytes + one_unroll_bytes / 2;
+
+    run_loop_unroll_for_policy(
+        &module,
+        EvmCostPolicy::max_runtime(),
+        &RuntimeSizeBudget::uniform(tight_budget),
+    );
+    assert_eq!(count_loops(&module, local_a), 0);
+    assert_eq!(count_loops(&module, local_b), 0);
+    assert_eq!(count_loops(&module, shared), 1);
+}

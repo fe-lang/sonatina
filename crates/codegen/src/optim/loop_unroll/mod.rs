@@ -48,6 +48,7 @@
 //! `unroll_general`) that supports arbitrary internal control flow, early
 //! exits, multi-result induction variables, and nested loops up to hard caps.
 
+mod bounded;
 mod general;
 mod runs;
 #[cfg(test)]
@@ -71,6 +72,10 @@ use crate::{
     loop_analysis::LoopTree,
 };
 
+pub use bounded::{
+    BoundedCarry, BoundedExitInput, BoundedExitValueKind, BoundedPlan, MAX_BOUNDED_END,
+    MIN_BOUNDED_END, plan_bounded, unroll_bounded,
+};
 pub use general::{
     GeneralPlan, GeneralUnrollError, MAX_GENERAL_FUNC_INSTS, MAX_GENERAL_TRIPS,
     MAX_GENERAL_UNROLLED_INSTS, plan_general, unroll_general,
