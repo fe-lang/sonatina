@@ -507,8 +507,7 @@ impl KnownBitsQuery {
             BinaryInstKind::Shl => self.shl_known_bits(func, ty, *lhs, rhs_known),
             BinaryInstKind::Shr => self.shr_known_bits(func, ty, *lhs, rhs_known),
             BinaryInstKind::Sar => self.sar_known_bits(func, ty, *lhs, rhs_known),
-            // BYTE returns at most eight bits, including for dynamic indices.
-            BinaryInstKind::EvmByte => KnownBits::normalized(ty, !low_mask(8), U256::zero()),
+            BinaryInstKind::EvmByte => self.evm_byte_known_bits(func, ty, *lhs, rhs_known),
             BinaryInstKind::EvmSignExtend => {
                 self.evm_signextend_known_bits(func, ty, *lhs, rhs_known)
             }
@@ -524,6 +523,38 @@ impl KnownBitsQuery {
             | BinaryInstKind::Sge => self.compare_known_bits(func, kind, *lhs, *rhs),
             _ => KnownBits::unknown(ty),
         }
+    }
+
+    fn evm_byte_known_bits(
+        &self,
+        func: &Function,
+        ty: Type,
+        pos: ValueId,
+        value: KnownBits,
+    ) -> KnownBits {
+        let Some(pos) = constant_shift(self.value_imm(func, pos)) else {
+            return KnownBits::normalized(ty, !low_mask(8), U256::zero());
+        };
+        if pos >= U256::from(32u8) {
+            return KnownBits::from_imm(Immediate::zero(ty));
+        }
+
+        let pos = pos.as_usize();
+        let value_bytes = usize::from(type_bits(ty)).div_ceil(8);
+        if pos < 32 - value_bytes {
+            return KnownBits::from_imm(Immediate::zero(ty));
+        }
+
+        let shift = (31 - pos) * 8;
+        let value_mask = type_mask(ty);
+        let zero_padded = (value.known_zero & value_mask) | !value_mask;
+        let one_in_ty = value.known_one & value_mask;
+        let byte_mask = low_mask(8);
+        KnownBits::normalized(
+            ty,
+            ((zero_padded >> shift) & byte_mask) | !byte_mask,
+            (one_in_ty >> shift) & byte_mask,
+        )
     }
 
     fn evm_signextend_known_bits(
@@ -1136,6 +1167,73 @@ mod tests {
         let known = query.for_value(&func, byte);
         assert_eq!(known.known_zero, !low_mask(8));
         assert_eq!(known.known_one, U256::zero());
+    }
+
+    #[test]
+    fn evm_byte_propagates_known_bits_for_constant_index() {
+        let mb = test_module_builder();
+        let (evm, mut builder) = test_func_builder(&mb, &[Type::I256, Type::I16], Type::I256);
+        let is = evm.inst_set();
+        let block = builder.append_block();
+        builder.switch_to_block(block);
+        let word = builder.args()[0];
+        let narrow = builder.args()[1];
+
+        let mut nibble_mask = U256::zero();
+        for _ in 0..18 {
+            nibble_mask = (nibble_mask << 8) | U256::from(0x0fu8);
+        }
+        let mask_val = builder.make_imm_value(Immediate::from_i256(nibble_mask.into(), Type::I256));
+        let masked = builder.insert_inst_with(|| And::new(is, word, mask_val), Type::I256);
+        let set_bit = builder.make_imm_value(Immediate::from_i256(
+            (U256::from(0x02u8) << 136).into(),
+            Type::I256,
+        ));
+        let shaped = builder.insert_inst_with(|| Or::new(is, masked, set_bit), Type::I256);
+
+        let pos14 = builder.make_imm_value(Immediate::from_i256(I256::from(14u8), Type::I256));
+        let pos13 = builder.make_imm_value(Immediate::from_i256(I256::from(13u8), Type::I256));
+        let pos32 = builder.make_imm_value(Immediate::from_i256(I256::from(32u8), Type::I256));
+        let byte14 = builder.insert_inst_with(|| EvmByte::new(is, pos14, shaped), Type::I256);
+        let byte13 = builder.insert_inst_with(|| EvmByte::new(is, pos13, shaped), Type::I256);
+        let byte32 = builder.insert_inst_with(|| EvmByte::new(is, pos32, shaped), Type::I256);
+
+        let pos29_i16 = builder.make_imm_value(Immediate::from_i256(I256::from(29u8), Type::I16));
+        let pos30_i16 = builder.make_imm_value(Immediate::from_i256(I256::from(30u8), Type::I16));
+        let narrow_mask =
+            builder.make_imm_value(Immediate::from_i256(I256::from(0x0f0fu16), Type::I16));
+        let narrow_masked =
+            builder.insert_inst_with(|| And::new(is, narrow, narrow_mask), Type::I16);
+        let narrow_oob =
+            builder.insert_inst_with(|| EvmByte::new(is, pos29_i16, narrow_masked), Type::I16);
+        let narrow_hi =
+            builder.insert_inst_with(|| EvmByte::new(is, pos30_i16, narrow_masked), Type::I16);
+
+        builder.insert_inst_no_result_with(|| Return::new_single(is, byte14));
+        builder.seal_all();
+        builder.finish();
+
+        let func = only_func(&mb);
+        let query = KnownBitsQuery::new(&func);
+
+        let k14 = query.for_value(&func, byte14);
+        assert_eq!(k14.known_zero, !low_mask(4));
+        assert_eq!(k14.known_one, U256::from(0x02u8));
+        assert_eq!(
+            query.for_value(&func, byte13).exact_imm(Type::I256),
+            Some(Immediate::zero(Type::I256))
+        );
+        assert_eq!(
+            query.for_value(&func, byte32).exact_imm(Type::I256),
+            Some(Immediate::zero(Type::I256))
+        );
+        assert_eq!(
+            query.for_value(&func, narrow_oob).exact_imm(Type::I16),
+            Some(Immediate::zero(Type::I16))
+        );
+        let k_narrow_hi = query.for_value(&func, narrow_hi);
+        assert_eq!(k_narrow_hi.known_zero, !low_mask(4));
+        assert_eq!(k_narrow_hi.known_one, U256::zero());
     }
 
     #[test]
