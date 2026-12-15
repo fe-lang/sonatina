@@ -252,6 +252,50 @@ block3:
     }
 
     #[test]
+    fn diamond_aligns_swapped_phis_above_an_unchanged_transfer() {
+        let parsed = parse_module(
+            r#"
+target = "evm-ethereum-osaka"
+
+func public %pair(v0.i256, v1.i256, v2.i256, v3.i1) -> i256 {
+block0:
+    br v3 block1 block2;
+block1:
+    jump block3;
+block2:
+    jump block3;
+block3:
+    v4.i256 = phi (v0 block1) (v2 block2);
+    v5.i256 = phi (v2 block1) (v0 block2);
+    v6.i256 = sub v4 v5;
+    v7.i256 = add v6 v1;
+    return v7;
+}
+"#,
+        )
+        .unwrap();
+        let func = parsed.debug.func_order[0];
+        parsed.module.func_store.view(func, |f| {
+            let mut cfg = ControlFlowGraph::new();
+            cfg.compute(f);
+            let mut dom = DomTree::new();
+            dom.compute(&cfg);
+            let mut live = Liveness::new();
+            live.compute(f, &cfg);
+            let alloc = StackifyBuilder::new(f, &cfg, &dom, &live, 16).compute();
+            let terms: Vec<_> = f
+                .layout
+                .iter_block()
+                .map(|b| f.layout.last_inst_of(b).unwrap())
+                .collect();
+            let actions = |i: usize| alloc.pre_actions[terms[i]].as_slice();
+            assert_eq!(actions(0), &[Action::StackSwap(1), Action::StackSwap(3)]);
+            assert!(actions(1).is_empty());
+            assert_eq!(actions(2), &[Action::StackSwap(1)]);
+        });
+    }
+
+    #[test]
     fn entry_backedge_jump_emits_fixup_at_terminator() {
         const SRC: &str = r#"
 target = "evm-ethereum-osaka"

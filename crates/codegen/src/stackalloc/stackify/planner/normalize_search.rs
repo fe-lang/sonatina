@@ -3266,7 +3266,11 @@ const NO_STAR_ARC: u8 = u8::MAX;
 /// holds `goal[i]` fixes the slot and leaves `cur[i]` on top. An Euler trail from the top's key
 /// covers its component, and every other component costs one extra swap to enter. Slots at
 /// depth `swap_max` or deeper must already be in place.
-fn build_star_swap_plan(cur: &mut Vec<u8>, goal: &[u8], swap_max: usize) -> Option<StepList> {
+pub(super) fn build_star_swap_plan(
+    cur: &mut Vec<u8>,
+    goal: &[u8],
+    swap_max: usize,
+) -> Option<StepList> {
     if cur.len() != goal.len()
         || cur.len() > PackedState::MAX_LEN
         || compute_counts(cur) != compute_counts(goal)

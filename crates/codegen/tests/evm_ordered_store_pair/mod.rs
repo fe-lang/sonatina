@@ -33,23 +33,23 @@ fn compile_checked(source: &str, opt: OptLevel) -> (Vec<u8>, String) {
     (with_record, source_ir.expect("lowering record present"))
 }
 
-fn count_opcode(bytes: &[u8], target: OpCode) -> usize {
-    let mut count = 0;
+fn opcodes(bytes: &[u8]) -> impl Iterator<Item = u8> + '_ {
     let mut pc = 0;
     let push1 = OpCode::PUSH1 as u8;
     let push32 = OpCode::PUSH32 as u8;
-    while pc < bytes.len() {
-        let op = bytes[pc];
-        if op == target as u8 {
-            count += 1;
-        }
+    std::iter::from_fn(move || {
+        let op = *bytes.get(pc)?;
         pc += 1 + if (push1..=push32).contains(&op) {
             usize::from(op - push1 + 1)
         } else {
             0
         };
-    }
-    count
+        Some(op)
+    })
+}
+
+fn count_opcode(bytes: &[u8], target: OpCode) -> usize {
+    opcodes(bytes).filter(|&op| op == target as u8).count()
 }
 
 fn call_return_bytes(harness: &mut EvmHarness, calldata: &[u8]) -> Vec<u8> {
@@ -540,4 +540,58 @@ object @Contract {
             assert_eq!(got_o0, expected.to_vec(), "O0 mismatch for bit={bit}");
         }
     }
+}
+
+// Without branch lookahead, preparing v3 with SWAP3 buries v0 below the
+// carried v1. Both arms then need fixups and neither can alias the join.
+#[test]
+fn swapped_phi_diamond_preserves_carried_value_with_one_conditional_swap() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+
+func inline(never) private %pair(v0.i256, v1.i256, v2.i256, v3.i1) -> i256 {
+block0:
+    br v3 block1 block2;
+block1:
+    jump block3;
+block2:
+    jump block3;
+block3:
+    v4.i256 = phi (v0 block1) (v2 block2);
+    v5.i256 = phi (v2 block1) (v0 block2);
+    v6.i256 = sub v4 v5;
+    v7.i256 = add v6 v1;
+    return v7;
+}
+
+func public %entry() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = evm_calldata_load 32.i256;
+    v2.i256 = evm_calldata_load 64.i256;
+    v3.i256 = evm_calldata_load 96.i256;
+    v4.i1 = is_zero v3;
+    v5.i256 = call %pair v0 v1 v2 v4;
+    mstore 0.i256 v5 i256;
+    evm_return 0.i256 32.i256;
+}
+
+object @Contract {
+    section runtime {
+        entry %entry;
+    }
+}
+"#;
+    let (bytes, _) = compile_checked(source, OptLevel::O2);
+    let mut evm = EvmHarness::from_runtime(&bytes);
+    for (bit, result) in [(0, 25), (1, 15)] {
+        let calldata = [9, 20, 4, bit].map(u64_word).concat();
+        assert_eq!(call_return_bytes(&mut evm, &calldata), u64_word(result));
+    }
+    assert!(opcodes(&bytes).collect::<Vec<_>>().windows(3).any(|ops| ops
+        == [
+            OpCode::JUMPI as u8,
+            OpCode::SWAP1 as u8,
+            OpCode::JUMPDEST as u8
+        ]));
 }

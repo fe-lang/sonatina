@@ -218,6 +218,24 @@ impl<'a, 'ctx, O: StackifyObserver> FunctionPlanner<'a, 'ctx, O> {
         );
     }
 
+    pub(super) fn align_branch(&mut self, inst: InstId, stack: &mut SymStack, start: usize) {
+        let Some(branch) = self.ctx.func.dfg.branch_info(inst) else {
+            return;
+        };
+        let sonatina_ir::inst::control_flow::BranchKind::Br(br) = branch.branch_kind() else {
+            return;
+        };
+        planner::diamond::align_diamond(
+            self.ctx,
+            &self.entries,
+            self.carry_in,
+            [*br.nz_dest(), *br.z_dest()],
+            stack,
+            &mut self.alloc.pre_actions[inst],
+            start,
+        );
+    }
+
     pub(super) fn pre_actions_len(&self, inst: InstId) -> usize {
         self.alloc.pre_actions[inst].len()
     }
