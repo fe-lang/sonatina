@@ -1,0 +1,25 @@
+#! evm.config: { vcode: true, bytecode_hex: false, stackify_trace: false, evm_trace: false, opt: 0 }
+#! evm.case: offset_three
+#!   calldata: u256(0) u256(0xabcd)
+#!   expect: return u256(0x000000abcd000000000000000000000000000000000000000000000000000000)
+#! evm.case: offset_two
+#!   calldata: u256(1) u256(0x1234)
+#!   expect: return u256(0x0000123400000000000000000000000000000000000000000000000000000001)
+
+target = "evm-ethereum-osaka"
+
+func public %entry() {
+    block0:
+        v0.i256 = evm_calldata_load 0.i256;
+        mstore 0.i256 v0 i256;
+        v1.i256 = evm_keccak256 0.i256 32.i256;
+        v2.i256 = and v1 3.i256;
+        evm_calldata_copy v2 62.i256 2.i256;
+        evm_return 0.i256 32.i256;
+}
+
+object @Contract {
+  section runtime {
+    entry %entry;
+  }
+}
