@@ -1,11 +1,75 @@
 use rustc_hash::FxHashSet;
 use sonatina_ir::{
     Function, InstSetExt, Module, Type,
-    inst::{control_flow, evm::inst_set::EvmInstKind},
-    isa::{Isa, evm::Evm},
+    inst::{
+        control_flow,
+        evm::{EvmSetCodeFrom, EvmSetSelfDelegate, inst_set::EvmInstKind},
+    },
+    isa::{
+        Isa,
+        evm::{Evm, min_evm_version},
+    },
     module::{FuncRef, ModuleCtx},
     types::{CompoundType, CompoundTypeRef},
 };
+use sonatina_triple::{OperatingSystem, TargetTriple};
+
+/// Neither object selection nor optimization can disambiguate a module
+/// that uses both draft meanings of the same opcode.
+pub(crate) fn check_delegation_opcode_conflict(module: &Module) -> Result<(), String> {
+    let mut set_self_delegate = false;
+    let mut set_code_from = false;
+    for func in module.funcs() {
+        module.func_store.view(func, |function| {
+            for inst in function.layout.iter_all_insts() {
+                set_self_delegate |= function.dfg.downcast::<&EvmSetSelfDelegate>(inst).is_some();
+                set_code_from |= function.dfg.downcast::<&EvmSetCodeFrom>(inst).is_some();
+            }
+        });
+        if set_self_delegate && set_code_from {
+            return Err(
+                "`evm_set_self_delegate` (EIP-7851) and `evm_set_code_from` (EIP-8298) both use opcode 0xa7 and cannot appear in the same module"
+                    .to_string(),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Check the functions selected for emission before their IR is transformed.
+/// Report each unsupported instruction kind once per function.
+pub(crate) fn instruction_fork_errors(
+    module: &Module,
+    funcs: &FxHashSet<FuncRef>,
+    target: TargetTriple,
+) -> Vec<String> {
+    let OperatingSystem::Evm(fork) = target.operating_system else {
+        return Vec::new();
+    };
+    let mut errors = Vec::new();
+    for func in module
+        .funcs()
+        .into_iter()
+        .filter(|func| funcs.contains(func))
+    {
+        module.func_store.view(func, |function| {
+            let mut seen = FxHashSet::default();
+            for inst in function.layout.iter_all_insts() {
+                let data = function.dfg.inst(inst);
+                let required = min_evm_version(function.inst_set(), data);
+                if required > fork && seen.insert(data.as_text()) {
+                    let name = module.ctx.func_sig(func, |sig| sig.name().to_string());
+                    errors.push(format!(
+                        "`{}` in function %{name} requires evm-ethereum-{required} or later, \
+                         but the target is evm-ethereum-{fork}",
+                        data.as_text(),
+                    ));
+                }
+            }
+        });
+    }
+    errors
+}
 
 pub(crate) fn collect_unsupported_evm_calls(
     module: &Module,

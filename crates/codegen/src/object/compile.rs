@@ -21,7 +21,10 @@ use super::{
     resolve::{ObjectId, ResolvedProgram, SectionId},
 };
 use crate::{
-    isa::evm::{EvmBackend, collect_unsupported_evm_calls, is_runtime_section_name},
+    isa::evm::{
+        EvmBackend, PrepareSectionError, check_delegation_opcode_conflict,
+        collect_unsupported_evm_calls, is_runtime_section_name,
+    },
     machinst::{
         assemble::CodeUnitOwner,
         lower::{
@@ -264,6 +267,12 @@ fn verify_module_for_codegen(
     if report.has_errors() {
         return Err(vec![ObjectCompileError::VerifierFailed { report }]);
     }
+    check_delegation_opcode_conflict(module).map_err(|message| {
+        vec![ObjectCompileError::UnsupportedTarget {
+            target: module.ctx.triple,
+            message,
+        }]
+    })?;
 
     // A level that skips type rules still gets the ones codegen relies on:
     // multi-result shapes, the fixed memory region a module declares, which
@@ -338,6 +347,7 @@ fn reject_unsupported_evm_calls(
         .collect()
 }
 
+/// Compile all objects in a module whose target matches the backend's target.
 pub fn compile_all_objects(
     module: &Module,
     backend: &EvmBackend,
@@ -393,6 +403,7 @@ pub fn compile_all_objects(
     Ok(artifacts)
 }
 
+/// Compile an object in a module whose target matches the backend's target.
 pub fn compile_object(
     module: &Module,
     backend: &EvmBackend,
@@ -523,15 +534,6 @@ fn compile_section(
         return Err(backend_errors);
     }
 
-    let prepare_error = |message: String, func: FuncRef| {
-        vec![ObjectCompileError::BackendError {
-            object: object_name.clone(),
-            section: section_name.clone(),
-            func,
-            message,
-        }]
-    };
-
     let compile_with_backend = |active_backend: &EvmBackend| -> Result<
         super::artifact::SectionArtifact,
         Vec<ObjectCompileError>,
@@ -548,8 +550,21 @@ fn compile_section(
                 &section_data,
             );
             active_backend
-                .prepare_section(work)
-                .map_err(|message| prepare_error(message, fallback_func))?
+                .prepare_section_for_codegen(work)
+                .map_err(|error| match error {
+                    PrepareSectionError::UnsupportedTarget { target, messages } => messages
+                        .into_iter()
+                        .map(|message| ObjectCompileError::UnsupportedTarget { target, message })
+                        .collect(),
+                    PrepareSectionError::Lowering(message) => {
+                        vec![ObjectCompileError::BackendError {
+                            object: object_name.clone(),
+                            section: section_name.clone(),
+                            func: fallback_func,
+                            message,
+                        }]
+                    }
+                })?
         };
 
         for used in prepared.used_embed_symbols() {

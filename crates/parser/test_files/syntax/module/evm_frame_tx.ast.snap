@@ -1,0 +1,449 @@
+---
+source: crates/parser/tests/syntax.rs
+input_file: test_files/syntax/module/evm_frame_tx.sntn
+---
+Module {
+    target: Some(
+        TargetTriple {
+            architecture: Evm,
+            vendor: Ethereum,
+            operating_system: Evm(
+                Bogota,
+            ),
+        },
+    ),
+    evm_fixed_memory_limit: None,
+    declared_functions: [],
+    declared_gvs: [],
+    struct_types: [],
+    enum_types: [],
+    functions: [
+        Func {
+            signature: FuncSignature {
+                linkage: Public,
+                inline_hint: Auto,
+                cold: false,
+                name: FunctionName {
+                    name: "frame_tx",
+                    ..
+                },
+                params: [
+                    FuncParam {
+                        noalias: false,
+                        nocapture: false,
+                        readonly: false,
+                        decl: ValueDeclaration(
+                            ValueName {
+                                string: "v0",
+                                ..
+                            },
+                            Type {
+                                kind: Int(
+                                    I256,
+                                ),
+                                ..
+                            },
+                        ),
+                    },
+                    FuncParam {
+                        noalias: false,
+                        nocapture: false,
+                        readonly: false,
+                        decl: ValueDeclaration(
+                            ValueName {
+                                string: "v1",
+                                ..
+                            },
+                            Type {
+                                kind: Int(
+                                    I256,
+                                ),
+                                ..
+                            },
+                        ),
+                    },
+                ],
+                ret_types: [],
+            },
+            blocks: [
+                Block {
+                    id: BlockId {
+                        id: Some(
+                            0,
+                        ),
+                        ..
+                    },
+                    stmts: [
+                        Stmt {
+                            kind: Assign(
+                                [
+                                    ValueDeclaration(
+                                        ValueName {
+                                            string: "v2",
+                                            ..
+                                        },
+                                        Type {
+                                            kind: Int(
+                                                I256,
+                                            ),
+                                            ..
+                                        },
+                                    ),
+                                ],
+                                Inst {
+                                    name: InstName {
+                                        name: "evm_tx_param",
+                                        ..
+                                    },
+                                    args: [
+                                        InstArg {
+                                            kind: Value(
+                                                Value {
+                                                    kind: Immediate(
+                                                        I256(
+                                                            I256 {
+                                                                is_negative: false,
+                                                                abs: 8,
+                                                            },
+                                                        ),
+                                                    ),
+                                                    ..
+                                                },
+                                            ),
+                                            ..
+                                        },
+                                    ],
+                                    ..
+                                },
+                            ),
+                            ..
+                        },
+                        Stmt {
+                            kind: Assign(
+                                [
+                                    ValueDeclaration(
+                                        ValueName {
+                                            string: "v3",
+                                            ..
+                                        },
+                                        Type {
+                                            kind: Int(
+                                                I256,
+                                            ),
+                                            ..
+                                        },
+                                    ),
+                                ],
+                                Inst {
+                                    name: InstName {
+                                        name: "evm_frame_data_load",
+                                        ..
+                                    },
+                                    args: [
+                                        InstArg {
+                                            kind: Value(
+                                                Value {
+                                                    kind: Named(
+                                                        ValueName {
+                                                            string: "v0",
+                                                            ..
+                                                        },
+                                                    ),
+                                                    ..
+                                                },
+                                            ),
+                                            ..
+                                        },
+                                        InstArg {
+                                            kind: Value(
+                                                Value {
+                                                    kind: Named(
+                                                        ValueName {
+                                                            string: "v1",
+                                                            ..
+                                                        },
+                                                    ),
+                                                    ..
+                                                },
+                                            ),
+                                            ..
+                                        },
+                                    ],
+                                    ..
+                                },
+                            ),
+                            ..
+                        },
+                        Stmt {
+                            kind: Inst(
+                                Inst {
+                                    name: InstName {
+                                        name: "evm_frame_data_copy",
+                                        ..
+                                    },
+                                    args: [
+                                        InstArg {
+                                            kind: Value(
+                                                Value {
+                                                    kind: Immediate(
+                                                        I256(
+                                                            I256 {
+                                                                is_negative: false,
+                                                                abs: 0,
+                                                            },
+                                                        ),
+                                                    ),
+                                                    ..
+                                                },
+                                            ),
+                                            ..
+                                        },
+                                        InstArg {
+                                            kind: Value(
+                                                Value {
+                                                    kind: Named(
+                                                        ValueName {
+                                                            string: "v0",
+                                                            ..
+                                                        },
+                                                    ),
+                                                    ..
+                                                },
+                                            ),
+                                            ..
+                                        },
+                                        InstArg {
+                                            kind: Value(
+                                                Value {
+                                                    kind: Immediate(
+                                                        I256(
+                                                            I256 {
+                                                                is_negative: false,
+                                                                abs: 32,
+                                                            },
+                                                        ),
+                                                    ),
+                                                    ..
+                                                },
+                                            ),
+                                            ..
+                                        },
+                                        InstArg {
+                                            kind: Value(
+                                                Value {
+                                                    kind: Named(
+                                                        ValueName {
+                                                            string: "v1",
+                                                            ..
+                                                        },
+                                                    ),
+                                                    ..
+                                                },
+                                            ),
+                                            ..
+                                        },
+                                    ],
+                                    ..
+                                },
+                            ),
+                            ..
+                        },
+                        Stmt {
+                            kind: Assign(
+                                [
+                                    ValueDeclaration(
+                                        ValueName {
+                                            string: "v4",
+                                            ..
+                                        },
+                                        Type {
+                                            kind: Int(
+                                                I256,
+                                            ),
+                                            ..
+                                        },
+                                    ),
+                                ],
+                                Inst {
+                                    name: InstName {
+                                        name: "evm_frame_param",
+                                        ..
+                                    },
+                                    args: [
+                                        InstArg {
+                                            kind: Value(
+                                                Value {
+                                                    kind: Named(
+                                                        ValueName {
+                                                            string: "v1",
+                                                            ..
+                                                        },
+                                                    ),
+                                                    ..
+                                                },
+                                            ),
+                                            ..
+                                        },
+                                        InstArg {
+                                            kind: Value(
+                                                Value {
+                                                    kind: Immediate(
+                                                        I256(
+                                                            I256 {
+                                                                is_negative: false,
+                                                                abs: 4,
+                                                            },
+                                                        ),
+                                                    ),
+                                                    ..
+                                                },
+                                            ),
+                                            ..
+                                        },
+                                    ],
+                                    ..
+                                },
+                            ),
+                            ..
+                        },
+                        Stmt {
+                            kind: Assign(
+                                [
+                                    ValueDeclaration(
+                                        ValueName {
+                                            string: "v5",
+                                            ..
+                                        },
+                                        Type {
+                                            kind: Int(
+                                                I256,
+                                            ),
+                                            ..
+                                        },
+                                    ),
+                                ],
+                                Inst {
+                                    name: InstName {
+                                        name: "evm_has_claim",
+                                        ..
+                                    },
+                                    args: [
+                                        InstArg {
+                                            kind: Value(
+                                                Value {
+                                                    kind: Named(
+                                                        ValueName {
+                                                            string: "v2",
+                                                            ..
+                                                        },
+                                                    ),
+                                                    ..
+                                                },
+                                            ),
+                                            ..
+                                        },
+                                        InstArg {
+                                            kind: Value(
+                                                Value {
+                                                    kind: Named(
+                                                        ValueName {
+                                                            string: "v3",
+                                                            ..
+                                                        },
+                                                    ),
+                                                    ..
+                                                },
+                                            ),
+                                            ..
+                                        },
+                                        InstArg {
+                                            kind: Value(
+                                                Value {
+                                                    kind: Named(
+                                                        ValueName {
+                                                            string: "v4",
+                                                            ..
+                                                        },
+                                                    ),
+                                                    ..
+                                                },
+                                            ),
+                                            ..
+                                        },
+                                    ],
+                                    ..
+                                },
+                            ),
+                            ..
+                        },
+                        Stmt {
+                            kind: Inst(
+                                Inst {
+                                    name: InstName {
+                                        name: "evm_approve",
+                                        ..
+                                    },
+                                    args: [
+                                        InstArg {
+                                            kind: Value(
+                                                Value {
+                                                    kind: Immediate(
+                                                        I256(
+                                                            I256 {
+                                                                is_negative: false,
+                                                                abs: 0,
+                                                            },
+                                                        ),
+                                                    ),
+                                                    ..
+                                                },
+                                            ),
+                                            ..
+                                        },
+                                        InstArg {
+                                            kind: Value(
+                                                Value {
+                                                    kind: Named(
+                                                        ValueName {
+                                                            string: "v5",
+                                                            ..
+                                                        },
+                                                    ),
+                                                    ..
+                                                },
+                                            ),
+                                            ..
+                                        },
+                                        InstArg {
+                                            kind: Value(
+                                                Value {
+                                                    kind: Immediate(
+                                                        I256(
+                                                            I256 {
+                                                                is_negative: false,
+                                                                abs: 3,
+                                                            },
+                                                        ),
+                                                    ),
+                                                    ..
+                                                },
+                                            ),
+                                            ..
+                                        },
+                                    ],
+                                    ..
+                                },
+                            ),
+                            ..
+                        },
+                    ],
+                },
+            ],
+            comments: [
+                "# Frame transaction (EIP-8141) instructions.",
+            ],
+        },
+    ],
+    objects: [],
+    comments: [],
+}

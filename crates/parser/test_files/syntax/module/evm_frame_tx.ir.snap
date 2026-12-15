@@ -1,0 +1,15 @@
+---
+source: crates/parser/tests/syntax.rs
+input_file: test_files/syntax/module/evm_frame_tx.sntn
+---
+target = "evm-ethereum-bogota"
+
+func public %frame_tx(v0.i256, v1.i256) {
+    block0:
+        v2.i256 = evm_tx_param 8.i256;
+        v3.i256 = evm_frame_data_load v0 v1;
+        evm_frame_data_copy 0.i256 v0 32.i256 v1;
+        v4.i256 = evm_frame_param v1 4.i256;
+        v5.i256 = evm_has_claim v2 v3 v4;
+        evm_approve 0.i256 v5 3.i256;
+}

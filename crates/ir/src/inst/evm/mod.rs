@@ -575,3 +575,132 @@ pub struct EvmSelfDestruct {
 pub struct EvmMalloc {
     size: ValueId,
 }
+
+// Frame transaction instructions from EIP-8141 (rev d44d2fd4, 2026-12-07).
+// Each instruction halts outside a frame transaction and requires the
+// `bogota` target (see `crate::isa::evm::min_evm_version`).
+
+/// `APPROVE` (EIP-8141). On success, return memory `[addr, addr + len)`
+/// as return data and update the transaction-scoped approval context according
+/// to the `scope` bitmask (1 for payment, 2 for execution, 3 for both).
+/// Invalid approvals can revert. Execution halts exceptionally outside a frame
+/// transaction, in a proof verifier's pure context, or if a required state-gas
+/// charge cannot be paid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Inst)]
+#[inst(side_effect(crate::inst::SideEffect::Control))]
+#[inst(terminator)]
+pub struct EvmApprove {
+    addr: ValueId,
+    len: ValueId,
+    scope: ValueId,
+}
+
+/// `TXPARAM` (EIP-8141): read the transaction-scoped value selected by `param`
+/// (type, nonce, sender, signature hash, frame count, current frame index, state
+/// gas left and so on). Some values change during execution. Halts outside a
+/// frame transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Inst)]
+#[inst(side_effect(crate::inst::SideEffect::Read))]
+pub struct EvmTxParam {
+    param: ValueId,
+}
+
+/// `FRAMEDATALOAD` (EIP-8141): read one big-endian 32-byte word at byte
+/// `offset` of the `data` of frame `frame_idx`, with the semantics of
+/// `evm_calldata_load`. Halts outside a frame transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Inst)]
+#[inst(side_effect(crate::inst::SideEffect::Read))]
+pub struct EvmFrameDataLoad {
+    offset: ValueId,
+    frame_idx: ValueId,
+}
+
+/// `FRAMEDATACOPY` (EIP-8141): copy `len` bytes starting at `data_offset` of the
+/// `data` of frame `frame_idx` into memory at `dst_addr`, with the semantics of
+/// `evm_calldata_copy`. Halts outside a frame transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Inst)]
+#[inst(side_effect(crate::inst::SideEffect::Write))]
+pub struct EvmFrameDataCopy {
+    dst_addr: ValueId,
+    data_offset: ValueId,
+    len: ValueId,
+    frame_idx: ValueId,
+}
+
+/// `FRAMEPARAM` (EIP-8141): read the frame-scoped value selected by `param` of
+/// frame `frame_idx` (resolved target, gas limit, mode, flags, data length,
+/// status and so on). Some values change during execution. Halts outside a
+/// frame transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Inst)]
+#[inst(side_effect(crate::inst::SideEffect::Read))]
+pub struct EvmFrameParam {
+    frame_idx: ValueId,
+    param: ValueId,
+}
+
+/// `HASCLAIM` (EIP-8141): yield `1` if some proof frame of the transaction
+/// proves the claim `(verifier, key, msg)`, else `0`. Operands are compared as
+/// whole 32-byte words. Halts outside a frame transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Inst)]
+#[inst(side_effect(crate::inst::SideEffect::Read))]
+pub struct EvmHasClaim {
+    verifier: ValueId,
+    key: ValueId,
+    msg: ValueId,
+}
+
+/// `SETSELFDELEGATE` (EIP-7851) schedules an ECDSA-disabled delegation to the
+/// low 160 bits of `delegate` for the current account and exits the current
+/// call frame cleanly with empty return data. Halts exceptionally in a static
+/// context, when `delegate` is zero, or when the current account's raw code is
+/// not an existing delegation indicator. Requires Bogota.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Inst)]
+#[inst(side_effect(crate::inst::SideEffect::Write))]
+#[inst(terminator)]
+pub struct EvmSetSelfDelegate {
+    delegate: ValueId,
+}
+
+// The instructions below follow the draft EIP-7906 (transaction trace), which
+// builds on frame transactions. Their opcode byte values may change with the
+// draft. Both halt unless they run in an assertion frame of a frame transaction
+// and require the `bogota` target (see `crate::isa::evm::min_evm_version`).
+
+/// `TXTRACE` (EIP-7906): read the value of the net state change of the
+/// transaction selected by `param` and `index`, taken from the start of the
+/// transaction to the point of execution. It reads transaction state and does
+/// not access memory. The first operand is the top of the stack. Halts
+/// outside an assertion frame of a frame transaction, and when the request
+/// names nothing. Opcode byte follows the draft and may change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Inst)]
+#[inst(side_effect(crate::inst::SideEffect::Read))]
+pub struct EvmTxTrace {
+    param: ValueId,
+    index: ValueId,
+}
+
+/// `EVENTDATACOPY` (EIP-7906): copy `len` bytes starting at `data_offset` of the
+/// data of event `index` of the transaction into memory at `dst_addr`. A range
+/// past the end of the data halts, unlike `evm_calldata_copy`. The first
+/// operand, `index`, is the top of the stack, which differs from
+/// `evm_frame_data_copy`, whose frame index is the last operand. Halts outside
+/// an assertion frame of a frame transaction. Opcode byte follows the draft and
+/// may change.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Inst)]
+#[inst(side_effect(crate::inst::SideEffect::Write))]
+pub struct EvmEventDataCopy {
+    index: ValueId,
+    dst_addr: ValueId,
+    data_offset: ValueId,
+    len: ValueId,
+}
+
+/// `SETCODEFROM` (EIP-8298) schedules an update of the current account's code
+/// hash from the account at the low 160 bits of `source`. Yields `1` on success
+/// or `0` for an invalid source. It can halt exceptionally, for example in a
+/// static context or a frame entered by DELEGATECALL or CALLCODE. Requires Bogota.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Inst)]
+#[inst(side_effect(crate::inst::SideEffect::Write))]
+pub struct EvmSetCodeFrom {
+    source: ValueId,
+}

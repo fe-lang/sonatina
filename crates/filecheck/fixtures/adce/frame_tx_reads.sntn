@@ -1,0 +1,22 @@
+target = "evm-ethereum-bogota"
+
+#! An unused result does not make a frame-transaction check dead.
+# check:  v0.i256 = evm_tx_param 0.i256;
+# nextln: evm_stop;
+func public %require_frame_tx() {
+    block0:
+        v0.i256 = evm_tx_param 0.i256;
+        evm_stop;
+}
+
+# check:  evm_frame_data_load 0.i256 v0;
+# nextln: evm_frame_param v0 5.i256;
+# nextln: evm_has_claim 0.i256 0.i256 0.i256;
+# nextln: evm_stop;
+func public %unused_frame_reads(v0.i256) {
+    block0:
+        v1.i256 = evm_frame_data_load 0.i256 v0;
+        v2.i256 = evm_frame_param v0 5.i256;
+        v3.i256 = evm_has_claim 0.i256 0.i256 0.i256;
+        evm_stop;
+}

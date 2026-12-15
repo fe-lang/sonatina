@@ -301,9 +301,29 @@ pub(crate) fn opcode_stack_summary(op: OpCode) -> StackSummary {
             min_before: 4,
             delta: -3,
         },
-        OpCode::SELFDESTRUCT => StackSummary {
+        OpCode::SELFDESTRUCT | OpCode::SETSELFDELEGATE => StackSummary {
             min_before: 1,
             delta: -1,
+        },
+        OpCode::TXPARAM => StackSummary {
+            min_before: 1,
+            delta: 0,
+        },
+        OpCode::FRAMEDATALOAD | OpCode::FRAMEPARAM | OpCode::TXTRACE => StackSummary {
+            min_before: 2,
+            delta: -1,
+        },
+        OpCode::HASCLAIM => StackSummary {
+            min_before: 3,
+            delta: -2,
+        },
+        OpCode::APPROVE => StackSummary {
+            min_before: 3,
+            delta: -3,
+        },
+        OpCode::FRAMEDATACOPY | OpCode::EVENTDATACOPY => StackSummary {
+            min_before: 4,
+            delta: -4,
         },
         OpCode::PUSH0
         | OpCode::PUSH1
@@ -388,6 +408,7 @@ pub(crate) fn sequence_summary(vcode: &VCode<OpCode>, insts: &[VCodeInst]) -> St
 }
 
 pub(crate) fn is_non_fallthrough_terminal(op: OpCode) -> bool {
+    // OpCode::SETSELFDELEGATE (0xA7) is shared with SETCODEFROM, which falls through.
     matches!(
         op,
         OpCode::JUMP
@@ -396,11 +417,26 @@ pub(crate) fn is_non_fallthrough_terminal(op: OpCode) -> bool {
             | OpCode::STOP
             | OpCode::INVALID
             | OpCode::SELFDESTRUCT
+            | OpCode::APPROVE
     )
 }
 
 pub(crate) fn may_fall_through(op: OpCode) -> bool {
     !is_non_fallthrough_terminal(op)
+}
+
+fn is_late_merge_barrier(op: OpCode) -> bool {
+    // OpCode::SETSELFDELEGATE (0xA7) is shared with SETCODEFROM, which has a
+    // different stack delta and falls through, so late VCode merging never
+    // summarizes or merges across 0xA7.
+    matches!(op, OpCode::JUMPDEST | OpCode::SETSELFDELEGATE)
+}
+
+fn may_assume_fallthrough(op: OpCode) -> bool {
+    // Unlike `may_fall_through`, which stays true for 0xA7 so layout keeps any
+    // following block reachable when 0xA7 is SETCODEFROM, rewrites that rely on
+    // execution continuing past an instruction must not assume 0xA7 falls through.
+    may_fall_through(op) && (op as u8) != (OpCode::SETSELFDELEGATE as u8)
 }
 
 pub(crate) fn inst_estimated_size(vcode: &VCode<OpCode>, inst: VCodeInst) -> usize {
@@ -457,7 +493,7 @@ fn analyze_region(vcode: &VCode<OpCode>, insts: &[VCodeInst]) -> Option<RegionAn
     let mut key = Vec::with_capacity(insts.len());
     let mut estimated_size = 0usize;
     for &inst in insts {
-        if (vcode.insts[inst] as u8) == (OpCode::JUMPDEST as u8) {
+        if is_late_merge_barrier(vcode.insts[inst]) {
             return None;
         }
         key.push(inst_key(vcode, inst)?);
@@ -855,7 +891,7 @@ impl LateBlockMerge {
                 split_unconditional_block_jump(vcode, &a_insts, &label_targets)
                 && target_a == b
                 && !a_body.is_empty()
-                && may_fall_through(vcode.insts[*a_body.last().unwrap()])
+                && may_assume_fallthrough(vcode.insts[*a_body.last().unwrap()])
             {
                 let removed = &a_insts[a_body.len()..];
                 replace_block_insts(vcode, a, a_body);
@@ -892,7 +928,7 @@ impl LateBlockMerge {
             } else if idx + 2 < block_order.len()
                 && b_insts
                     .last()
-                    .is_none_or(|&last| may_fall_through(vcode.insts[last]))
+                    .is_none_or(|&last| may_assume_fallthrough(vcode.insts[last]))
             {
                 (b_insts.as_slice(), block_order[idx + 2], true)
             } else {
@@ -906,7 +942,7 @@ impl LateBlockMerge {
             }
 
             let cut = a_body.len() - b_body.len();
-            if !may_fall_through(vcode.insts[a_body[cut - 1]])
+            if !may_assume_fallthrough(vcode.insts[a_body[cut - 1]])
                 || a_insts[cut..]
                     .iter()
                     .any(|inst| label_targets.contains(inst))
@@ -917,8 +953,7 @@ impl LateBlockMerge {
             }
 
             let suffix_eq = a_body[cut..].iter().zip(b_body.iter()).all(|(&ai, &bi)| {
-                if (vcode.insts[ai] as u8) == (OpCode::JUMPDEST as u8)
-                    || (vcode.insts[bi] as u8) == (OpCode::JUMPDEST as u8)
+                if is_late_merge_barrier(vcode.insts[ai]) || is_late_merge_barrier(vcode.insts[bi])
                 {
                     return false;
                 }
@@ -1056,7 +1091,7 @@ impl LateBlockMerge {
                 let blk = &blocks[blk_idx];
                 let inst = blk.insts[blk.insts.len() - next_suffix_len];
                 let op = vcode.insts[inst];
-                if (op as u8) == (OpCode::JUMPDEST as u8) {
+                if is_late_merge_barrier(op) {
                     continue;
                 }
                 let Some(key) = inst_key(vcode, inst) else {
@@ -1084,7 +1119,7 @@ impl LateBlockMerge {
                         let blk = &blocks[blk_idx];
                         let start = blk.insts.len() - next_suffix_len;
                         debug_assert!(start >= 1);
-                        if may_fall_through(vcode.insts[blk.insts[start - 1]]) {
+                        if may_assume_fallthrough(vcode.insts[blk.insts[start - 1]]) {
                             donors.push(TailDonor {
                                 block: blk.block,
                                 start,
@@ -2035,5 +2070,185 @@ mod tests {
             Some(RunsTarget::Finite(0)),
         ));
         assert_eq!(order_size.len(), 4);
+    }
+
+    #[test]
+    fn tail_merge_skips_shared_delegation_opcode_0xa7() {
+        let mut vcode = VCode::<OpCode>::default();
+        let block1 = BlockId(1);
+        let block2 = BlockId(2);
+
+        for (block, prefix) in [(block1, 0xaa), (block2, 0xbb)] {
+            push_imm(&mut vcode, block, &[prefix]);
+            for byte in [0x11, 0x22, 0x33, 0x44, 0x55, 0x66] {
+                push_imm(&mut vcode, block, &[byte]);
+            }
+            vcode.add_inst_to_block(OpCode::SETSELFDELEGATE, None, block);
+            vcode.add_inst_to_block(OpCode::PUSH0, None, block);
+            vcode.add_inst_to_block(OpCode::PUSH0, None, block);
+            vcode.add_inst_to_block(OpCode::REVERT, None, block);
+        }
+
+        let before = block_order_snapshot(&vcode, &[block1, block2]);
+        let mut block_order = vec![block1, block2];
+        assert!(
+            !run_late_block_merge(
+                &mut vcode,
+                &mut block_order,
+                block1,
+                LateCleanupProfile::Size
+            ),
+            "common tail merge must not summarize or outline across shared opcode 0xA7"
+        );
+        assert_eq!(block_order, vec![block1, block2]);
+        assert_eq!(before, block_order_snapshot(&vcode, &block_order));
+    }
+
+    #[test]
+    fn fallthrough_suffix_merge_skips_shared_delegation_opcode_0xa7() {
+        // 1. A block ending in 0xA7 must not be treated as falling through to the next block.
+        let mut vcode = VCode::<OpCode>::default();
+        let a = BlockId(0);
+        let b = BlockId(1);
+        let merge = BlockId(2);
+
+        vcode.add_inst_to_block(OpCode::SWAP1, None, a);
+        push_imm(&mut vcode, a, &[1]);
+        vcode.add_inst_to_block(OpCode::SETSELFDELEGATE, None, a);
+        push_block(&mut vcode, a, merge);
+        vcode.add_inst_to_block(OpCode::JUMP, None, a);
+
+        push_imm(&mut vcode, b, &[1]);
+        vcode.add_inst_to_block(OpCode::SETSELFDELEGATE, None, b);
+        vcode.add_inst_to_block(OpCode::STOP, None, merge);
+
+        let before = block_order_snapshot(&vcode, &[a, b, merge]);
+        let mut block_order = vec![a, b, merge];
+        assert!(
+            !run_late_block_merge(&mut vcode, &mut block_order, a, LateCleanupProfile::Size),
+            "fallthrough suffix merge must not assume 0xA7 falls through to the following block"
+        );
+        assert_eq!(before, block_order_snapshot(&vcode, &block_order));
+
+        // 2. Cutting right after 0xA7 in the predecessor must not assume fallthrough into `b`.
+        let mut vcode = VCode::<OpCode>::default();
+        push_imm(&mut vcode, a, &[1]);
+        vcode.add_inst_to_block(OpCode::SETSELFDELEGATE, None, a);
+        push_imm(&mut vcode, a, &[2]);
+        vcode.add_inst_to_block(OpCode::ADD, None, a);
+        push_block(&mut vcode, a, merge);
+        vcode.add_inst_to_block(OpCode::JUMP, None, a);
+
+        push_imm(&mut vcode, b, &[2]);
+        vcode.add_inst_to_block(OpCode::ADD, None, b);
+        vcode.add_inst_to_block(OpCode::STOP, None, merge);
+
+        let before = block_order_snapshot(&vcode, &[a, b, merge]);
+        let mut block_order = vec![a, b, merge];
+        assert!(
+            !run_late_block_merge(&mut vcode, &mut block_order, a, LateCleanupProfile::Size),
+            "fallthrough suffix merge must not cut immediately after 0xA7"
+        );
+        assert_eq!(before, block_order_snapshot(&vcode, &block_order));
+
+        // 3. Pass 1 must not elide a jump immediately following 0xA7.
+        let mut vcode = VCode::<OpCode>::default();
+        push_imm(&mut vcode, a, &[1]);
+        vcode.add_inst_to_block(OpCode::SETSELFDELEGATE, None, a);
+        push_block(&mut vcode, a, b);
+        vcode.add_inst_to_block(OpCode::JUMP, None, a);
+        vcode.add_inst_to_block(OpCode::STOP, None, b);
+
+        let before = block_order_snapshot(&vcode, &[a, b]);
+        let mut block_order = vec![a, b];
+        assert!(!run_late_block_merge(
+            &mut vcode,
+            &mut block_order,
+            a,
+            LateCleanupProfile::Speed
+        ));
+        assert_eq!(before, block_order_snapshot(&vcode, &block_order));
+    }
+
+    #[test]
+    fn late_block_merge_treats_approve_as_non_fallthrough_non_trap_terminal() {
+        // 1. Fallthrough suffix merge must not treat APPROVE as falling through to `merge`.
+        let mut vcode = VCode::<OpCode>::default();
+        let a = BlockId(0);
+        let b = BlockId(1);
+        let merge = BlockId(2);
+
+        vcode.add_inst_to_block(OpCode::SWAP1, None, a);
+        push_imm(&mut vcode, a, &[3]);
+        vcode.add_inst_to_block(OpCode::PUSH0, None, a);
+        vcode.add_inst_to_block(OpCode::PUSH0, None, a);
+        vcode.add_inst_to_block(OpCode::APPROVE, None, a);
+        push_block(&mut vcode, a, merge);
+        vcode.add_inst_to_block(OpCode::JUMP, None, a);
+
+        push_imm(&mut vcode, b, &[3]);
+        vcode.add_inst_to_block(OpCode::PUSH0, None, b);
+        vcode.add_inst_to_block(OpCode::PUSH0, None, b);
+        vcode.add_inst_to_block(OpCode::APPROVE, None, b);
+        vcode.add_inst_to_block(OpCode::STOP, None, merge);
+
+        let before = block_order_snapshot(&vcode, &[a, b, merge]);
+        let mut block_order = vec![a, b, merge];
+        assert!(
+            !run_late_block_merge(&mut vcode, &mut block_order, a, LateCleanupProfile::Speed),
+            "APPROVE does not fall through to the following block"
+        );
+        assert_eq!(before, block_order_snapshot(&vcode, &block_order));
+
+        // 2. Common tail merge skips APPROVE tails under MaxRuntime (non-trap),
+        //    and outlines a stack-closed APPROVE tail under min-size mode.
+        let build_approve_pair = || {
+            let mut vcode = VCode::<OpCode>::default();
+            let entry = BlockId(0);
+            let b1 = BlockId(1);
+            let b2 = BlockId(2);
+            push_block(&mut vcode, entry, b1);
+            vcode.add_inst_to_block(OpCode::JUMPI, None, entry);
+            push_block(&mut vcode, entry, b2);
+            vcode.add_inst_to_block(OpCode::JUMP, None, entry);
+
+            for (block, prefix) in [(b1, 0xaa), (b2, 0xbb)] {
+                push_imm(&mut vcode, block, &[prefix]);
+                vcode.add_inst_to_block(OpCode::POP, None, block);
+                for byte in [0x11, 0x22, 0x33, 0x44, 0x55, 0x66] {
+                    push_imm(&mut vcode, block, &[byte]);
+                    vcode.add_inst_to_block(OpCode::POP, None, block);
+                }
+                push_imm(&mut vcode, block, &[3]);
+                vcode.add_inst_to_block(OpCode::PUSH0, None, block);
+                vcode.add_inst_to_block(OpCode::PUSH0, None, block);
+                vcode.add_inst_to_block(OpCode::APPROVE, None, block);
+            }
+            (vcode, vec![entry, b1, b2], entry)
+        };
+
+        let (mut vcode_max, mut order_max, entry) = build_approve_pair();
+        assert!(!run_late_block_merge_for_runs(
+            &mut vcode_max,
+            &mut order_max,
+            entry,
+            LateCleanupProfile::Speed,
+            Some(RunsTarget::MaxRuntime),
+        ));
+        assert_eq!(order_max.len(), 3);
+
+        let (mut vcode_size, mut order_size, entry) = build_approve_pair();
+        assert!(run_late_block_merge_for_runs(
+            &mut vcode_size,
+            &mut order_size,
+            entry,
+            LateCleanupProfile::Size,
+            Some(RunsTarget::Finite(0)),
+        ));
+        assert_eq!(order_size.len(), 4);
+        assert_eq!(
+            block_ops(&vcode_size, *order_size.last().unwrap()).last(),
+            Some(&(OpCode::APPROVE as u8))
+        );
     }
 }

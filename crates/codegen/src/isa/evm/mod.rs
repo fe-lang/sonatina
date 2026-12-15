@@ -31,6 +31,11 @@ pub(crate) mod static_arena_alloc;
 pub mod test_util;
 mod verify;
 
+use sonatina_triple::EvmVersion;
+
+/// The earliest fork that the EVM backend compiles.
+pub(crate) const MIN_EVM_FORK: EvmVersion = EvmVersion::Osaka;
+
 pub use backend::{
     EvmBackend, ImmediateMaterializationMode, LateCleanupProfile, PushWidthPolicy,
     SwitchLoweringStrategy,
@@ -42,6 +47,7 @@ pub use cost_policy::{
 };
 pub use prepare::EvmPreparedSection;
 
+pub(crate) use backend::PrepareSectionError;
 pub(crate) use lowering_record::record_section_lowering;
 
 pub(crate) use dyn_sp::DynSpInitKind;
@@ -77,7 +83,10 @@ pub(crate) use ptr_escape::{PtrEscapeSummaries, compute_ptr_escape_summaries};
 #[cfg(test)]
 pub(crate) use sonatina_ir::isa::evm::Evm;
 pub(crate) use sonatina_ir::module::FuncRef;
-pub(crate) use verify::{collect_unsupported_evm_calls, validate_supported_lowering_ir};
+pub(crate) use verify::{
+    check_delegation_opcode_conflict, collect_unsupported_evm_calls, instruction_fork_errors,
+    validate_supported_lowering_ir,
+};
 
 #[cfg(test)]
 mod tests;

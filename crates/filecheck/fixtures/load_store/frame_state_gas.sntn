@@ -1,0 +1,57 @@
+target = "evm-ethereum-bogota"
+
+#! The first write can change the current frame's remaining state gas.
+# check:  evm_sstore v0 7.i256;
+# nextln: v1.i256 = evm_tx_param 11.i256;
+# nextln: evm_sstore v0 0.i256;
+func public %observe_tx_state_gas(v0.i256) -> i256 {
+    block0:
+        evm_sstore v0 7.i256;
+        v1.i256 = evm_tx_param 11.i256;
+        evm_sstore v0 0.i256;
+        return v1;
+}
+
+#! Clearing a slot can reduce the state gas attributed to an earlier frame.
+# check:  evm_sstore v0 0.i256;
+# nextln: v2.i256 = evm_frame_param v1 11.i256;
+# nextln: evm_sstore v0 7.i256;
+func public %observe_frame_state_gas(v0.i256, v1.i256) -> i256 {
+    block0:
+        evm_sstore v0 0.i256;
+        v2.i256 = evm_frame_param v1 11.i256;
+        evm_sstore v0 7.i256;
+        return v2;
+}
+
+#! A dynamic selector can select state gas for either instruction.
+# check:  evm_sstore v0 7.i256;
+# nextln: v2.i256 = evm_tx_param v1;
+# nextln: evm_sstore v0 0.i256;
+# nextln: v3.i256 = evm_frame_param 0.i256 v1;
+# nextln: evm_sstore v0 7.i256;
+func public %observe_dynamic_parameter(v0.i256, v1.i256) -> i256 {
+    block0:
+        evm_sstore v0 7.i256;
+        v2.i256 = evm_tx_param v1;
+        evm_sstore v0 0.i256;
+        v3.i256 = evm_frame_param 0.i256 v1;
+        evm_sstore v0 7.i256;
+        v4.i256 = add v2 v3;
+        return v4;
+}
+
+#! Known non-state-gas selectors do not keep overwritten storage writes.
+# not:   evm_sstore v0 7.i256;
+# check: evm_tx_param 0.i256;
+# check: evm_frame_param 0.i256 4.i256;
+# check: evm_sstore v0 0.i256;
+func public %non_state_gas_parameters(v0.i256) -> i256 {
+    block0:
+        evm_sstore v0 7.i256;
+        v1.i256 = evm_tx_param 0.i256;
+        v2.i256 = evm_frame_param 0.i256 4.i256;
+        evm_sstore v0 0.i256;
+        v3.i256 = add v1 v2;
+        return v3;
+}

@@ -10,6 +10,35 @@ use sonatina_parser::parse_module;
 use super::evm_geas::check_artifacts;
 
 #[test]
+fn geas_frame_targets_use_pinned_forks() {
+    for (target, expected) in [
+        ("amsterdam", "#pragma target \"amsterdam\"\n"),
+        (
+            "bogota",
+            ";; target evm-ethereum-bogota (geas has no definition for it; assembled as osaka, newer instructions as #bytes)\n#pragma target \"osaka\"\n",
+        ),
+    ] {
+        let source = format!(
+            "target = \"evm-ethereum-{target}\"\nfunc public %entry() {{\nblock0:\nevm_stop;\n}}\nobject @Contract {{\nsection runtime {{\nentry %entry;\n}}\n}}\n",
+        );
+        let module = parse_module(&source).unwrap().module;
+        let artifacts = EvmCompile::new(module).with_geas(true).compile().unwrap();
+        let listing = artifacts[0]
+            .sections
+            .values()
+            .next()
+            .unwrap()
+            .geas
+            .as_ref()
+            .unwrap()
+            .display_with_header(None)
+            .to_string();
+        assert!(listing.starts_with(expected), "{listing}");
+        check_artifacts(target, &artifacts);
+    }
+}
+
+#[test]
 fn geas_preserves_explicit_push_widths_and_repeated_embeds() {
     let module = parse_module(
         r#"
@@ -216,4 +245,120 @@ object @Contract {
     let leaf = sections[2].geas.as_ref().unwrap().to_string();
     assert!(leaf.contains("#pragma target \"osaka\"\n\n;; function"));
     check_artifacts("nested embeds and data relocations", &artifacts);
+}
+
+fn check_extension_fixture(fixture: &str, source: &str, expected: &[(&str, &[u8], &str)]) {
+    let module = parse_module(source).expect("fixture parses").module;
+    for (name, _, _) in expected {
+        assert!(
+            module.funcs().into_iter().any(|func_ref| {
+                module.func_store.view(func_ref, |func| {
+                    func.layout.iter_all_insts().any(|inst| {
+                        func.dfg.inst(inst).as_text() == *name
+                            && func.dfg.may_transfer_control(inst)
+                    })
+                })
+            }),
+            "{fixture}: {name} must be recorded as able to halt"
+        );
+    }
+    let artifacts = EvmCompile::new(module)
+        .with_opt_level(OptLevel::O2)
+        .with_geas(true)
+        .compile()
+        .expect("fixture compiles");
+    let runtime = artifacts[0].sections.values().next().unwrap();
+    let listing = runtime.geas.as_ref().unwrap().to_string();
+    for (_, bytes, raw_line) in expected {
+        assert!(
+            runtime
+                .bytes
+                .windows(bytes.len())
+                .any(|window| window == *bytes),
+            "{fixture}: expected {bytes:02x?} in optimized output, got {:02x?}",
+            runtime.bytes
+        );
+        assert!(
+            listing.lines().any(|line| line.trim() == *raw_line),
+            "{fixture}: missing {raw_line:?}\n{listing}",
+        );
+    }
+    check_artifacts(fixture, &artifacts);
+}
+
+#[test]
+fn geas_set_self_delegate_terminates_preserving_writes_and_round_trips() {
+    let source = include_str!("set_self_delegate.sntn");
+    let module = parse_module(source).expect("fixture parses").module;
+    assert!(
+        module.funcs().into_iter().any(|func_ref| {
+            module.func_store.view(func_ref, |func| {
+                func.layout.iter_all_insts().any(|inst| {
+                    func.dfg.inst(inst).as_text() == "evm_set_self_delegate"
+                        && func.dfg.is_terminator(inst)
+                        && func.dfg.is_exit(inst)
+                        && func.dfg.inst_results(inst).is_empty()
+                })
+            })
+        }),
+        "evm_set_self_delegate must be a zero-result exit terminator"
+    );
+    check_extension_fixture(
+        "set_self_delegate.sntn",
+        source,
+        &[(
+            "evm_set_self_delegate",
+            &[0x61, 0x01, 0x00, 0xa7],
+            "#bytes 0xa7 ; SETSELFDELEGATE",
+        )],
+    );
+    let artifacts = EvmCompile::new(module)
+        .with_opt_level(OptLevel::O2)
+        .compile()
+        .expect("fixture compiles");
+    let runtime = artifacts[0].sections.values().next().unwrap();
+    assert!(
+        runtime.bytes.contains(&0x55),
+        "storage write before evm_set_self_delegate must be preserved: {:02x?}",
+        runtime.bytes
+    );
+    assert_eq!(
+        runtime.bytes.last(),
+        Some(&0xa7),
+        "nothing follows evm_set_self_delegate: {:02x?}",
+        runtime.bytes
+    );
+}
+
+#[test]
+fn geas_tx_trace_keeps_unused_read_and_empty_copy_and_round_trips() {
+    check_extension_fixture(
+        "tx_trace.sntn",
+        include_str!("tx_trace.sntn"),
+        &[
+            (
+                "evm_tx_trace",
+                &[0x60, 0x01, 0x60, 0x11, 0xb6],
+                "#bytes 0xb6 ; TXTRACE",
+            ),
+            (
+                "evm_event_data_copy",
+                &[0xb7],
+                "#bytes 0xb7 ; EVENTDATACOPY",
+            ),
+        ],
+    );
+}
+
+#[test]
+fn geas_set_code_from_keeps_unused_result_and_round_trips() {
+    check_extension_fixture(
+        "set_code_from.sntn",
+        include_str!("set_code_from.sntn"),
+        &[(
+            "evm_set_code_from",
+            &[0x61, 0x02, 0x00, 0xa7],
+            "#bytes 0xa7 ; SETCODEFROM",
+        )],
+    );
 }
