@@ -524,6 +524,11 @@ fn find_dominating_guard(
             // `cur` and therefore on every path into `entry`.
             let mut cur = entry;
             for _ in 0..MAX_GUARD_SEARCH_DEPTH {
+                // The function entry has an implicit external caller edge, so
+                // a CFG backedge targeting the entry block never dominates it.
+                if func.layout.entry_block() == Some(cur) {
+                    break;
+                }
                 let mut preds = cfg.preds_of(cur);
                 if let (Some(&pred), None) = (preds.next(), preds.next())
                     && pred != cur

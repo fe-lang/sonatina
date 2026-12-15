@@ -455,3 +455,104 @@ object @Contract {
         );
     }
 }
+
+#[test]
+fn revm_rejects_post_loop_backedge_to_entry_as_dominating_guard() {
+    let src = r#"
+target = "evm-ethereum-osaka"
+
+func public %run() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    jump block1;
+
+block1:
+    v1.i256 = phi (v0 block0) (v2 block1);
+    v2.i256 = add v1 1.i256;
+    v3.i1 = lt v2 4.i256;
+    br v3 block1 block2;
+
+block2:
+    v4.i1 = lt v0 4.i256;
+    br v4 block0 block3;
+
+block3:
+    mstore 0.i256 v1 i256;
+    evm_return 0.i256 32.i256;
+}
+
+object @Contract {
+  section runtime {
+    entry %run;
+  }
+}
+"#;
+    let (rolled_bytes, _, _) =
+        compile_runtime(src, OptLevel::O2, Some(RunsTarget::Finite(0)), false);
+    let (opt_bytes, opt_loops, opt_tables) = compile_runtime(
+        src,
+        OptLevel::O2,
+        Some(RunsTarget::Finite(1_000_000)),
+        false,
+    );
+    assert!(
+        opt_loops >= 1,
+        "unguarded loop with backedge into function entry must not be bounded-unrolled"
+    );
+    assert_eq!(opt_tables, 0);
+
+    let mut rolled_h = EvmHarness::from_runtime(&rolled_bytes);
+    let mut opt_h = EvmHarness::from_runtime(&opt_bytes);
+    for (start, expected) in [
+        (U256::from(4u64), U256::from(4u64)),
+        (U256::from(7u64), U256::from(7u64)),
+        (U256::MAX, U256::from(3u64)),
+    ] {
+        let cd = start.to_big_endian().to_vec();
+        let (exp, _) = call_and_measure(&mut rolled_h, &cd);
+        let (act, _) = call_and_measure(&mut opt_h, &cd);
+        assert_eq!(act, exp, "output mismatch for start={start}");
+        assert_eq!(act, expected.to_big_endian().to_vec());
+    }
+}
+
+#[test]
+fn revm_wide_masked_domain_does_not_overprice_at_low_runs() {
+    let src = r#"
+target = "evm-ethereum-osaka"
+
+func public %run() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = and v0 255.i256;
+    v2.i1 = lt v1 4.i256;
+    br v2 block1 block3;
+
+block1:
+    v3.i256 = phi (v1 block0) (v5 block1);
+    v4.i256 = phi (0.i256 block0) (v6 block1);
+    v6.i256 = add v4 v3;
+    v5.i256 = add v3 1.i256;
+    v7.i1 = lt v5 4.i256;
+    br v7 block1 block3;
+
+block3:
+    v8.i256 = phi (0.i256 block0) (v6 block1);
+    mstore 0.i256 v8 i256;
+    evm_return 0.i256 32.i256;
+}
+
+object @Contract {
+  section runtime {
+    entry %run;
+  }
+}
+"#;
+    let (_, opt_loops, opt_tables) =
+        compile_runtime(src, OptLevel::O2, Some(RunsTarget::Finite(1_000)), false);
+    assert_eq!(
+        opt_loops, 1,
+        "256-value domain with end=4 (1.56% taken) must not unroll at runs=1000"
+    );
+    assert_eq!(opt_tables, 0);
+}

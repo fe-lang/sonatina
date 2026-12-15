@@ -912,8 +912,8 @@ fn estimate_bounded_unroll_cost(
     // 4. Sum old vs new execution gas over entry values `0..domain_size` (including skip).
     let domain_ub = known_ir_u64_upper_bound(func, plan.start, 4);
     let domain_size: u128 = match domain_ub {
-        Some(u) if u <= 64 => u128::from(u) + 1,
-        _ => (plan.end as u128) + 1,
+        Some(u) => u128::from(u) + 1,
+        None => (plan.end as u128) + 1,
     };
     let taken_count = (plan.end as u128).min(domain_size) as usize;
     let mut sum_delta: i128 = 0;
