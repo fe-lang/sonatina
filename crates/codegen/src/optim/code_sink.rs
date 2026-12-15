@@ -1,7 +1,9 @@
+use cranelift_entity::SecondaryMap;
 use sonatina_ir::{
     BlockId, ControlFlowGraph, Function, InstId, Value, ValueId,
-    inst::{downcast, evm},
+    inst::{control_flow, downcast, evm},
 };
+use sonatina_triple::Architecture;
 
 use crate::{bitset::BitSet, domtree::DomTree, loop_analysis::LoopTree};
 
@@ -12,12 +14,15 @@ pub struct CodeSink;
 struct SinkPlan {
     inst: InstId,
     before: InstId,
+    /// Whether `inst` joins the condition chain of the block of `before`.
+    chain: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct UseSite {
     block: BlockId,
-    anchor: InstId,
+    /// `None` for a `phi` incoming edge, which is an end-of-block use in `block`.
+    anchor: Option<InstId>,
 }
 
 impl CodeSink {
@@ -32,9 +37,9 @@ impl CodeSink {
         domtree: &DomTree,
         lpt: &LoopTree,
     ) -> bool {
-        let facts = SinkFacts::compute(func, cfg);
-        let mut worklist = SinkWorklist::new(func, &facts);
         let mut use_sites = Vec::new();
+        let mut facts = SinkFacts::compute(func, cfg, &mut use_sites);
+        let mut worklist = SinkWorklist::new(func, &facts);
 
         let mut changed = false;
         while let Some(inst) = worklist.pop() {
@@ -46,9 +51,15 @@ impl CodeSink {
                 continue;
             };
             requeue_operand_defs(func, &facts, plan.inst, &mut worklist);
-            func.layout.remove_inst(plan.inst);
-            func.layout.insert_inst_before(plan.inst, plan.before);
-            changed = true;
+            if plan.chain {
+                facts.chain_heads[func.layout.inst_block(plan.before)] = Some(plan.inst);
+            }
+            // A chain link can already be in place.
+            if func.layout.next_inst_of(plan.inst) != Some(plan.before) {
+                func.layout.remove_inst(plan.inst);
+                func.layout.insert_inst_before(plan.inst, plan.before);
+                changed = true;
+            }
         }
 
         changed
@@ -59,10 +70,17 @@ impl CodeSink {
 struct SinkFacts {
     normal_exit_reachable: BitSet<BlockId>,
     sink_candidates: BitSet<InstId>,
+    /// On EVM, the first instruction of the condition chain of each block that
+    /// ends in a `br` or `br_table`: the terminator, preceded by the
+    /// instructions that only compute its condition from one value. The chain
+    /// sits at the end of the block, so the condition is computed last and is
+    /// on top of the stack at the branch, not under everything the block
+    /// leaves for its successors.
+    chain_heads: SecondaryMap<BlockId, Option<InstId>>,
 }
 
 impl SinkFacts {
-    fn compute(func: &Function, cfg: &ControlFlowGraph) -> Self {
+    fn compute(func: &Function, cfg: &ControlFlowGraph, use_sites: &mut Vec<UseSite>) -> Self {
         let mut facts = Self::default();
         let mut worklist = Vec::new();
 
@@ -91,6 +109,27 @@ impl SinkFacts {
                     worklist.push(pred);
                 }
             }
+        }
+
+        if func.ctx().triple.architecture != Architecture::Evm {
+            return facts;
+        }
+        for block in func.layout.iter_block() {
+            let Some(mut head) = func.layout.last_inst_of(block).filter(|&term| {
+                func.dfg.downcast::<&control_flow::Br>(term).is_some()
+                    || func.dfg.downcast::<&control_flow::BrTable>(term).is_some()
+            }) else {
+                continue;
+            };
+            // Links already in place.
+            while let Some(prev) = func.layout.prev_inst_of(head)
+                && facts.is_sink_candidate(prev)
+                && collect_use_sites(func, prev, use_sites)
+                && is_chain_link(func, prev, head, use_sites)
+            {
+                head = prev;
+            }
+            facts.chain_heads[block] = Some(head);
         }
 
         facts
@@ -169,6 +208,8 @@ fn plan_sink_inst(
         return None;
     }
     let dest_block = domtree.common_dominator(use_sites.iter().map(|site| site.block))?;
+    let chain_head =
+        facts.chain_heads[dest_block].filter(|&head| is_chain_link(func, inst, head, use_sites));
 
     // Calldata is immutable and its loads do not trap on out-of-range offsets.
     // Constant offsets also avoid extending an address operand's live range.
@@ -177,20 +218,23 @@ fn plan_sink_inst(
     if !domtree.dominates(source_block, dest_block)
         || lpt.loop_of_block(source_block) != lpt.loop_of_block(dest_block)
         || (!calldata_load
-            && (dest_block == source_block
-                || crosses_cold_guard_to_hot_continuation(
+            && if dest_block == source_block {
+                chain_head.is_none()
+            } else {
+                crosses_cold_guard_to_hot_continuation(
                     cfg,
                     domtree,
                     facts,
                     source_block,
                     dest_block,
-                )))
+                )
+            })
     {
         return None;
     }
 
-    let mut before = insertion_anchor(func, dest_block, use_sites)?;
-    if calldata_load {
+    let mut before = chain_head.or_else(|| insertion_anchor(func, dest_block, facts, use_sites))?;
+    if calldata_load && chain_head.is_none() {
         // Keep adjacent loads at a use in a stable order. Moving each one past
         // its neighbors would keep changing the layout on subsequent runs.
         while let Some(prev) = func.layout.prev_inst_of(before)
@@ -202,11 +246,13 @@ fn plan_sink_inst(
             before = prev;
         }
     }
-    if operands_available_at(func, domtree, inst, dest_block, before) {
-        Some(SinkPlan { inst, before })
-    } else {
-        None
-    }
+    // Moving down within a block keeps the operands available.
+    (dest_block == source_block || operands_available_at(func, domtree, inst, dest_block, before))
+        .then_some(SinkPlan {
+            inst,
+            before,
+            chain: chain_head.is_some(),
+        })
 }
 
 fn crosses_cold_guard_to_hot_continuation(
@@ -283,19 +329,19 @@ fn collect_use_sites(func: &Function, inst: InstId, sites: &mut Vec<UseSite>) ->
             if let Some(phi) = func.dfg.cast_phi(user) {
                 for &(arg, pred) in phi.args() {
                     if arg == result {
-                        let Some(anchor) = func.layout.last_inst_of(pred) else {
+                        if func.layout.last_inst_of(pred).is_none() {
                             return false;
-                        };
+                        }
                         sites.push(UseSite {
                             block: pred,
-                            anchor,
+                            anchor: None,
                         });
                     }
                 }
             } else {
                 sites.push(UseSite {
                     block: func.layout.inst_block(user),
-                    anchor: user,
+                    anchor: Some(user),
                 });
             }
         }
@@ -304,15 +350,54 @@ fn collect_use_sites(func: &Function, inst: InstId, sites: &mut Vec<UseSite>) ->
     !sites.is_empty()
 }
 
-fn insertion_anchor(func: &Function, block: BlockId, use_sites: &[UseSite]) -> Option<InstId> {
-    if !use_sites.iter().any(|site| site.block == block) {
-        return func.layout.last_inst_of(block);
+/// Whether `inst`, whose uses are `use_sites`, extends the condition chain
+/// that starts at `head`: `head` is its only user in the block, and it has at
+/// most one operand that is not an immediate, so moving it down to `head`
+/// keeps no more values on the stack than leaving it. A constant calldata
+/// load that other blocks use is not a link: it keeps its place among the
+/// loads at its first use.
+fn is_chain_link(func: &Function, inst: InstId, head: InstId, use_sites: &[UseSite]) -> bool {
+    let block = func.layout.inst_block(head);
+    let by_head = |site: &UseSite| site.block == block && site.anchor == Some(head);
+    let shared_load = is_constant_calldata_load(func, inst);
+    if !use_sites.iter().any(by_head)
+        || !use_sites.iter().all(|site| {
+            by_head(site) || !(shared_load || site.block == block && site.anchor.is_some())
+        })
+    {
+        return false;
+    }
+    let mut operand = None;
+    let mut unary = true;
+    func.dfg.inst(inst).for_each_value(&mut |value| {
+        if !matches!(
+            func.dfg.value(value),
+            Value::Immediate { .. } | Value::Zero { .. } | Value::Global { .. }
+        ) {
+            unary &= *operand.get_or_insert(value) == value;
+        }
+    });
+    unary
+}
+
+fn insertion_anchor(
+    func: &Function,
+    block: BlockId,
+    facts: &SinkFacts,
+    use_sites: &[UseSite],
+) -> Option<InstId> {
+    if !use_sites
+        .iter()
+        .any(|site| site.block == block && site.anchor.is_some())
+    {
+        // Above the condition chain, which stays next to the terminator.
+        return facts.chain_heads[block].or_else(|| func.layout.last_inst_of(block));
     }
 
     func.layout.iter_inst(block).find(|&inst| {
         use_sites
             .iter()
-            .any(|site| site.block == block && site.anchor == inst)
+            .any(|site| site.block == block && site.anchor == Some(inst))
     })
 }
 

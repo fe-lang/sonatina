@@ -1,6 +1,5 @@
 ---
 source: crates/codegen/tests/evm.rs
-assertion_line: 2463
 expression: opt_ir_snapshot
 input_file: test_files/evm/plank_slot0_unpack_aggregate_return_speed_bug.sntn
 ---
@@ -61,8 +60,6 @@ func public %run() {
         v69.i256 = shr 216.i256 v20;
         v70.i256 = and v69 65535.i256;
         v74.i256 = evm_byte 2.i256 v20;
-        v76.i256 = shr 240.i256 v20;
-        v86.i256 = and v76 1.i256;
         v79.i256 = and v20 1461501637330902918203684832716283019655932542975.i256;
         v22.*i8 = evm_malloc 224.i256;
         v23.i256 = ptr_to_int v22 i256;
@@ -77,6 +74,8 @@ func public %run() {
         mstore v37 v70 i256;
         v40.i256 = add v23 160.i256;
         mstore v40 v74 i256;
+        v76.i256 = shr 240.i256 v20;
+        v86.i256 = and v76 1.i256;
         v81.i1 = is_zero v86;
         br v81 block7 block6;
 
