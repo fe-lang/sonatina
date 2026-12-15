@@ -1,4 +1,4 @@
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use sonatina_ir::{
     BlockId, Function, InstId, InstSetExt, Module, Type, Value, ValueId,
     cfg::ControlFlowGraph,
@@ -59,7 +59,13 @@ pub(crate) fn promote_local_mallocs(
     let schedule = CallGraphSchedule::compute(module, funcs);
     let func_set: FxHashSet<FuncRef> = funcs.iter().copied().collect();
     let mut arg_extent_cache = PrivateArgExtentCache::default();
-    let mut promotions: Vec<(FuncRef, Vec<(InstId, u32)>)> = Vec::new();
+
+    // Pass 1: per-function dead-malloc erasure and Tier-1 (`<= preferred`)
+    // promotion, plus collecting eligible Tier-2 (`> preferred`, up to
+    // `MAX_STATIC_LOCAL_MALLOC_FUNC_BYTES`) candidates for section-level gating.
+    let mut func_states: FxHashMap<FuncRef, FuncPromotionState> = FxHashMap::default();
+    let mut has_caller: FxHashSet<FuncRef> = FxHashSet::default();
+    let mut callees_by_func: FxHashMap<FuncRef, Vec<FuncRef>> = FxHashMap::default();
 
     for &func in funcs {
         let is_recursive = schedule.is_recursive(func);
@@ -78,8 +84,8 @@ pub(crate) fn promote_local_mallocs(
         } else {
             MAX_STATIC_LOCAL_MALLOC_FUNC_BYTES
         };
-        let to_promote = module.func_store.view(func, |function| {
-            collect_promotable_mallocs(
+        let state = module.func_store.view(func, |function| {
+            collect_func_promotion_state(
                 module,
                 &func_set,
                 function,
@@ -92,8 +98,90 @@ pub(crate) fn promote_local_mallocs(
                 &mut arg_extent_cache,
             )
         });
-        if !to_promote.is_empty() {
-            promotions.push((func, to_promote));
+        for &callee in &state.section_callees {
+            has_caller.insert(callee);
+        }
+        callees_by_func.insert(func, state.section_callees.clone());
+        func_states.insert(func, state);
+    }
+
+    // Propagate memory-allocation hazards upward across the section call graph
+    // so pure non-memory helpers on bypass paths do not block Tier-2 promotion.
+    let mut func_has_memory_hazard: FxHashMap<FuncRef, bool> = func_states
+        .iter()
+        .map(|(&func, state)| (func, state.direct_memory_hazard))
+        .collect();
+    loop {
+        let mut changed = false;
+        for &func in funcs {
+            if func_has_memory_hazard[&func] {
+                continue;
+            }
+            if callees_by_func[&func]
+                .iter()
+                .any(|callee| func_has_memory_hazard.get(callee).copied().unwrap_or(true))
+            {
+                func_has_memory_hazard.insert(func, true);
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    let funcs_with_mem: FxHashSet<FuncRef> = func_states
+        .iter()
+        .filter_map(|(&func, state)| {
+            (state.has_live_non_revert_malloc || state.has_live_alloca).then_some(func)
+        })
+        .collect();
+
+    // Pass 2: admit Tier-2 oversized (`> 1,024 B`) candidates only when they
+    // cannot raise the static arena base or displace allocas on a non-reverting
+    // bypass path (either inside the same function or in another function).
+    let mut promotions: Vec<(FuncRef, Vec<(InstId, u32)>)> = Vec::new();
+    for &func in funcs {
+        let other_has_mem = funcs_with_mem.iter().any(|&other| other != func);
+        let state = func_states.get_mut(&func).expect("state computed");
+        if !state.tier2_candidates.is_empty() {
+            let blocked_as_callee = has_caller.contains(&func) && other_has_mem;
+            if !blocked_as_callee {
+                module.func_store.view(func, |function| {
+                    let mut cfg = ControlFlowGraph::new();
+                    cfg.compute(function);
+                    for &(inst, block, size) in &state.tier2_candidates {
+                        let Some(next_total) = state.promoted_bytes.checked_add(size) else {
+                            continue;
+                        };
+                        if next_total > state.max_func_bytes {
+                            continue;
+                        }
+                        let bypass_blocks = compute_non_reverting_bypass_blocks(
+                            function,
+                            &cfg,
+                            &backend.isa,
+                            block,
+                        );
+                        if !bypass_blocks.is_empty()
+                            && bypass_blocks_have_memory_hazard(
+                                function,
+                                &backend.isa,
+                                &bypass_blocks,
+                                &state.dead_insts,
+                                &func_has_memory_hazard,
+                            )
+                        {
+                            continue;
+                        }
+                        state.promoted_bytes = next_total;
+                        state.selected.push((inst, size));
+                    }
+                });
+            }
+        }
+        if !state.selected.is_empty() {
+            promotions.push((func, std::mem::take(&mut state.selected)));
         }
     }
 
@@ -111,8 +199,26 @@ pub(crate) fn promote_local_mallocs(
     true
 }
 
+struct FuncPromotionState {
+    selected: Vec<(InstId, u32)>,
+    dead_insts: FxHashSet<InstId>,
+    tier2_candidates: Vec<(InstId, BlockId, u32)>,
+    promoted_bytes: u32,
+    max_func_bytes: u32,
+    section_callees: Vec<FuncRef>,
+    has_live_non_revert_malloc: bool,
+    has_live_alloca: bool,
+    direct_memory_hazard: bool,
+}
+
+struct MallocSite {
+    inst: InstId,
+    block: BlockId,
+    const_size: Option<(u32, ValueId)>,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn collect_promotable_mallocs(
+fn collect_func_promotion_state(
     module: &Module,
     func_set: &FxHashSet<FuncRef>,
     function: &Function,
@@ -123,75 +229,78 @@ fn collect_promotable_mallocs(
     preferred_bytes: u32,
     max_func_bytes: u32,
     arg_extent_cache: &mut PrivateArgExtentCache,
-) -> Vec<(InstId, u32)> {
-    let candidates: Vec<(InstId, BlockId, u32, ValueId)> = function
-        .layout
-        .iter_block()
-        .flat_map(|block| {
-            function
-                .layout
-                .iter_inst(block)
-                .map(move |inst| (block, inst))
-        })
-        .filter_map(|(block, inst)| {
-            let EvmInstKind::EvmMalloc(malloc) =
-                isa.inst_set().resolve_inst(function.dfg.inst(inst))
-            else {
-                return None;
-            };
-            let size = function.dfg.value_imm(*malloc.size())?.as_i256().to_u256();
-            let size = u32::try_from(size).ok()?;
-            (size != 0 && size <= max_bytes).then_some((inst, block, size, *malloc.size()))
-        })
-        .collect();
-    if candidates.is_empty() {
-        return Vec::new();
+) -> FuncPromotionState {
+    let mut section_callees = Vec::new();
+    let mut calls_outside_section = false;
+    let mut has_alloca = false;
+    let mut all_mallocs: Vec<MallocSite> = Vec::new();
+
+    for block in function.layout.iter_block() {
+        for inst in function.layout.iter_inst(block) {
+            match isa.inst_set().resolve_inst(function.dfg.inst(inst)) {
+                EvmInstKind::EvmMalloc(malloc) => {
+                    let const_size = function
+                        .dfg
+                        .value_imm(*malloc.size())
+                        .and_then(|imm| u32::try_from(imm.as_i256().to_u256()).ok())
+                        .filter(|&size| size != 0)
+                        .map(|size| (size, *malloc.size()));
+                    all_mallocs.push(MallocSite {
+                        inst,
+                        block,
+                        const_size,
+                    });
+                }
+                EvmInstKind::Alloca(_) => has_alloca = true,
+                EvmInstKind::Call(call) => {
+                    let callee = *call.callee();
+                    if func_set.contains(&callee) {
+                        section_callees.push(callee);
+                    } else {
+                        calls_outside_section = true;
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
-    let mut cfg = ControlFlowGraph::new();
-    cfg.compute(function);
-    let mut sccs = CfgSccAnalysis::new();
-    sccs.compute(&cfg);
-    let prov = compute_provenance(function, module_ctx, isa, ptr_escape);
-    let escape_kinds =
-        compute_malloc_escape_kinds_for_function(function, module_ctx, isa, ptr_escape, &prov);
+    let candidates: Vec<(InstId, BlockId, u32, ValueId)> = all_mallocs
+        .iter()
+        .filter_map(|site| {
+            let (size, size_value) = site.const_size?;
+            (size <= max_bytes).then_some((site.inst, site.block, size, size_value))
+        })
+        .collect();
 
+    let mut selected = Vec::new();
+    let mut selected_insts: FxHashSet<InstId> = FxHashSet::default();
+    let mut dead_insts: FxHashSet<InstId> = FxHashSet::default();
+    let mut tier2_candidates = Vec::new();
     let mut promoted_bytes = 0u32;
-    let mut selected = vec![false; candidates.len()];
-    // Prioritize smaller (`<= preferred_bytes`) allocations first in
-    // deterministic layout order, then fit larger non-recursive allocations
-    // into the residual per-function budget so an earlier oversized buffer
-    // cannot crowd out smaller ones.
-    for prefer_small in [true, false] {
-        for (idx, &(inst, block, size, size_value)) in candidates.iter().enumerate() {
-            if (size <= preferred_bytes) != prefer_small {
-                continue;
-            }
-            let result = function
-                .dfg
-                .inst_result(inst)
-                .expect("evm_malloc has a result");
-            let is_dead = function.dfg.users(result).next().is_none();
-            let next_total = if is_dead {
-                promoted_bytes
-            } else {
-                let Some(next_total) = promoted_bytes.checked_add(size) else {
-                    continue;
-                };
-                if next_total > max_func_bytes {
-                    continue;
-                }
-                next_total
-            };
+
+    if !candidates.is_empty() {
+        let mut cfg = ControlFlowGraph::new();
+        cfg.compute(function);
+        let mut sccs = CfgSccAnalysis::new();
+        sccs.compute(&cfg);
+        let prov = compute_provenance(function, module_ctx, isa, ptr_escape);
+        let escape_kinds =
+            compute_malloc_escape_kinds_for_function(function, module_ctx, isa, ptr_escape, &prov);
+
+        let is_eligible_private = |inst: InstId,
+                                   block: BlockId,
+                                   size_value: ValueId,
+                                   arg_extent_cache: &mut PrivateArgExtentCache|
+         -> bool {
             if sccs
                 .scc_of(block)
                 .is_some_and(|scc| sccs.scc_data(scc).is_cycle)
                 || escape_kinds.get(&inst).is_some_and(|kinds| kinds.escapes())
             {
-                continue;
+                return false;
             }
             let uses = PrivateMallocUseAnalysis::new(function, module_ctx, isa, inst);
-            // Direct terminal payloads already get fixed buffers from memory planning.
             let feeds_exit = function.layout.iter_all_insts().any(|user| {
                 uses.inst_uses_derived_value(user)
                     && matches!(
@@ -199,28 +308,201 @@ fn collect_promotable_mallocs(
                         EvmInstKind::EvmReturn(_) | EvmInstKind::EvmRevert(_)
                     )
             });
-            if feeds_exit
-                || uses
+            !feeds_exit
+                && uses
                     .analyze_bounded_private_address_uses_interprocedural(
                         module,
                         func_set,
                         size_value,
                         arg_extent_cache,
                     )
-                    .is_none()
+                    .is_some()
+        };
+
+        // Erase dead mallocs first so selection order never depends on block layout.
+        for &(inst, block, size, size_value) in &candidates {
+            let result = function
+                .dfg
+                .inst_result(inst)
+                .expect("evm_malloc has a result");
+            if function.dfg.users(result).next().is_none()
+                && is_eligible_private(inst, block, size_value, arg_extent_cache)
             {
+                dead_insts.insert(inst);
+                selected_insts.insert(inst);
+                selected.push((inst, size));
+            }
+        }
+
+        // Select Tier-1 (`<= preferred_bytes`) live candidates first in layout order.
+        for &(inst, block, size, size_value) in &candidates {
+            if selected_insts.contains(&inst) || size > preferred_bytes {
+                continue;
+            }
+            let Some(next_total) = promoted_bytes.checked_add(size) else {
+                continue;
+            };
+            if next_total > max_func_bytes {
+                continue;
+            }
+            if !is_eligible_private(inst, block, size_value, arg_extent_cache) {
                 continue;
             }
             promoted_bytes = next_total;
-            selected[idx] = true;
+            selected_insts.insert(inst);
+            selected.push((inst, size));
+        }
+
+        // Collect eligible Tier-2 (`preferred_bytes < size <= max_bytes`) live candidates.
+        for &(inst, block, size, size_value) in &candidates {
+            if selected_insts.contains(&inst) || size <= preferred_bytes {
+                continue;
+            }
+            if !is_eligible_private(inst, block, size_value, arg_extent_cache) {
+                continue;
+            }
+            tier2_candidates.push((inst, block, size));
         }
     }
 
-    candidates
-        .into_iter()
-        .enumerate()
-        .filter_map(|(idx, (inst, _, size, _))| selected[idx].then_some((inst, size)))
-        .collect()
+    let has_live_non_revert_malloc = all_mallocs.iter().any(|site| {
+        if selected_insts.contains(&site.inst) {
+            return false;
+        }
+        let result = function
+            .dfg
+            .inst_result(site.inst)
+            .expect("evm_malloc has a result");
+        if function.dfg.users(result).next().is_none() {
+            return false;
+        }
+        !malloc_only_feeds_revert(function, module_ctx, isa, site.inst)
+    });
+    let has_live_promoted = selected
+        .iter()
+        .any(|&(inst, _)| !dead_insts.contains(&inst));
+    let has_live_alloca = has_alloca || has_live_promoted;
+    let direct_memory_hazard =
+        has_live_non_revert_malloc || has_live_alloca || calls_outside_section;
+
+    FuncPromotionState {
+        selected,
+        dead_insts,
+        tier2_candidates,
+        promoted_bytes,
+        max_func_bytes,
+        section_callees,
+        has_live_non_revert_malloc,
+        has_live_alloca,
+        direct_memory_hazard,
+    }
+}
+
+fn malloc_only_feeds_revert(
+    function: &Function,
+    module_ctx: &ModuleCtx,
+    isa: &Evm,
+    inst: InstId,
+) -> bool {
+    let uses = PrivateMallocUseAnalysis::new(function, module_ctx, isa, inst);
+    let mut saw_revert = false;
+    for user in function.layout.iter_all_insts() {
+        if !uses.inst_uses_derived_value(user) {
+            continue;
+        }
+        match isa.inst_set().resolve_inst(function.dfg.inst(user)) {
+            EvmInstKind::EvmRevert(_) => saw_revert = true,
+            EvmInstKind::EvmReturn(_) | EvmInstKind::Call(_) | EvmInstKind::EvmKeccak256(_) => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    saw_revert
+}
+
+/// Computes blocks that lie on at least one path from function entry to a
+/// non-reverting exit (`return`, `evm_return`, `evm_stop`, `evm_self_destruct`)
+/// without passing through `alloc_block`.
+fn compute_non_reverting_bypass_blocks(
+    function: &Function,
+    cfg: &ControlFlowGraph,
+    isa: &Evm,
+    alloc_block: BlockId,
+) -> FxHashSet<BlockId> {
+    let Some(entry) = function.layout.entry_block() else {
+        return FxHashSet::default();
+    };
+    if entry == alloc_block {
+        return FxHashSet::default();
+    }
+
+    let mut fwd = FxHashSet::default();
+    let mut worklist = vec![entry];
+    fwd.insert(entry);
+    while let Some(block) = worklist.pop() {
+        for &succ in cfg.succs_of(block) {
+            if succ != alloc_block && fwd.insert(succ) {
+                worklist.push(succ);
+            }
+        }
+    }
+
+    let mut bwd = FxHashSet::default();
+    for &block in &fwd {
+        let Some(term) = function.layout.last_inst_of(block) else {
+            continue;
+        };
+        let is_non_reverting_exit = matches!(
+            isa.inst_set().resolve_inst(function.dfg.inst(term)),
+            EvmInstKind::Return(_)
+                | EvmInstKind::EvmReturn(_)
+                | EvmInstKind::EvmStop(_)
+                | EvmInstKind::EvmSelfDestruct(_)
+        );
+        if is_non_reverting_exit && bwd.insert(block) {
+            worklist.push(block);
+        }
+    }
+    while let Some(block) = worklist.pop() {
+        for &pred in cfg.preds_of(block) {
+            if pred != alloc_block && fwd.contains(&pred) && bwd.insert(pred) {
+                worklist.push(pred);
+            }
+        }
+    }
+    bwd
+}
+
+/// Returns whether any block on a non-reverting bypass path of an oversized
+/// allocation contains a live allocation or memory-touching call that could
+/// pay extra EVM memory expansion if the oversized buffer moved into the
+/// static arena.
+fn bypass_blocks_have_memory_hazard(
+    function: &Function,
+    isa: &Evm,
+    bypass_blocks: &FxHashSet<BlockId>,
+    dead_insts: &FxHashSet<InstId>,
+    func_has_memory_hazard: &FxHashMap<FuncRef, bool>,
+) -> bool {
+    for &block in bypass_blocks {
+        for inst in function.layout.iter_inst(block) {
+            match isa.inst_set().resolve_inst(function.dfg.inst(inst)) {
+                EvmInstKind::EvmMalloc(_) if !dead_insts.contains(&inst) => return true,
+                EvmInstKind::Alloca(_) => return true,
+                EvmInstKind::Call(call)
+                    if func_has_memory_hazard
+                        .get(call.callee())
+                        .copied()
+                        .unwrap_or(true) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+        }
+    }
+    false
 }
 
 fn rewrite_malloc_to_alloca(function: &mut Function, isa: &Evm, inst: InstId, size: u32) {
@@ -319,10 +601,9 @@ func public %run() {{
                         let size = function
                             .dfg
                             .value_imm(*malloc.size())
-                            .expect("const malloc size")
-                            .as_i256()
-                            .to_u256();
-                        malloc_sizes.push(u32::try_from(size).expect("u32 size"));
+                            .map(|imm| u32::try_from(imm.as_i256().to_u256()).expect("u32 size"))
+                            .unwrap_or(0);
+                        malloc_sizes.push(size);
                     }
                     EvmInstKind::Alloca(alloca) => {
                         if let Type::Compound(ty_ref) = *alloca.ty()
@@ -692,5 +973,129 @@ block0:
                 "{touch}"
             );
         }
+    }
+
+    #[test]
+    fn keeps_cold_oversized_buffer_when_bypass_path_allocates_dynamically() {
+        for size in [1025u32, 1368, 2048] {
+            let run = format!(
+                "block0:\n\
+                    v0.i256 = evm_calldata_load 0.i256;\n\
+                    v1.i1 = is_zero v0;\n\
+                    br v1 block1 block2;\n\
+                 block1:\n\
+                    v2.i256 = evm_calldata_load 32.i256;\n\
+                    v3.i256 = and v2 255.i256;\n\
+                    v4.i256 = add v3 32.i256;\n\
+                    v5.*i8 = evm_malloc v4;\n\
+                    v6.i256 = ptr_to_int v5 i256;\n\
+                    evm_calldata_copy v6 0.i256 v4;\n\
+                    evm_return v6 v4;\n\
+                 block2:\n\
+                    v7.*i8 = evm_malloc {size}.i256;\n\
+                    v8.i256 = ptr_to_int v7 i256;\n\
+                    evm_calldata_copy v8 0.i256 {size}.i256;\n\
+                    v9.i256 = evm_keccak256 v8 {size}.i256;\n\
+                    evm_sstore 0.i256 v9;\n\
+                    evm_stop;"
+            );
+            // Both the dynamic malloc on block1 (0) and the cold oversized malloc on block2 stay on heap.
+            let (remaining, allocas) = run_promotion(&run, "");
+            assert_eq!(
+                remaining,
+                vec![0, size],
+                "cold {size}-byte buffer must not promote when hot bypass path allocates dynamically"
+            );
+            assert!(allocas.is_empty());
+        }
+
+        // Separate cold callee function must also stay on heap when caller's
+        // hot arm dynamically allocates.
+        let run_with_callee = "block0:\n\
+            v0.i256 = evm_calldata_load 0.i256;\n\
+            v1.i1 = is_zero v0;\n\
+            br v1 block1 block2;\n\
+         block1:\n\
+            v2.i256 = evm_calldata_load 32.i256;\n\
+            v3.i256 = and v2 255.i256;\n\
+            v4.i256 = add v3 32.i256;\n\
+            v5.*i8 = evm_malloc v4;\n\
+            v6.i256 = ptr_to_int v5 i256;\n\
+            evm_calldata_copy v6 0.i256 v4;\n\
+            evm_return v6 v4;\n\
+         block2:\n\
+            v7.i256 = call %cold_helper;\n\
+            evm_sstore 0.i256 v7;\n\
+            evm_stop;";
+        let cold_callee = "func private %cold_helper() -> i256 {\n\
+         block0:\n\
+            v0.*i8 = evm_malloc 2048.i256;\n\
+            v1.i256 = ptr_to_int v0 i256;\n\
+            evm_calldata_copy v1 0.i256 2048.i256;\n\
+            v2.i256 = evm_keccak256 v1 2048.i256;\n\
+            return v2;\n\
+        }";
+        let module = parse_module(&format!(
+            "target = \"evm-ethereum-osaka\"\n{cold_callee}\nfunc public %run() {{\n{run_with_callee}\n}}\n"
+        ))
+        .expect("parse")
+        .module;
+        let backend = osaka_backend();
+        let funcs = module.funcs();
+        let summaries = compute_ptr_escape_summaries(&module, &funcs, &backend.isa);
+        promote_local_mallocs(&module, &funcs, &backend, &summaries);
+        let helper = funcs
+            .iter()
+            .copied()
+            .find(|&f| module.ctx.func_sig(f, |s| s.name() == "cold_helper"))
+            .expect("helper");
+        let helper_mallocs = module.func_store.view(helper, |f| {
+            f.layout
+                .iter_all_insts()
+                .filter(|&i| {
+                    matches!(
+                        backend.isa.inst_set().resolve_inst(f.dfg.inst(i)),
+                        EvmInstKind::EvmMalloc(_)
+                    )
+                })
+                .count()
+        });
+        assert_eq!(
+            helper_mallocs, 1,
+            "cold callee 2048-byte buffer must not promote when caller dynamically allocates"
+        );
+
+        // Prefix require-style revert (even with a revert payload) and pure
+        // non-memory prefix call do NOT form a non-reverting bypass path, so
+        // the oversized buffer promotes cleanly.
+        let run_with_prefix_revert = "block0:\n\
+            v0.i256 = evm_calldata_load 0.i256;\n\
+            v1.i256 = call %pure_check v0;\n\
+            v2.i1 = is_zero v1;\n\
+            br v2 block1 block2;\n\
+         block1:\n\
+            v3.*i8 = evm_malloc 36.i256;\n\
+            v4.i256 = ptr_to_int v3 i256;\n\
+            mstore v4 1.i256 i256;\n\
+            evm_revert v4 36.i256;\n\
+         block2:\n\
+            v5.*i8 = evm_malloc 1368.i256;\n\
+            v6.i256 = ptr_to_int v5 i256;\n\
+            evm_calldata_copy v6 0.i256 1368.i256;\n\
+            v7.i256 = evm_keccak256 v6 1368.i256;\n\
+            evm_sstore 0.i256 v7;\n\
+            evm_stop;";
+        let pure_check = "func private %pure_check(v0.i256) -> i256 {\n\
+         block0:\n\
+            v1.i256 = and v0 1.i256;\n\
+            return v1;\n\
+        }";
+        let (rem_prefix, allocas_prefix) = run_promotion(run_with_prefix_revert, pure_check);
+        assert_eq!(
+            rem_prefix,
+            vec![36],
+            "revert payload stays terminal, 1368 promotes"
+        );
+        assert_eq!(allocas_prefix, vec![1368u32.div_ceil(32) as usize]);
     }
 }

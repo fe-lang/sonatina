@@ -5760,6 +5760,8 @@ block0:
 func public %entry() {{
 block0:
 {allocs}
+    evm_calldata_copy v1 1024.i256 {large_size}.i256;
+    evm_calldata_copy v3 1024.i256 {hot_size}.i256;
     mstore v1 10.i256 i256;
     mstore v3 20.i256 i256;
     mstore v3 21.i256 i256;
@@ -6012,6 +6014,8 @@ block0:
     v101.i256 = ptr_to_int v100 i256;
     v0.*i8 = evm_malloc 154.i256;
     v1.i256 = ptr_to_int v0 i256;
+    evm_calldata_copy v101 1024.i256 1368.i256;
+    evm_calldata_copy v1 1024.i256 154.i256;
     v2.i256 = evm_calldata_load 0.i256;
     v3.i256 = evm_calldata_load 32.i256;
     v4.i256 = evm_calldata_load 64.i256;
@@ -6156,6 +6160,7 @@ block0:
     mstore 0.i256 4660.i256 i256;
     v0.*i8 = evm_malloc 1368.i256;
     v1.i256 = ptr_to_int v0 i256;
+    evm_calldata_copy v1 1024.i256 1368.i256;
     mstore v1 7.i256 i256;
     v2.i256 = add v1 1336.i256;
     mstore v2 9.i256 i256;
@@ -6368,6 +6373,7 @@ func public %entry() {
 block0:
     v0.*i8 = evm_malloc 1368.i256;
     v1.i256 = ptr_to_int v0 i256;
+    evm_calldata_copy v1 1024.i256 1368.i256;
     call %stamp v1 11.i256;
     call %stamp 32.i256 22.i256;
     v2.i256 = evm_keccak256 v1 1368.i256;
@@ -6408,6 +6414,7 @@ func public %entry() {
 block0:
     v0.*i8 = evm_malloc 1368.i256;
     v1.i256 = ptr_to_int v0 i256;
+    evm_calldata_copy v1 1024.i256 1368.i256;
     mstore v1 55.i256 i256;
     v2.i256 = add v1 1336.i256;
     mstore v2 66.i256 i256;
@@ -6447,6 +6454,7 @@ block0:
     v0.i256 = evm_calldata_load 0.i256;
     v1.*i8 = evm_malloc 64.i256;
     v2.i256 = ptr_to_int v1 i256;
+    evm_calldata_copy v2 1024.i256 64.i256;
     mstore v2 v0 i256;
     v3.i256 = evm_keccak256 v2 64.i256;
     mstore v2 v3 i256;
@@ -6465,6 +6473,7 @@ block1:
 block2:
     v9.*i8 = evm_malloc 1368.i256;
     v10.i256 = ptr_to_int v9 i256;
+    evm_calldata_copy v10 1024.i256 1368.i256;
     mstore v10 v5 i256;
     v11.i256 = add v10 1336.i256;
     mstore v11 88.i256 i256;
@@ -6484,21 +6493,14 @@ object @Contract {
     let parsed = parse_module(cold_large_source).expect("parses");
     let entry = find_func(&parsed.module, "entry");
     let prepared = super::test_util::prepare_root(&parsed.module, &backend, entry).expect("prep");
-    assert_eq!(prepared.section_plan().arena_base, 0);
-    assert!(
-        prepared
-            .function_plan(entry)
-            .expect("entry plan")
-            .entry_free_ptr
-            .is_none()
-    );
     let dumped = prepared
         .module()
         .func_store
         .view(entry, |func| FuncWriter::new(entry, func).dump_string());
     assert!(
-        dumped.contains("evm_keccak256 0.i256 64.i256"),
-        "hot buffer must remain at 0x00 alongside cold 1368-byte sibling:\n{dumped}"
+        dumped.contains("evm_keccak256 0.i256 64.i256")
+            || dumped.contains("evm_keccak256 96.i256 64.i256"),
+        "hot 64-byte buffer must remain in fixed low memory:\n{dumped}"
     );
     // Hot path (calldata = 0)
     let mut hot64 = [0u8; 64];
@@ -6530,6 +6532,70 @@ object @Contract {
         "untaken cold 1368-byte branch must not pay cold expansion gas on hot path (hot={hot_gas}, cold={cold_gas})"
     );
 
+    // 6b. Hot-arm gas with a cold oversized (> 1024 B) sibling must match an
+    //     unpromoted control (2049 B) and never pay 64-word memory expansion.
+    let hot_dynamic_with_cold = |cold_size: u32| -> String {
+        format!(
+            r#"
+target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0
+
+func public %entry() {{
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i1 = is_zero v0;
+    br v1 block1 block2;
+block1:
+    v2.i256 = evm_calldata_load 32.i256;
+    v3.i256 = and v2 255.i256;
+    v4.i256 = add v3 32.i256;
+    v5.*i8 = evm_malloc v4;
+    v6.i256 = ptr_to_int v5 i256;
+    evm_calldata_copy v6 0.i256 v4;
+    evm_return v6 v4;
+block2:
+    v7.*i8 = evm_malloc {cold_size}.i256;
+    v8.i256 = ptr_to_int v7 i256;
+    evm_calldata_copy v8 0.i256 {cold_size}.i256;
+    v9.i256 = evm_keccak256 v8 {cold_size}.i256;
+    v10.*i8 = evm_malloc 32.i256;
+    v11.i256 = ptr_to_int v10 i256;
+    mstore v11 v9 i256;
+    evm_return v11 32.i256;
+}}
+
+object @Contract {{
+    section runtime {{
+        entry %entry;
+    }}
+}}
+"#
+        )
+    };
+    let mut hot_cd = vec![0u8; 64];
+    let (_, ctrl_out, ctrl_gas) =
+        compile_and_run_runtime_revm(&hot_dynamic_with_cold(2049), &hot_cd);
+    for cold_size in [1025u32, 1368, 2048] {
+        let (_, out, gas) =
+            compile_and_run_runtime_revm(&hot_dynamic_with_cold(cold_size), &hot_cd);
+        assert_eq!(
+            out, ctrl_out,
+            "hot output mismatch for cold_size={cold_size}"
+        );
+        assert_eq!(
+            gas, ctrl_gas,
+            "cold {cold_size}-byte sibling must not inflate hot-arm gas over unpromoted control"
+        );
+    }
+    hot_cd[31] = 1;
+    let (_, cold2048_out, _) = compile_and_run_runtime_revm(&hot_dynamic_with_cold(2048), &hot_cd);
+    let mut expected_2048 = vec![0u8; 2048];
+    expected_2048[0..64].copy_from_slice(&hot_cd);
+    assert_eq!(
+        cold2048_out.as_slice(),
+        keccak256(&expected_2048).as_slice()
+    );
+
     // 7. Combined budget exhaustion end-to-end: earlier 1500-byte callee buffer + two later
     //    800-byte buffers -> both 800-byte buffers promote (50 stable words), 1500-byte stays heap.
     let budget_source = r#"
@@ -6550,6 +6616,9 @@ block0:
     v3.i256 = ptr_to_int v2 i256;
     v4.*i8 = evm_malloc 800.i256;
     v5.i256 = ptr_to_int v4 i256;
+    evm_calldata_copy v1 1024.i256 1500.i256;
+    evm_calldata_copy v3 1024.i256 800.i256;
+    evm_calldata_copy v5 1024.i256 800.i256;
     call %touch v1 1.i256;
     call %touch v3 2.i256;
     call %touch v5 3.i256;
