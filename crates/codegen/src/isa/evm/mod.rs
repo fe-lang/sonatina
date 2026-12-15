@@ -19,6 +19,7 @@ mod machine;
 mod malloc_plan;
 mod memory_plan;
 pub mod opcode;
+mod ordered_store_pair;
 mod pipeline;
 mod placement_search;
 mod prepare;
@@ -68,6 +69,7 @@ pub(crate) use memory_plan::{
     DYN_SP_SLOT, FREE_PTR_SLOT, MachineFuncPlan, ObjLoc, STATIC_BASE, WORD_BYTES,
 };
 pub(crate) use opcode::OpCode;
+pub(crate) use ordered_store_pair::sink_ordered_store_pairs;
 pub(crate) use prepare::{EvmFunctionPlan, EvmSectionPlan};
 pub(crate) use ptr_escape::{PtrEscapeSummaries, compute_ptr_escape_summaries};
 #[cfg(test)]
