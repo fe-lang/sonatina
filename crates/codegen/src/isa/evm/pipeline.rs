@@ -387,8 +387,18 @@ impl EvmPipelineContext<'_> {
                     func_ref = func.as_u32()
                 )
                 .entered();
+                // Allow live-through sinking in size mode, or when the
+                // ~5-byte saving pays for ~1.5 average extra execution gas
+                // across both parities under the function's runs target.
+                let prefer_size = matches!(
+                    self.backend.late_cleanup_profile,
+                    super::LateCleanupProfile::Size
+                ) || self
+                    .backend
+                    .effective_runs_for_func(module_ctx, func)
+                    .is_some_and(|runs| runs.pays_scaled(-3, -5, 2));
                 ordered_store_pairs_changed |= module.func_store.modify(func, |function| {
-                    sink_ordered_store_pairs(function, module_ctx, isa, ptr_escape)
+                    sink_ordered_store_pairs(function, module_ctx, isa, ptr_escape, prefer_size)
                 });
             }
         }

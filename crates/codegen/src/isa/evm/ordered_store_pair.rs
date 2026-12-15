@@ -12,7 +12,7 @@ use sonatina_ir::{
     module::ModuleCtx,
 };
 
-use crate::domtree::DomTree;
+use crate::{domtree::DomTree, liveness::Liveness};
 
 use super::{
     ptr_escape::PtrEscapeSummaries,
@@ -56,6 +56,7 @@ pub(crate) fn sink_ordered_store_pairs(
     module: &ModuleCtx,
     isa: &Evm,
     ptr_escape: &PtrEscapeSummaries,
+    prefer_size: bool,
 ) -> bool {
     let Some(entry) = function.layout.entry_block() else {
         return false;
@@ -76,12 +77,28 @@ pub(crate) fn sink_ordered_store_pairs(
         return false;
     }
 
+    // In speed mode, avoid sinking when either stored scalar remains live at
+    // `join`: introducing two swapped phis alongside a live-through copy adds
+    // edge copies/shuffles that outweigh the small code-size saving.
+    let liveness = if prefer_size {
+        None
+    } else {
+        let mut live = Liveness::default();
+        live.compute(function, &cfg);
+        Some(live)
+    };
+
     // Compute pointer provenance lazily only when at least one structural
     // candidate exists.
     let prov = compute_provenance(function, module, isa, ptr_escape);
     let plans: Vec<_> = candidates
         .into_iter()
-        .filter(|plan| values_have_safe_provenance(&prov, plan.values))
+        .filter(|plan| {
+            values_have_safe_provenance(&prov, plan.values)
+                && liveness
+                    .as_ref()
+                    .is_none_or(|live| !stored_values_live_at_join(function, live, *plan))
+        })
         .collect();
     if plans.is_empty() {
         return false;
@@ -91,6 +108,39 @@ pub(crate) fn sink_ordered_store_pairs(
         apply_store_pair_plan(function, isa, plan);
     }
     true
+}
+
+fn stored_values_live_at_join(
+    function: &Function,
+    liveness: &Liveness,
+    plan: StorePairPlan,
+) -> bool {
+    let live_in = liveness.block_live_ins(plan.join);
+    let [v0, v1] = plan.values;
+    plan.values.into_iter().any(|val| {
+        if function.dfg.value_is_imm(val) || matches!(function.dfg.value(val), Value::Zero { .. }) {
+            return false;
+        }
+        if live_in.contains(val) {
+            return true;
+        }
+        for inst in function.layout.iter_inst(plan.join) {
+            let Some(phi) = function.dfg.cast_phi(inst) else {
+                break;
+            };
+            let matches_reused = phi_matches_pair(phi, plan.arm_a, v0, plan.arm_b, v1)
+                || phi_matches_pair(phi, plan.arm_a, v1, plan.arm_b, v0);
+            if !matches_reused
+                && phi
+                    .args()
+                    .iter()
+                    .any(|&(arg, pred)| arg == val && (pred == plan.arm_a || pred == plan.arm_b))
+            {
+                return true;
+            }
+        }
+        false
+    })
 }
 
 fn match_store_pair(
@@ -394,7 +444,7 @@ mod tests {
     use super::sink_ordered_store_pairs;
     use crate::isa::evm::compute_ptr_escape_summaries;
 
-    fn run_pass_on_func(module: &Module, func: FuncRef) -> bool {
+    fn run_pass_on_func_with_mode(module: &Module, func: FuncRef, prefer_size: bool) -> bool {
         let config = VerifierConfig::for_level(VerificationLevel::Full);
         verify_module_or_panic(module, &config);
 
@@ -402,11 +452,15 @@ mod tests {
         let funcs = module.funcs();
         let summaries = compute_ptr_escape_summaries(module, &funcs, &isa);
         let changed = module.func_store.modify(func, |function| {
-            sink_ordered_store_pairs(function, &module.ctx, &isa, &summaries)
+            sink_ordered_store_pairs(function, &module.ctx, &isa, &summaries, prefer_size)
         });
 
         verify_module_or_panic(module, &config);
         changed
+    }
+
+    fn run_pass_on_func(module: &Module, func: FuncRef) -> bool {
+        run_pass_on_func_with_mode(module, func, false)
     }
 
     fn dump_func(module: &Module, func: FuncRef) -> String {
@@ -575,11 +629,11 @@ block6:
         let module = parse_module(source).expect("parse").module;
         let func = module.funcs()[0];
 
-        assert!(run_pass_on_func(&module, func));
+        assert!(run_pass_on_func_with_mode(&module, func, true));
         assert_eq!(count_mstores(&module, func), 4);
         assert_eq!(count_phis_in_block(&module, func, 3), 2);
         assert_eq!(count_phis_in_block(&module, func, 6), 2);
-        assert!(!run_pass_on_func(&module, func));
+        assert!(!run_pass_on_func_with_mode(&module, func, true));
     }
 
     #[test]
@@ -981,5 +1035,121 @@ block3:
             );
             assert_eq!(dump_func(&module, func), before, "{name}");
         }
+    }
+
+    #[test]
+    fn live_through_stored_operand_skipped_in_speed_mode_but_sunk_in_size_mode() {
+        let source = r#"
+target = "evm-ethereum-osaka"
+
+func public %f(v0.i1, v1.i256, v2.i256, v3.i256) -> i256 {
+block0:
+    v4.i256 = add v3 40.i256;
+    v5.i256 = add v3 58.i256;
+    br v0 block1 block2;
+
+block1:
+    mstore v4 v1 i256;
+    mstore v5 v2 i256;
+    jump block3;
+
+block2:
+    mstore v4 v2 i256;
+    mstore v5 v1 i256;
+    jump block3;
+
+block3:
+    v6.i256 = evm_keccak256 v3 76.i256;
+    v7.i256 = sub v6 v1;
+    return v7;
+}
+"#;
+        let speed_mod = parse_module(source).expect("parse speed").module;
+        let speed_fn = speed_mod.funcs()[0];
+        assert!(
+            !run_pass_on_func_with_mode(&speed_mod, speed_fn, false),
+            "speed mode must skip sinking when a stored operand stays live past join"
+        );
+        assert_eq!(count_mstores(&speed_mod, speed_fn), 4);
+
+        let size_mod = parse_module(source).expect("parse size").module;
+        let size_fn = size_mod.funcs()[0];
+        assert!(
+            run_pass_on_func_with_mode(&size_mod, size_fn, true),
+            "size mode must retain sinking win for live-through stored operands"
+        );
+        assert_eq!(count_mstores(&size_mod, size_fn), 2);
+    }
+
+    #[test]
+    fn non_reused_join_phi_blocks_speed_sinking_while_immediates_and_zeros_allow_it() {
+        let non_reused_phi_src = r#"
+target = "evm-ethereum-osaka"
+
+func public %f(v0.i1, v1.i256, v2.i256, v3.i256) -> i256 {
+block0:
+    v4.i256 = add v3 40.i256;
+    v5.i256 = add v3 58.i256;
+    br v0 block1 block2;
+
+block1:
+    mstore v4 v1 i256;
+    mstore v5 v2 i256;
+    jump block3;
+
+block2:
+    mstore v4 v2 i256;
+    mstore v5 v1 i256;
+    jump block3;
+
+block3:
+    v6.i256 = phi (v1 block1) (99.i256 block2);
+    v7.i256 = evm_keccak256 v3 76.i256;
+    v8.i256 = add v6 v7;
+    return v8;
+}
+"#;
+        let mod_phi = parse_module(non_reused_phi_src).expect("parse").module;
+        let fn_phi = mod_phi.funcs()[0];
+        assert!(
+            !run_pass_on_func_with_mode(&mod_phi, fn_phi, false),
+            "non-reused join phi referencing stored value must block speed-mode sinking"
+        );
+        assert!(
+            run_pass_on_func_with_mode(&mod_phi, fn_phi, true),
+            "size mode must still sink with non-reused join phi"
+        );
+
+        let imm_src = r#"
+target = "evm-ethereum-osaka"
+
+func public %f(v0.i1, v1.i256, v2.i256) -> i256 {
+block0:
+    v3.i256 = add v2 40.i256;
+    v4.i256 = add v2 58.i256;
+    br v0 block1 block2;
+
+block1:
+    mstore v3 7.i256 i256;
+    mstore v4 v1 i256;
+    jump block3;
+
+block2:
+    mstore v3 v1 i256;
+    mstore v4 7.i256 i256;
+    jump block3;
+
+block3:
+    v5.i256 = evm_keccak256 v2 76.i256;
+    v6.i256 = add v5 7.i256;
+    return v6;
+}
+"#;
+        let mod_imm = parse_module(imm_src).expect("parse").module;
+        let fn_imm = mod_imm.funcs()[0];
+        assert!(
+            run_pass_on_func_with_mode(&mod_imm, fn_imm, false),
+            "immediate stored values must not block speed-mode sinking"
+        );
     }
 }
