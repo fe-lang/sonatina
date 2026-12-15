@@ -138,9 +138,10 @@ impl SwitchFormation {
         let mut blocks: Vec<_> = editor.cfg().post_order().collect();
         blocks.reverse();
         let mut changed = false;
+        let mut liveness_cache: Option<Liveness> = None;
         let allow_i256 = self.small_i256_keys || jt_mode.is_enabled();
         for block in blocks {
-            changed |= editor.func().layout.is_block_inserted(block)
+            if editor.func().layout.is_block_inserted(block)
                 && form_switch(
                     &mut editor,
                     block,
@@ -149,7 +150,12 @@ impl SwitchFormation {
                     reach_depth,
                     self.max_keys_per_test,
                     self.preserve_small_trees,
-                );
+                    &mut liveness_cache,
+                )
+            {
+                changed = true;
+                liveness_cache = None;
+            }
         }
         changed
     }
@@ -259,6 +265,7 @@ fn is_bare(func: &Function, block: BlockId, test: &Test) -> bool {
             }))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn form_switch(
     editor: &mut CfgEditor<'_>,
     root: BlockId,
@@ -267,6 +274,7 @@ fn form_switch(
     reach_depth: u8,
     max_keys_per_test: u128,
     preserve_small_trees: bool,
+    liveness_cache: &mut Option<Liveness>,
 ) -> bool {
     let evm_dense = jt_mode.is_enabled();
     let func = editor.func();
@@ -464,6 +472,7 @@ fn form_switch(
                     reachable_targets,
                     runs,
                     reach_depth,
+                    liveness_cache,
                 )
             });
         if !standard_ok && !four_target_ok {
@@ -569,6 +578,7 @@ fn qualifies_for_four_target_tree(
     reachable_targets: usize,
     runs: RunsTarget,
     reach_depth: u8,
+    liveness_cache: &mut Option<Liveness>,
 ) -> bool {
     let func = editor.func();
     if func.dfg.value_is_imm(value)
@@ -637,8 +647,11 @@ fn qualifies_for_four_target_tree(
     }
 
     // Skip pressured trees before converting, matching `switch.rs`'s live-set heuristic.
-    let mut liveness = Liveness::default();
-    liveness.compute(func, editor.cfg());
+    let liveness = liveness_cache.get_or_insert_with(|| {
+        let mut live = Liveness::default();
+        live.compute(func, editor.cfg());
+        live
+    });
     let live: BTreeSet<_> = liveness
         .block_live_outs(root)
         .iter()

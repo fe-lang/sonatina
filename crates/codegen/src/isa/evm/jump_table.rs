@@ -1,4 +1,4 @@
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use sonatina_ir::{
     BlockId, Function, InstId, InstSetExt, U256, ValueId,
@@ -136,7 +136,26 @@ pub(crate) fn resolve_branch_outcome(
     let mut pred = from;
     let mut cur = target;
     let mut visited: SmallVec<[BlockId; 8]> = SmallVec::new();
-    while visited.len() < 8 && !visited.contains(&cur) {
+    let mut visited_set: Option<FxHashSet<BlockId>> = None;
+    loop {
+        let seen = match &visited_set {
+            Some(set) => set.contains(&cur),
+            None => visited.contains(&cur),
+        };
+        if seen {
+            // Canonicalize pure bare-jump cycles by minimum BlockId so splitting
+            // edges entering the cycle keeps outcome distinctness invariant.
+            let cycle_start = visited
+                .iter()
+                .position(|&b| b == cur)
+                .expect("seen block present in visited");
+            let canon = visited[cycle_start..]
+                .iter()
+                .copied()
+                .min()
+                .expect("cycle non-empty");
+            return (canon, SmallVec::new());
+        }
         let Some(first) = func.layout.first_inst_of(cur) else {
             break;
         };
@@ -152,9 +171,14 @@ pub(crate) fn resolve_branch_outcome(
         };
         let next = *jump.dest();
         if next == cur {
-            break;
+            return (cur, SmallVec::new());
         }
         visited.push(cur);
+        if let Some(set) = &mut visited_set {
+            set.insert(cur);
+        } else if visited.len() == 16 {
+            visited_set = Some(visited.iter().copied().collect());
+        }
         pred = cur;
         cur = next;
     }
@@ -1422,5 +1446,135 @@ mod tests {
             back_vc.fixups.get(pt_back),
             Some((_, VCodeFixup::JumpTable(JumpTableFixup::Abs16(_))))
         ));
+    }
+
+    #[test]
+    fn four_target_trampoline_resolution_invariant_across_deep_chains_and_edge_splits() {
+        use sonatina_ir::inst::control_flow::Jump;
+
+        let mode = DenseJumpTableMode::StandardWithFourTarget(RunsTarget::Finite(1_000_000));
+        for hops in [7usize, 8, 9] {
+            for extra_split in [false, true] {
+                let mb = machine_builder();
+                let f = mb
+                    .declare_function(Signature::new(
+                        "deep_trampoline",
+                        Linkage::Public,
+                        &[Type::I256],
+                        &[],
+                    ))
+                    .unwrap();
+                let mut fb = mb.func_builder::<InstInserter>(f);
+                let is = EvmMachine::new(osaka_triple()).inst_set();
+                let entry = fb.append_block();
+                let shared = fb.append_block();
+                let arm2 = fb.append_block();
+                let arm3 = fb.append_block();
+
+                let mut chain = Vec::with_capacity(hops + usize::from(extra_split));
+                for _ in 0..(hops + usize::from(extra_split)) {
+                    chain.push(fb.append_block());
+                }
+                let direct_target = if extra_split {
+                    let bridge = fb.append_block();
+                    fb.switch_to_block(bridge);
+                    fb.insert_inst_no_result(Jump::new(is, shared));
+                    bridge
+                } else {
+                    shared
+                };
+
+                for idx in 0..chain.len() {
+                    fb.switch_to_block(chain[idx]);
+                    let next = if idx + 1 < chain.len() {
+                        chain[idx + 1]
+                    } else {
+                        shared
+                    };
+                    fb.insert_inst_no_result(Jump::new(is, next));
+                }
+
+                fb.switch_to_block(entry);
+                let arg = fb.args()[0];
+                let c3 = fb.make_imm_value(Immediate::from(3u32));
+                let bounded = fb.insert_inst(And::new(is, arg, c3), Type::I256);
+                let cases = vec![
+                    (fb.make_imm_value(Immediate::from(0u32)), chain[0]),
+                    (fb.make_imm_value(Immediate::from(1u32)), direct_target),
+                    (fb.make_imm_value(Immediate::from(2u32)), arm2),
+                ];
+                fb.insert_inst_no_result(BrTable::new(is, bounded, Some(arm3), cases));
+
+                for leaf in [shared, arm2, arm3] {
+                    fb.switch_to_block(leaf);
+                    fb.insert_inst_no_result(Return::new_unit(is));
+                }
+                fb.seal_all();
+                fb.finish();
+
+                let module = mb.build();
+                module.func_store.view(f, |func| {
+                    let br = func.layout.last_inst_of(entry).expect("br_table");
+                    assert!(
+                        dense_jump_table_for_mode(func, br, mode).is_none(),
+                        "key 0 ({hops} hops, split={extra_split}) and key 1 share semantic destination; only 3 distinct outcomes exist"
+                    );
+                });
+            }
+        }
+
+        // Verify bare-jump cycle canonicalization (self-loop and multi-block
+        // cycle entered at different cycle blocks resolve identically).
+        let mb = machine_builder();
+        let f = mb
+            .declare_function(Signature::new(
+                "cycle_trampoline",
+                Linkage::Public,
+                &[Type::I256],
+                &[],
+            ))
+            .unwrap();
+        let mut fb = mb.func_builder::<InstInserter>(f);
+        let is = EvmMachine::new(osaka_triple()).inst_set();
+        let entry = fb.append_block();
+        let cyc_a = fb.append_block();
+        let cyc_b = fb.append_block();
+        let self_loop = fb.append_block();
+        let leaf = fb.append_block();
+        fb.switch_to_block(cyc_a);
+        fb.insert_inst_no_result(Jump::new(is, cyc_b));
+        fb.switch_to_block(cyc_b);
+        fb.insert_inst_no_result(Jump::new(is, cyc_a));
+        fb.switch_to_block(self_loop);
+        fb.insert_inst_no_result(Jump::new(is, self_loop));
+        fb.switch_to_block(leaf);
+        fb.insert_inst_no_result(Return::new_unit(is));
+        fb.switch_to_block(entry);
+        let arg = fb.args()[0];
+        let c3 = fb.make_imm_value(Immediate::from(3u32));
+        let bounded = fb.insert_inst(And::new(is, arg, c3), Type::I256);
+        let cases = vec![
+            (fb.make_imm_value(Immediate::from(0u32)), cyc_a),
+            (fb.make_imm_value(Immediate::from(1u32)), cyc_b),
+            (fb.make_imm_value(Immediate::from(2u32)), self_loop),
+        ];
+        fb.insert_inst_no_result(BrTable::new(is, bounded, Some(leaf), cases));
+        fb.seal_all();
+        fb.finish();
+
+        let module = mb.build();
+        module.func_store.view(f, |func| {
+            let br = func.layout.last_inst_of(entry).expect("br_table");
+            assert_eq!(
+                resolve_branch_outcome(func, entry, cyc_a),
+                resolve_branch_outcome(func, entry, cyc_b),
+                "multi-block bare-jump cycle must canonicalize identically from any entry block"
+            );
+            assert_eq!(
+                resolve_branch_outcome(func, entry, self_loop),
+                (self_loop, SmallVec::new()),
+            );
+            assert!(dense_jump_table_for_mode(func, br, mode).is_none());
+        });
     }
 }

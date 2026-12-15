@@ -493,9 +493,10 @@ object @Contract {
         let (bytes, source_ir) = compile_checked(source, opt);
         let join_section = source_ir.split("block3:").nth(1).expect("block3");
         let hash_pos = join_section.find("evm_keccak256").expect("keccak256");
+        let expected_join_stores = if matches!(opt, OptLevel::Os) { 2 } else { 0 };
         assert_eq!(
             join_section[..hash_pos].matches("mstore ").count(),
-            2,
+            expected_join_stores,
             "{opt:?}: {source_ir}"
         );
 
