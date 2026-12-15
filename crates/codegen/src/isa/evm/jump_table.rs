@@ -346,9 +346,139 @@ pub(crate) fn dense_jump_table_for_mode(
     })
 }
 
+fn type_bit_width(ty: sonatina_ir::Type) -> Option<usize> {
+    match ty {
+        sonatina_ir::Type::I1 => Some(1),
+        sonatina_ir::Type::I8 => Some(8),
+        sonatina_ir::Type::I16 => Some(16),
+        sonatina_ir::Type::I32 => Some(32),
+        sonatina_ir::Type::I64 => Some(64),
+        sonatina_ir::Type::I128 => Some(128),
+        sonatina_ir::Type::I256 => Some(256),
+        _ => None,
+    }
+}
+
+fn low_bit_mask(bits: usize) -> U256 {
+    if bits == 0 {
+        U256::zero()
+    } else if bits >= 256 {
+        U256::MAX
+    } else {
+        (U256::one() << bits) - U256::one()
+    }
+}
+
+fn known_u256_possible_ones(func: &Function, value: ValueId, depth: u8) -> U256 {
+    let Some(width) = type_bit_width(func.dfg.value_ty(value)) else {
+        return U256::MAX;
+    };
+    let ty_mask = low_bit_mask(width);
+    if let Some(imm) = func.dfg.value_imm(value) {
+        return imm.as_i256().to_u256() & ty_mask;
+    }
+    if depth == 0 {
+        return ty_mask;
+    }
+    let Some(inst) = func.dfg.value_inst(value) else {
+        return ty_mask;
+    };
+    let is = EvmMachine::new(func.ctx().triple).inst_set();
+    match is.resolve_inst(func.dfg.inst(inst)) {
+        EvmMachineInstKind::And(and) => {
+            known_u256_possible_ones(func, *and.lhs(), depth - 1)
+                & known_u256_possible_ones(func, *and.rhs(), depth - 1)
+                & ty_mask
+        }
+        EvmMachineInstKind::Or(or) => {
+            (known_u256_possible_ones(func, *or.lhs(), depth - 1)
+                | known_u256_possible_ones(func, *or.rhs(), depth - 1))
+                & ty_mask
+        }
+        EvmMachineInstKind::Xor(xor) => {
+            (known_u256_possible_ones(func, *xor.lhs(), depth - 1)
+                | known_u256_possible_ones(func, *xor.rhs(), depth - 1))
+                & ty_mask
+        }
+        EvmMachineInstKind::Shr(shr) => {
+            let Some(bits_width) = type_bit_width(func.dfg.value_ty(*shr.bits())) else {
+                return ty_mask;
+            };
+            let Some(bits_imm) = func.dfg.value_imm(*shr.bits()) else {
+                return ty_mask;
+            };
+            let bits = bits_imm.as_i256().to_u256() & low_bit_mask(bits_width);
+            if bits >= U256::from(width) {
+                return U256::zero();
+            }
+            let src = known_u256_possible_ones(func, *shr.value(), depth - 1) & ty_mask;
+            src >> bits.as_usize()
+        }
+        EvmMachineInstKind::Shl(shl) => {
+            let Some(bits_width) = type_bit_width(func.dfg.value_ty(*shl.bits())) else {
+                return ty_mask;
+            };
+            let Some(bits_imm) = func.dfg.value_imm(*shl.bits()) else {
+                return ty_mask;
+            };
+            let bits = bits_imm.as_i256().to_u256() & low_bit_mask(bits_width);
+            if bits >= U256::from(width) {
+                return U256::zero();
+            }
+            let src = known_u256_possible_ones(func, *shl.value(), depth - 1);
+            (src << bits.as_usize()) & ty_mask
+        }
+        EvmMachineInstKind::EvmUmod(umod) => {
+            let Some(rhs_imm) = func.dfg.value_imm(*umod.rhs()) else {
+                return ty_mask;
+            };
+            let modulus = rhs_imm.as_i256().to_u256() & ty_mask;
+            if modulus.is_zero() {
+                return U256::zero();
+            }
+            let max = modulus - U256::one();
+            low_bit_mask(max.bits()) & ty_mask
+        }
+        EvmMachineInstKind::EvmByte(byte) => {
+            let byte_mask = U256::from(u8::MAX) & ty_mask;
+            let Some(pos_width) = type_bit_width(func.dfg.value_ty(*byte.pos())) else {
+                return byte_mask;
+            };
+            let Some(pos_imm) = func.dfg.value_imm(*byte.pos()) else {
+                return byte_mask;
+            };
+            let pos = pos_imm.as_i256().to_u256() & low_bit_mask(pos_width);
+            if pos >= U256::from(32u8) {
+                return U256::zero();
+            }
+            let value_bytes = width.div_ceil(8);
+            let pos = pos.as_usize();
+            if pos < 32 - value_bytes {
+                return U256::zero();
+            }
+            let shift = (31 - pos) * 8;
+            let src = known_u256_possible_ones(func, *byte.value(), depth - 1) & ty_mask;
+            ((src >> shift) & U256::from(u8::MAX)) & ty_mask
+        }
+        _ => ty_mask,
+    }
+}
+
 /// Sound upper bound on the unsigned value of `value` in normalized 256-bit
 /// EVM machine IR, when provably `<= u64::MAX`.
 pub(crate) fn known_u64_upper_bound(func: &Function, value: ValueId, depth: u8) -> Option<u64> {
+    let arith = known_u64_arith_upper_bound(func, value, depth);
+    let mask = known_u256_possible_ones(func, value, depth);
+    let mask_ub = (mask <= U256::from(u64::MAX)).then(|| mask.as_u64());
+    match (arith, mask_ub) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (Some(a), None) => Some(a),
+        (None, Some(b)) => Some(b),
+        (None, None) => None,
+    }
+}
+
+fn known_u64_arith_upper_bound(func: &Function, value: ValueId, depth: u8) -> Option<u64> {
     if let Some(imm) = func.dfg.value_imm(value) {
         let u = imm.as_i256().to_u256();
         return (u <= U256::from(u64::MAX)).then(|| u.as_u64());
@@ -372,17 +502,17 @@ pub(crate) fn known_u64_upper_bound(func: &Function, value: ValueId, depth: u8) 
                 } else {
                     (1u64 << rem) - 1
                 };
-                if let Some(src_ub) = known_u64_upper_bound(func, *shr.value(), depth - 1) {
+                if let Some(src_ub) = known_u64_arith_upper_bound(func, *shr.value(), depth - 1) {
                     return Some(max.min(src_ub.checked_shr(shift).unwrap_or(0)));
                 }
                 return Some(max);
             }
-            known_u64_upper_bound(func, *shr.value(), depth - 1)
+            known_u64_arith_upper_bound(func, *shr.value(), depth - 1)
                 .map(|src_ub| src_ub.checked_shr(shift).unwrap_or(0))
         }
         EvmMachineInstKind::And(and) => {
-            let lhs = known_u64_upper_bound(func, *and.lhs(), depth - 1);
-            let rhs = known_u64_upper_bound(func, *and.rhs(), depth - 1);
+            let lhs = known_u64_arith_upper_bound(func, *and.lhs(), depth - 1);
+            let rhs = known_u64_arith_upper_bound(func, *and.rhs(), depth - 1);
             match (lhs, rhs) {
                 (Some(a), Some(b)) => Some(a.min(b)),
                 (Some(a), None) => Some(a),
@@ -608,6 +738,79 @@ mod tests {
             assert_eq!(known_u64_upper_bound(func, umod6, 4), Some(5));
             assert_eq!(known_u64_upper_bound(func, umod0, 4), Some(0));
             assert_eq!(known_u64_upper_bound(func, byte, 4), Some(255));
+        });
+    }
+
+    #[test]
+    fn known_u64_upper_bound_tracks_masked_evm_byte_and_wide_shr() {
+        let mb = machine_builder();
+        let f = mb
+            .declare_function(Signature::new(
+                "masked_byte_bounds",
+                Linkage::Public,
+                &[Type::I256, Type::I256],
+                &[],
+            ))
+            .unwrap();
+        let mut fb = mb.func_builder::<InstInserter>(f);
+        let bb = fb.append_block();
+        fb.switch_to_block(bb);
+        let is = EvmMachine::new(osaka_triple()).inst_set();
+        let word = fb.args()[0];
+        let dyn_idx = fb.args()[1];
+
+        let mut mask_u256 = U256::zero();
+        for _ in 0..18 {
+            mask_u256 = (mask_u256 << 8) | U256::from(0x0fu8);
+        }
+        let mask = fb.make_imm_value(Immediate::from_i256(mask_u256.into(), Type::I256));
+        let c4 = fb.make_imm_value(Immediate::from(4u32));
+        let shr4 = fb.insert_inst(Shr::new(is, c4, word), Type::I256);
+        let hi_nibbles = fb.insert_inst(And::new(is, shr4, mask), Type::I256);
+
+        let c13 = fb.make_imm_value(Immediate::from(13u32));
+        let c14 = fb.make_imm_value(Immediate::from(14u32));
+        let c31 = fb.make_imm_value(Immediate::from(31u32));
+        let c32 = fb.make_imm_value(Immediate::from(32u32));
+        let c136 = fb.make_imm_value(Immediate::from(136u32));
+        let byte13 = fb.insert_inst(EvmByte::new(is, c13, hi_nibbles), Type::I256);
+        let byte14 = fb.insert_inst(EvmByte::new(is, c14, hi_nibbles), Type::I256);
+        let byte31 = fb.insert_inst(EvmByte::new(is, c31, hi_nibbles), Type::I256);
+        let byte32 = fb.insert_inst(EvmByte::new(is, c32, hi_nibbles), Type::I256);
+        let byte_dyn = fb.insert_inst(EvmByte::new(is, dyn_idx, hi_nibbles), Type::I256);
+        let top_shr = fb.insert_inst(Shr::new(is, c136, hi_nibbles), Type::I256);
+
+        let default = fb.append_block();
+        let arms: Vec<_> = (0..15).map(|_| fb.append_block()).collect();
+        let cases: Vec<_> = arms
+            .iter()
+            .enumerate()
+            .map(|(k, &arm)| (fb.make_imm_value(Immediate::from(k as u32)), arm))
+            .collect();
+        fb.insert_inst_no_result(BrTable::new(is, byte14, Some(default), cases));
+        for arm in arms {
+            fb.switch_to_block(arm);
+            fb.insert_inst_no_result(Return::new_unit(is));
+        }
+        fb.switch_to_block(default);
+        fb.insert_inst_no_result(Return::new_unit(is));
+        fb.seal_all();
+        fb.finish();
+
+        let module = mb.build();
+        module.func_store.view(f, |func| {
+            let br = func.layout.last_inst_of(bb).expect("br_table terminator");
+            assert_eq!(known_u64_upper_bound(func, byte13, 4), Some(0));
+            assert_eq!(known_u64_upper_bound(func, byte14, 4), Some(15));
+            assert_eq!(known_u64_upper_bound(func, byte31, 4), Some(15));
+            assert_eq!(known_u64_upper_bound(func, byte32, 4), Some(0));
+            assert_eq!(known_u64_upper_bound(func, byte_dyn, 4), Some(255));
+            assert_eq!(known_u64_upper_bound(func, top_shr, 4), Some(15));
+
+            let table = dense_jump_table_for_mode(func, br, DenseJumpTableMode::Standard)
+                .expect("masked EvmByte builds dense jump table");
+            assert!(!table.needs_bounds_check);
+            assert_eq!(table.targets.len(), 16);
         });
     }
 
