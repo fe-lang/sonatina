@@ -294,7 +294,7 @@ fn canonicalize_binary_inst(
             return Some(rewrite);
         }
     }
-    if let Some(rewrite) = fold_shifted_sign_test(func, inst, kind, lhs, rhs) {
+    if let Some(rewrite) = fold_signed_comparison(func, inst, kind, lhs, rhs) {
         return Some(rewrite);
     }
     match kind {
@@ -494,9 +494,43 @@ fn fold_bitwise_pair(
     })
 }
 
-/// Arithmetic right shifts preserve the sign, including oversized shifts.
-/// Match constant shift counts.
-fn fold_shifted_sign_test(
+/// `slt (sub (zext x) base) len` is `lt (zext x) (base + len)` for
+/// nonnegative signed constants. The widened x and base are in [0, MAX_SIGNED],
+/// so their difference fits signed and the sum of the bounds fits unsigned.
+/// This makes the lower bound on x available to subsequent range analysis.
+fn fold_signed_offset_bound(
+    func: &Function,
+    kind: BinaryInstKind,
+    lhs: ValueId,
+    len: Immediate,
+) -> Option<InstSpec> {
+    let sub = func
+        .dfg
+        .downcast::<&arith::Sub>(func.dfg.value_inst(lhs)?)?;
+    let base = func.dfg.value_imm(*sub.rhs())?;
+    let x = *sub.lhs();
+    let ext = func.dfg.downcast::<&cast::Zext>(func.dfg.value_inst(x)?)?;
+    if base.is_negative()
+        || len.is_negative()
+        || integral_bit_width(func.dfg.value_ty(*ext.from()))? >= integral_bit_width(len.ty())?
+        || func.dfg.users_num(lhs) != 1
+    {
+        return None;
+    }
+    Some(InstSpec::Binary {
+        kind: match kind {
+            BinaryInstKind::Slt => BinaryInstKind::Lt,
+            BinaryInstKind::Sgt => BinaryInstKind::Gt,
+            BinaryInstKind::Sle => BinaryInstKind::Le,
+            BinaryInstKind::Sge => BinaryInstKind::Ge,
+            _ => return None,
+        },
+        lhs: Operand::Value(x),
+        rhs: Operand::Imm(base + len),
+    })
+}
+
+fn fold_signed_comparison(
     func: &Function,
     inst: InstId,
     mut kind: BinaryInstKind,
@@ -509,7 +543,7 @@ fn fold_shifted_sign_test(
     ) {
         return None;
     }
-    let (shifted, bound) = if let Some(bound) = func.dfg.value_imm(rhs) {
+    let (value, bound) = if let Some(bound) = func.dfg.value_imm(rhs) {
         (lhs, bound)
     } else {
         let bound = func.dfg.value_imm(lhs)?;
@@ -525,6 +559,12 @@ fn fold_shifted_sign_test(
     if !bound.ty().is_integral() {
         return None;
     }
+    if let Some(rewrite) = fold_signed_offset_bound(func, kind, value, bound) {
+        return Some(rewrite);
+    }
+
+    // Arithmetic right shifts preserve the sign, including oversized shifts.
+    // Match constant shift counts.
     let sign_test = match kind {
         BinaryInstKind::Slt | BinaryInstKind::Sge => bound.is_zero(),
         BinaryInstKind::Sgt | BinaryInstKind::Sle => bound == Immediate::all_one(bound.ty()),
@@ -533,9 +573,9 @@ fn fold_shifted_sign_test(
     if !sign_test {
         return None;
     }
-    let producer = func.dfg.value_inst(shifted)?;
+    let producer = func.dfg.value_inst(value)?;
     if func.dfg.inst(producer).kind() != InstClassKind::Binary(BinaryInstKind::Sar)
-        || func.dfg.users_num(shifted) != 1
+        || func.dfg.users_num(value) != 1
         || func.layout.inst_block(producer) != func.layout.inst_block(inst)
     {
         return None;
@@ -1150,6 +1190,8 @@ fn build_inst(func: &mut Function, replacement: InstSpec) -> Option<Box<dyn Inst
                 BinaryInstKind::Eq => Some(Box::new(cmp::Eq::new(is.has_eq()?, lhs, rhs))),
                 BinaryInstKind::Lt => Some(Box::new(cmp::Lt::new(is.has_lt()?, lhs, rhs))),
                 BinaryInstKind::Gt => Some(Box::new(cmp::Gt::new(is.has_gt()?, lhs, rhs))),
+                BinaryInstKind::Le => Some(Box::new(cmp::Le::new(is.has_le()?, lhs, rhs))),
+                BinaryInstKind::Ge => Some(Box::new(cmp::Ge::new(is.has_ge()?, lhs, rhs))),
                 BinaryInstKind::Sge => Some(Box::new(cmp::Sge::new(is.has_sge()?, lhs, rhs))),
                 BinaryInstKind::Sgt => Some(Box::new(cmp::Sgt::new(is.has_sgt()?, lhs, rhs))),
                 BinaryInstKind::Sle => Some(Box::new(cmp::Sle::new(is.has_sle()?, lhs, rhs))),
@@ -1243,6 +1285,8 @@ fn supports_inst_spec(func: &Function, replacement: InstSpec) -> bool {
             BinaryInstKind::Eq => is.has_eq().is_some(),
             BinaryInstKind::Lt => is.has_lt().is_some(),
             BinaryInstKind::Gt => is.has_gt().is_some(),
+            BinaryInstKind::Le => is.has_le().is_some(),
+            BinaryInstKind::Ge => is.has_ge().is_some(),
             BinaryInstKind::Sge => is.has_sge().is_some(),
             BinaryInstKind::Sgt => is.has_sgt().is_some(),
             BinaryInstKind::Sle => is.has_sle().is_some(),
@@ -2045,6 +2089,89 @@ block0:
                 "{dumped}"
             );
         }
+    }
+
+    #[test]
+    fn signed_offset_bound_on_widened_inputs() {
+        for (base, len, expected) in [
+            (4, 160, Some(164)),
+            (32767, 1, Some(-32768)), // sum crosses the signed bit
+            (32767, 32767, Some(-2)),
+            (-1, 2, None),
+            (2, -1, None),
+        ] {
+            let source = format!(
+                r#"
+target = "evm-ethereum-osaka"
+func public %f(v0.i8) -> i1 {{
+block0:
+    v1.i16 = zext v0 i16;
+    v2.i16 = sub v1 {base}.i16;
+    v3.i1 = slt v2 {len}.i16;
+    return v3;
+}}
+"#
+            );
+            let (module, f) = parse_test_module(&source);
+            module.func_store.modify(f, |func| {
+                ScalarCanonicalize::new().run(func);
+            });
+            let out = dump_func(&module, f);
+            if let Some(n) = expected {
+                assert!(out.contains(&format!(" = lt v1 {n}.i16")), "{out}");
+                assert!(!out.contains(" = sub "), "{out}");
+            } else {
+                assert!(out.contains(" = slt "), "{out}");
+            }
+        }
+    }
+
+    #[test]
+    fn signed_offset_bound_accepts_either_order_and_inclusive_bounds() {
+        for (cmp, expected) in [
+            ("sgt 2.i16 v2", "lt"),
+            ("sle v2 2.i16", "le"),
+            ("slt 2.i16 v2", "gt"),
+            ("sle 2.i16 v2", "ge"),
+        ] {
+            let source = format!(
+                r#"
+target = "evm-ethereum-osaka"
+func public %f(v0.i8) -> i1 {{
+block0:
+    v1.i16 = zext v0 i16;
+    v2.i16 = sub v1 4.i16;
+    v3.i1 = {cmp};
+    return v3;
+}}
+"#
+            );
+            let (module, f) = parse_test_module(&source);
+            module.func_store.modify(f, |func| {
+                ScalarCanonicalize::new().run(func);
+            });
+            let out = dump_func(&module, f);
+            assert!(out.contains(&format!(" = {expected} v1 6.i16")), "{out}");
+        }
+    }
+
+    #[test]
+    fn signed_offset_bound_keeps_full_width_inputs() {
+        let (module, f) = parse_test_module(
+            r#"
+target = "evm-ethereum-osaka"
+func public %f(v0.i256) -> i1 {
+block0:
+    v1.i256 = sub v0 4.i256;
+    v2.i1 = slt v1 160.i256;
+    return v2;
+}
+"#,
+        );
+        module.func_store.modify(f, |func| {
+            ScalarCanonicalize::new().run(func);
+        });
+        assert!(dump_func(&module, f).contains(" = slt "));
     }
 
     #[test]

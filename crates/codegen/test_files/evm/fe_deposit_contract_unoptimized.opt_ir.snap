@@ -662,31 +662,31 @@ func private %contract_runtime_root_DepositContract() {
     block911:
         v1456.i256 = add v1323 1.i256;
         evm_sstore 32.i256 v1456;
-        v1618.i256 = and v1456 1.i256;
+        v1617.i256 = and v1456 1.i256;
+        v1619.i1 = eq v1617 1.i256;
+        br v1619 block913 block914;
+
+    block957:
+        v1618.i256 = and v1474 1.i256;
         v1620.i1 = eq v1618 1.i256;
         br v1620 block913 block914;
 
-    block957:
-        v1619.i256 = and v1474 1.i256;
-        v1621.i1 = eq v1619 1.i256;
-        br v1621 block913 block914;
-
     block913:
-        v1623.i256 = phi (v1304 block911) (v1473 block957);
-        v1622.i256 = phi (0.i256 block911) (v1475 block957);
-        evm_sstore v1622 v1623;
+        v1622.i256 = phi (v1304 block911) (v1473 block957);
+        v1621.i256 = phi (0.i256 block911) (v1475 block957);
+        evm_sstore v1621 v1622;
         evm_return 0.i256 0.i256;
 
     block914:
-        v1617.i256 = phi (v1304 block911) (v1473 block957);
-        v1616.i256 = phi (v1456 block911) (v1474 block957);
-        v1615.i256 = phi (0.i256 block911) (v1475 block957);
-        v1464.i256 = evm_sload v1615;
+        v1616.i256 = phi (v1304 block911) (v1473 block957);
+        v1615.i256 = phi (v1456 block911) (v1474 block957);
+        v1614.i256 = phi (0.i256 block911) (v1475 block957);
+        v1464.i256 = evm_sload v1614;
         v1465.*i8 = evm_malloc 64.i256;
         v1466.i256 = ptr_to_int v1465 i256;
         mstore v1466 v1464 i256;
         v1467.i256 = add v1466 32.i256;
-        mstore v1467 v1617 i256;
+        mstore v1467 v1616 i256;
         v1468.i256 = evm_gas;
         v1469.i256 = evm_static_call v1468 2.i256 v1466 64.i256 v1466 32.i256;
         v1470.i1 = is_zero v1469;
@@ -723,8 +723,8 @@ func private %contract_runtime_root_DepositContract() {
 
     block921:
         v1473.i256 = mload v1466 i256;
-        v1474.i256 = shr 1.i256 v1616;
-        v1475.i256 = add v1615 1.i256;
+        v1474.i256 = shr 1.i256 v1615;
+        v1475.i256 = add v1614 1.i256;
         v1476.i1 = lt v1475 32.i256;
         br v1476 block957 block915;
 

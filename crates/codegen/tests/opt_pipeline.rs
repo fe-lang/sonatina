@@ -2751,3 +2751,45 @@ func public %sized_again(v0.*@vec, v1.i64) {
         assert!(sized.contains("call %with_capacity"), "{sized}");
     }
 }
+
+#[test]
+fn repeated_length_checks_keep_the_strongest_bound() {
+    for op in ["evm_calldata_size", "evm_code_size"] {
+        let source = format!(
+            r#"
+target = "evm-ethereum-osaka"
+func public %f() -> i256 {{
+    block0:
+        v0.i256 = {op};
+        v1.i64 = trunc v0 i64;
+        v2.i256 = zext v1 i256;
+        v3.i256 = sub v2 4.i256;
+        v4.i1 = slt v3 160.i256;
+        br v4 block4 block1;
+    block1:
+        v5.i256 = {op};
+        v6.i64 = trunc v5 i64;
+        v7.i256 = zext v6 i256;
+        v8.i1 = gt 36.i256 v7;
+        br v8 block4 block2;
+    block2:
+        v9.i256 = {op};
+        v10.i64 = trunc v9 i64;
+        v11.i256 = zext v10 i256;
+        v12.i1 = gt v7 v11;
+        br v12 block4 block3;
+    block3:
+        return v7;
+    block4:
+        evm_revert 0.i256 0.i256;
+}}
+"#
+        );
+        let mut module = parse_module(&source).unwrap().module;
+        Pipeline::speed().run(&mut module);
+        verify_module_or_panic(&module, &VerifierConfig::for_level(VerificationLevel::Full));
+        let out = ModuleWriter::new(&module).dump_string();
+        assert_eq!(out.matches("br ").count(), 1, "{out}");
+        assert!(out.contains("164.i256"), "{out}");
+    }
+}
