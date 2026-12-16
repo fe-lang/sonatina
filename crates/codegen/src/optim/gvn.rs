@@ -623,7 +623,13 @@ impl GvnSolver {
 
         // If insn has a side effect, create new class if the value still belongs to
         // `INITIAL_CLASS`. A phi has none: its class follows its inputs.
-        if func.dfg.effect_summary(insn).has_effect() && object_read.is_none() {
+        // Frame-invariant observations have stable values for the same
+        // operands. Number them together so their consumers can simplify,
+        // but leave the reads themselves in place for cheap rematerialization.
+        if func.dfg.effect_summary(insn).has_effect()
+            && object_read.is_none()
+            && !func.dfg.inst(insn).is_frame_invariant_read()
+        {
             if self.value_class(inst_result) == INITIAL_CLASS {
                 let class = self.make_class(gvn_insn, None);
                 let move_result = self.assign_class(inst_result, class);
@@ -3147,6 +3153,71 @@ mod tests {
         module.func_store.view(func_ref, |func| {
             FuncWriter::new(func_ref, func).dump_string()
         })
+    }
+
+    #[test]
+    fn frame_reads_have_stable_values_but_can_be_materialized_twice() {
+        let optimize = |a, b, op| {
+            run_gvn(&format!(
+                r#"
+target = "evm-ethereum-osaka"
+func public %f() -> i256 {{
+block0:
+    v0.i256 = evm_{a};
+    jump block1;
+block1:
+    v1.i256 = evm_{b};
+    v2.i256 = {op} v0 v1;
+    return v2;
+}}
+"#
+            ))
+        };
+        for read in [
+            "address",
+            "origin",
+            "caller",
+            "call_value",
+            "calldata_size",
+            "code_size",
+            "gas_price",
+            "block_hash 1.i256",
+            "coin_base",
+            "timestamp",
+            "number",
+            "prev_randao",
+            "gas_limit",
+            "chain_id",
+            "base_fee",
+            "blob_hash 0.i256",
+            "blob_base_fee",
+        ] {
+            let out = optimize(read, read, "xor");
+            assert!(out.contains("return 0.i256;"), "{read}: {out}");
+        }
+        // Both reads are cheaper than one read followed by DUP1.
+        let out = optimize("calldata_size", "calldata_size", "add");
+        assert_eq!(out.matches("evm_calldata_size").count(), 2, "{out}");
+        for read in [
+            "gas",
+            "return_data_size",
+            "msize",
+            "balance 1.i256",
+            "ext_code_hash 1.i256",
+            "ext_code_size 1.i256",
+            "self_balance",
+        ] {
+            let out = optimize(read, read, "xor");
+            assert!(out.contains(" = xor "), "{read}: {out}");
+        }
+        for (a, b) in [
+            ("block_hash 1.i256", "block_hash 2.i256"),
+            ("blob_hash 0.i256", "blob_hash 1.i256"),
+            ("caller", "address"),
+        ] {
+            let out = optimize(a, b, "xor");
+            assert!(out.contains(" = xor "), "{out}");
+        }
     }
 
     /// The prune collapses the `br_table` to a `jump` and deletes the phi of

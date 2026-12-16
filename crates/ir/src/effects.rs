@@ -379,6 +379,13 @@ pub trait EffectSink {
 ///
 /// [`Inst`]: crate::Inst
 pub trait RecordEffects {
+    /// Whether this read returns the same value for equal operands throughout
+    /// the current invocation. It still observes the environment, so it cannot
+    /// be evaluated at compile time or treated as independent of the frame.
+    fn is_frame_invariant_read(&self) -> bool {
+        false
+    }
+
     fn record_effects(&self, dfg: &DataFlowGraph, inst_id: InstId, sink: &mut dyn EffectSink);
 }
 
@@ -731,10 +738,27 @@ record_effects! {
         sink.read_whole(MEMORY);
         sink.add_other(OtherEffects::OBSERVE);
     };
-    EvmAddress, EvmBalance, EvmOrigin, EvmCaller, EvmCallValue, EvmCalldataSize, EvmCodeSize,
-    EvmGasPrice, EvmExtCodeSize, EvmReturnDataSize, EvmExtCodeHash, EvmBlockHash, EvmCoinBase,
-    EvmTimestamp, EvmNumber, EvmPrevRandao, EvmGasLimit, EvmChainId, EvmSelfBalance, EvmBaseFee,
-    EvmBlobHash, EvmBlobBaseFee, EvmGas => |_, _, _, sink| sink.add_other(OtherEffects::OBSERVE);
+    EvmBalance, EvmExtCodeSize, EvmReturnDataSize, EvmExtCodeHash, EvmSelfBalance,
+    EvmGas => |_, _, _, sink| sink.add_other(OtherEffects::OBSERVE);
+}
+
+// Frame, transaction and block inputs survive calls out and back into this
+// frame. Account state, return data, memory size and gas can change.
+macro_rules! frame_invariant_reads {
+    ($($ty:ty),+ $(,)?) => {$(
+        impl RecordEffects for $ty {
+            fn is_frame_invariant_read(&self) -> bool { true }
+
+            fn record_effects(&self, _: &DataFlowGraph, _: InstId, sink: &mut dyn EffectSink) {
+                sink.add_other(OtherEffects::OBSERVE);
+            }
+        }
+    )+};
+}
+frame_invariant_reads! {
+    EvmAddress, EvmOrigin, EvmCaller, EvmCallValue, EvmCalldataSize, EvmCodeSize,
+    EvmGasPrice, EvmBlockHash, EvmCoinBase, EvmTimestamp, EvmNumber, EvmPrevRandao,
+    EvmGasLimit, EvmChainId, EvmBaseFee, EvmBlobHash, EvmBlobBaseFee,
 }
 
 fn record_external_call_effects(
