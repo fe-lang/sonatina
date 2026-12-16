@@ -3,13 +3,14 @@
 //! Work after relative-table compression. Each switch has a straight-line
 //! prefix and a ladder of independently reachable, stack-neutral steps.
 //! Keep the cache below the operands produced inside the region. Deeper
-//! inputs may be read with DUP but never consumed or exchanged.
+//! inputs can be duplicated. A final-use SWAP1 in the prefix can also
+//! read the next input by DUP if we defer its POP until region exit.
 use rustc_hash::{FxHashMap, FxHashSet};
 use sonatina_ir::{BlockId, module::FuncRef};
 
 use super::{
     EvmBackend, EvmPreparedSection, OpCode, RunsTarget,
-    emit::dup_op,
+    emit::{dup_op, prune_redundant_opcode_sequences_post_jump_tables},
     late_block_merge::{
         create_inst, is_non_fallthrough_terminal, opcode_stack_summary, replace_block_insts,
     },
@@ -24,6 +25,8 @@ use crate::{
 
 // Bound both the extra stack depth and the number of candidate sets.
 const LIMIT: usize = 4;
+// Inputs copied instead of consumed also occupy stack slots until exit.
+const MAX_DEFERRED: usize = 4;
 
 type Code = VCode<OpCode>;
 type Site = (BlockId, VCodeInst);
@@ -31,7 +34,8 @@ type Site = (BlockId, VCodeInst);
 // Use the runtime-focused end of RunsTarget's finite range when the
 // caller did not specify a price. Each retained value costs five gas
 // per region entry, so it must remove more than 250 bytes at this price.
-// Explicit policies (including MaxRuntime) always take precedence.
+// Explicit policies take precedence. The existing speed recovery retry
+// clears its policy, so this price also applies to that retry.
 const SPEED_PRICE: RunsTarget = RunsTarget::Finite(10_000);
 
 pub(super) fn run(
@@ -93,6 +97,10 @@ fn has_headroom(
         .map(|&f| module.ctx.func_sig(f, |s| s.ret_tys().len()))
         .max()
         .unwrap_or(0);
+    fits_stack(funcs, results)
+}
+
+fn fits_stack(funcs: &[(FuncRef, LoweredFunction<OpCode>)], results: usize) -> bool {
     let mut growth = 0;
     let mut peak = 0;
     for (_, f) in funcs {
@@ -118,7 +126,7 @@ fn has_headroom(
             growth += height.max(0) as usize;
         }
     }
-    growth + peak + LIMIT <= 1024
+    growth + peak + LIMIT + MAX_DEFERRED <= 1024
 }
 
 fn candidate(code: &Code) -> bool {
@@ -199,7 +207,7 @@ impl<'a> Scan<'a> {
 
     // Walk one complete switch, from its input setup through consumption
     // of its result. All targets must be in layout order, with no side entry.
-    fn switch(&self, start: usize, table: usize) -> Option<usize> {
+    fn switch(&self, start: usize, table: usize, mut deferred: usize) -> Option<(usize, usize)> {
         let push = self.sites[table].1;
         let JumpTableFixup::Rel8 { pc_inst, labels } = relative(self.code, push)? else {
             return None;
@@ -241,16 +249,44 @@ impl<'a> Scan<'a> {
                 op if is_non_fallthrough_terminal(op) => return None,
                 _ => {}
             }
-            let summary = opcode_stack_summary(op);
-            if !is_dup(op) && summary.min_before > height {
+            // Only the straight-line prefix executes for every selector.
+            // A bypassable step must never consume an incoming word.
+            let local = if idx < table {
+                local_op(op, height)
+            } else {
+                op
+            };
+            let summary = opcode_stack_summary(local);
+            // Stop before the first switch that would leave no room for
+            // even one cached value. The next region has no deferred inputs.
+            if summary.min_before > height
+                && (!is_dup(local) || usize::from(summary.min_before) + deferred >= 16)
+            {
                 return None;
+            }
+            if matches!(op, OpCode::SWAP1) && is_dup(local) {
+                deferred += 1;
+                if deferred > MAX_DEFERRED {
+                    return None;
+                }
             }
             height = height.checked_add_signed(summary.delta)?;
             if next == labels.len() && height == 0 {
-                return Some(idx + 1);
+                return Some((idx + 1, deferred));
             }
         }
         None
+    }
+}
+
+// With one local word, SWAP1 changes [value, input, rest] into
+// [input, value, rest]. DUP2 gives the same two locals and leaves a
+// dead copy of input below the cache. Skip it on subsequent outer DUPs.
+fn local_op(op: OpCode, height: u16) -> OpCode {
+    if height == 1 && matches!(op, OpCode::SWAP1) {
+        OpCode::DUP2
+    } else {
+        op
     }
 }
 
@@ -263,6 +299,7 @@ struct Plan {
     end: usize,
     literals: Vec<VCodeInst>,
     replacements: Vec<(VCodeInst, OpCode)>,
+    prefixes: Vec<BlockId>,
 }
 
 // Each PC-to-destination span has fixed widths: Scan rejects all symbol
@@ -314,8 +351,10 @@ fn plan(code: &Code, sites: &[Site], start: usize, end: usize, runs: RunsTarget)
     let mut uses = FxHashMap::default();
     let mut height = 0u16;
     let mut room = LIMIT;
-    for &(_, i) in &sites[start..end] {
-        let op = code.insts[i];
+    let mut prefixes = Vec::new();
+    let mut outer_dups = Vec::new();
+    for &(block, i) in &sites[start..end] {
+        let op = local_op(code.insts[i], height);
         if matches!(op, OpCode::PUSH1) {
             let value = code.inst_imm_bytes.get(i)?.1[0];
             let (count, _) = uses.entry(value).or_insert((0usize, i));
@@ -324,12 +363,18 @@ fn plan(code: &Code, sites: &[Site], start: usize, end: usize, runs: RunsTarget)
         if is_dup(op) {
             let depth = (op as u8 - OpCode::DUP1 as u8) as usize;
             if depth >= height as usize {
-                room = room.min(15 - depth);
+                let adjusted = depth + prefixes.len();
+                room = room.min(15usize.checked_sub(adjusted)?);
+                outer_dups.push((i, adjusted));
+                if matches!(code.insts[i], OpCode::SWAP1) {
+                    prefixes.push(block);
+                }
             }
         }
         height = height.checked_add_signed(opcode_stack_summary(op).delta)?;
         room = room.min(16usize.saturating_sub(height as usize));
     }
+    let deferred = prefixes.len() as i64;
     let mut choices: Vec<_> = uses.into_iter().collect();
     choices.sort_unstable_by_key(|&(value, (count, _))| (std::cmp::Reverse(count), value));
     // For each prefix of the most frequent constants, price the table
@@ -354,7 +399,9 @@ fn plan(code: &Code, sites: &[Site], start: usize, end: usize, runs: RunsTarget)
             table = Some(inst);
             bytes += saving;
         }
-        let gas = 5 * (n as i64 + i64::from(table.is_some()));
+        // Charge the POPs even if a subsequent SWAP peephole recovers gas.
+        bytes -= deferred;
+        let gas = 5 * (n as i64 + i64::from(table.is_some())) + 2 * deferred;
         if runs.pays(best_gas - gas, best_bytes - bytes) {
             best = (n, table);
             (best_gas, best_bytes) = (gas, bytes);
@@ -371,9 +418,12 @@ fn plan(code: &Code, sites: &[Site], start: usize, end: usize, runs: RunsTarget)
         return None;
     }
     debug_assert_eq!(height, 0);
-    let mut replacements = Vec::new();
+    let mut replacements: Vec<_> = outer_dups
+        .into_iter()
+        .map(|(i, depth)| (i, dup_op((depth + literals.len()) as u8)))
+        .collect();
     for &(_, i) in &sites[start..end] {
-        let op = code.insts[i];
+        let op = local_op(code.insts[i], height);
         if matches!(op, OpCode::PUSH1) {
             let value = code.inst_imm_bytes.get(i)?.1[0];
             if let Some(depth) = cached.iter().position(|&v| v == value) {
@@ -381,11 +431,6 @@ fn plan(code: &Code, sites: &[Site], start: usize, end: usize, runs: RunsTarget)
             }
         } else if table.is_some() && relative(code, i).is_some() {
             replacements.push((i, dup_op((height as usize + table_depth) as u8)));
-        } else if is_dup(op) && op as u8 - OpCode::DUP1 as u8 >= height as u8 {
-            replacements.push((
-                i,
-                dup_op(op as u8 - OpCode::DUP1 as u8 + literals.len() as u8),
-            ));
         }
         height = height.checked_add_signed(opcode_stack_summary(op).delta)?;
     }
@@ -394,34 +439,35 @@ fn plan(code: &Code, sites: &[Site], start: usize, end: usize, runs: RunsTarget)
         end,
         literals,
         replacements,
+        prefixes,
     })
 }
 
 fn retain_literals(code: &mut Code, order: &[BlockId], runs: RunsTarget) {
     let scan = Scan::new(code, order);
     let mut plans = Vec::new();
-    let mut region: Option<(usize, usize)> = None;
+    let mut region: Option<(usize, usize, usize)> = None;
     for (table, &(_, inst)) in scan.sites.iter().enumerate() {
         if relative(code, inst).is_none() {
             continue;
         }
-        if let Some((_, end)) = &mut region
-            && let Some(next) = scan.switch(*end, table)
+        if let Some((start, end, deferred)) = region
+            && let Some((next, count)) = scan.switch(end, table, deferred)
         {
-            *end = next;
+            region = Some((start, next, count));
             continue;
         }
-        if let Some((start, end)) = region.take()
+        if let Some((start, end, _)) = region.take()
             && let Some(p) = plan(code, &scan.sites, start, end, runs)
         {
             plans.push(p);
         }
         let start = scan.start(table);
-        if let Some(end) = scan.switch(start, table) {
-            region = Some((start, end));
+        if let Some((end, count)) = scan.switch(start, table, 0) {
+            region = Some((start, end, count));
         }
     }
-    if let Some((start, end)) = region
+    if let Some((start, end, _)) = region
         && let Some(p) = plan(code, &scan.sites, start, end, runs)
     {
         plans.push(p);
@@ -431,6 +477,7 @@ fn retain_literals(code: &mut Code, order: &[BlockId], runs: RunsTarget) {
     }
     let sites = scan.sites;
     let mut edits = FxHashMap::<_, Vec<_>>::default();
+    let mut cleanup = Vec::new();
     for p in plans {
         let (block, first) = sites[p.start];
         // Move one copy of each immediate into the prologue, including
@@ -450,12 +497,13 @@ fn retain_literals(code: &mut Code, order: &[BlockId], runs: RunsTarget) {
             code.fixups.remove(i);
         }
         let (block, last) = sites[p.end - 1];
-        for _ in p.literals {
+        for _ in 0..p.literals.len() + p.prefixes.len() {
             edits
                 .entry((block, last, false))
                 .or_default()
                 .push(create_inst(code, OpCode::POP));
         }
+        cleanup.extend(p.prefixes);
     }
     for &block in order {
         let mut new = Vec::new();
@@ -472,7 +520,14 @@ fn retain_literals(code: &mut Code, order: &[BlockId], runs: RunsTarget) {
             replace_block_insts(code, block, &new);
         }
     }
+    // DUP makes selector extraction a pure expression. Reuse the existing
+    // SWAP1 hoist only before dispatch, never inside a shared PC-to-lane span.
+    if !cleanup.is_empty() {
+        cleanup.dedup();
+        prune_redundant_opcode_sequences_post_jump_tables(code, &cleanup);
+    }
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,20 +538,50 @@ mod tests {
     // Two switches add seven per remaining step to memory[0]. The digit
     // lives below the accumulator across every possible jump.
     fn fixture() -> (Code, Vec<BlockId>) {
+        switches(0)
+    }
+
+    fn switches(consumed: usize) -> (Code, Vec<BlockId>) {
         use OpCode::*;
+        let consume = consumed > 0;
         let mut v = Code::default();
         let mut b = BlockId(0);
         let mut order = vec![b];
-        for op in [PUSH0, CALLDATALOAD, JUMPDEST] {
+        let push_byte = |v: &mut Code, b, byte| {
+            let i = v.add_inst_to_block(PUSH1, None, b);
+            v.inst_imm_bytes.insert((i, smallvec![byte]));
+        };
+        if consume {
+            push_byte(&mut v, b, 42); // sentinel below two independent selectors
+        }
+        for op in [PUSH0, CALLDATALOAD] {
             v.add_inst_to_block(op, None, b);
         }
-        for _ in 0..2 {
+        if consume {
+            v.add_inst_to_block(DUP1, None, b);
+            push_byte(&mut v, b, 4);
+            v.add_inst_to_block(SHR, None, b);
+            v.add_inst_to_block(SWAP1, None, b);
+            push_byte(&mut v, b, 15);
+            v.add_inst_to_block(AND, None, b);
+            for _ in 2..consumed {
+                v.add_inst_to_block(DUP1, None, b);
+            }
+        }
+        v.add_inst_to_block(JUMPDEST, None, b);
+        for index in 0..(1 + consumed.max(1)) {
+            let last_use = consume && index > 0;
             for op in [PUSH0, MLOAD] {
                 v.add_inst_to_block(op, None, b);
             }
+            if last_use {
+                v.add_inst_to_block(SWAP1, None, b);
+                push_byte(&mut v, b, 255);
+                v.add_inst_to_block(AND, None, b);
+            }
             let push = v.add_inst_to_block(PUSH32, None, b);
             v.inst_imm_bytes.insert((push, smallvec![0;32]));
-            v.add_inst_to_block(DUP3, None, b);
+            v.add_inst_to_block(if last_use { SWAP1 } else { DUP3 }, None, b);
             v.add_inst_to_block(BYTE, None, b);
             let pc_inst = v.add_inst_to_block(PC, None, b);
             v.add_inst_to_block(ADD, None, b);
@@ -518,6 +603,11 @@ mod tests {
                 VCodeFixup::JumpTable(JumpTableFixup::Rel8 { pc_inst, labels }),
             ));
             for op in [PUSH0, MSTORE] {
+                v.add_inst_to_block(op, None, b);
+            }
+        }
+        if consume {
+            for op in [PUSH0, MLOAD, ADD, PUSH0, MSTORE] {
                 v.add_inst_to_block(op, None, b);
             }
         }
@@ -618,6 +708,80 @@ mod tests {
         }
     }
     #[test]
+    fn consumes_two_selectors_and_restores_the_stack() {
+        let (v, order) = switches(2);
+        let original = assemble(v, order);
+        let (mut v, order) = switches(2);
+        retain_literals(&mut v, &order, RunsTarget::Finite(200));
+        assert_eq!(v.fixups.values().count(), 1);
+        // The new DUP lets the peephole hoist the table over both masks.
+        assert_eq!(
+            order
+                .iter()
+                .flat_map(|&b| v.block_insns(b))
+                .filter(|&i| matches!(v.insts[i], OpCode::SWAP1))
+                .count(),
+            1
+        );
+        let compact = assemble(v, order);
+        assert!(compact.len() < original.len());
+        for pair in 0..=255 {
+            assert_eq!(execute(&compact, pair), execute(&original, pair));
+        }
+    }
+
+    #[test]
+    fn outer_read_after_a_deferred_selector_respects_dup16() {
+        for (read, tables) in [(OpCode::DUP14, 1), (OpCode::DUP15, 2)] {
+            let (mut v, order) = switches(2);
+            // Replace the third accumulator load's address with an outer
+            // read. One selector has been deferred by the second dispatch.
+            let load = v.block_insns(order[32]).nth(3).unwrap();
+            assert!(matches!(v.insts[load], OpCode::PUSH0));
+            v.insts[load] = read;
+            retain_literals(&mut v, &order, RunsTarget::Finite(200));
+            assert_eq!(v.fixups.values().count(), tables);
+            assert!(matches!(v.insts[load], OpCode::DUP16));
+        }
+    }
+
+    #[test]
+    fn splits_before_an_excess_deferred_input() {
+        let (v, order) = switches(5);
+        let original = assemble(v, order);
+        let (mut v, order) = switches(5);
+        retain_literals(&mut v, &order, RunsTarget::Finite(200));
+        // Five dispatches share a table, and the sixth uses its own.
+        assert_eq!(v.fixups.values().count(), 2);
+        let compact = assemble(v, order);
+        for pair in [0, 0x03, 0x37, 0xf0, 0xff] {
+            assert_eq!(execute(&compact, pair), execute(&original, pair));
+        }
+    }
+
+    #[test]
+    fn reserves_stack_for_both_constants_and_deferred_inputs() {
+        let fits = |words| {
+            let mut vcode = Code::default();
+            let block = BlockId(0);
+            for _ in 0..words {
+                vcode.add_inst_to_block(OpCode::PUSH0, None, block);
+            }
+            for _ in 0..words {
+                vcode.add_inst_to_block(OpCode::POP, None, block);
+            }
+            let f = LoweredFunction {
+                vcode,
+                block_order: vec![block],
+            };
+            fits_stack(&[(FuncRef::from_u32(0), f)], 0)
+        };
+        let available = 1024 - LIMIT - MAX_DEFERRED;
+        assert!(fits(available));
+        assert!(!fits(available + 1));
+    }
+
+    #[test]
     fn speed_price_requires_substantial_savings() {
         let (mut v, order) = fixture();
         let before = v.insts.len();
@@ -644,7 +808,7 @@ mod tests {
 
     #[test]
     fn rejects_external_entry_and_nonlocal_exits() {
-        for case in 0..5 {
+        for case in 0..6 {
             let (mut v, order) = fixture();
             let first = order[2];
             let dest = v.block_insns(first).next().unwrap();
@@ -662,6 +826,11 @@ mod tests {
                 2 => v.insts[op] = OpCode::JUMP,
                 3 => v.insts[op] = OpCode::MLOAD,
                 4 => v.insts[op] = OpCode::SWAP2,
+                5 => {
+                    let push = v.block_insns(first).nth(1).unwrap();
+                    v.insts[push] = OpCode::SWAP1;
+                    v.inst_imm_bytes.remove(push);
+                }
                 _ => unreachable!(),
             }
             let scan = Scan::new(&v, &order);
@@ -670,7 +839,7 @@ mod tests {
                 .iter()
                 .position(|&(_, i)| relative(&v, i).is_some())
                 .unwrap();
-            assert_eq!(scan.switch(scan.start(pos), pos), None);
+            assert_eq!(scan.switch(scan.start(pos), pos, 0), None);
         }
     }
 
@@ -754,11 +923,12 @@ block0:
             }
         }
         src.push_str("    mstore 224.i256 v0 i256;\n    evm_return 160.i256 96.i256;\n}\nobject @Contract { section runtime { entry %entry; } }\n");
-        let compile = |runs| {
+        let compile = |runs: Option<RunsTarget>| {
             let parsed = sonatina_parser::parse_module(&src).unwrap();
-            let backend = osaka_backend()
-                .with_late_cleanup_profile(LateCleanupProfile::Speed)
-                .with_cost_policy(EvmCostPolicy::for_target(runs));
+            let mut backend = osaka_backend().with_late_cleanup_profile(LateCleanupProfile::Speed);
+            if let Some(target) = runs {
+                backend = backend.with_cost_policy(EvmCostPolicy::for_target(target));
+            }
             let art = crate::object::compile_object(
                 &parsed.module,
                 &backend,
@@ -774,11 +944,27 @@ block0:
                 .bytes
                 .clone()
         };
-        let full = compile(RunsTarget::MaxRuntime);
-        // A single ladder alone cannot save enough to meet this budget.
-        let limit = full.len() - 100;
-        let compact = compile(RunsTarget::Finite(200));
-        assert!(compact.len() <= limit);
+        let full = compile(Some(RunsTarget::MaxRuntime));
+        // Small ladders cannot justify setup at the default speed price.
+        assert_eq!(compile(None), full);
+        let compact = compile(Some(RunsTarget::Finite(200)));
+        let tables = |bytes: &[u8]| {
+            let mut pc = 0;
+            let mut count = 0;
+            while pc < bytes.len() {
+                let op = bytes[pc];
+                count += usize::from(op == OpCode::PUSH32 as u8);
+                pc += 1 + if (0x60..=0x7f).contains(&op) {
+                    usize::from(op - 0x5f)
+                } else {
+                    0
+                };
+            }
+            count
+        };
+        assert_eq!(tables(&full), 2);
+        assert_eq!(tables(&compact), 1);
+        assert!(compact.len() + 100 <= full.len());
         // Both dispatches still use PC + ADD + JUMP.
         assert_eq!(
             compact
