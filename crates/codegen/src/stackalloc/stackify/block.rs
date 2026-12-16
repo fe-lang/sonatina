@@ -319,6 +319,10 @@ impl<'d, 'a, 'ctx, O: StackifyObserver> BlockPlanner<'d, 'a, 'ctx, O> {
         table: Vec<(ValueId, BlockId)>,
         default: BlockId,
     ) {
+        let consume_last_use = self
+            .state
+            .uses
+            .last_uses_in(self.driver.ctx(), &[scrutinee]);
         if dense_jump_table_for_mode(
             self.driver.ctx().func,
             inst,
@@ -328,10 +332,6 @@ impl<'d, 'a, 'ctx, O: StackifyObserver> BlockPlanner<'d, 'a, 'ctx, O> {
         {
             self.driver.mark_jump_table(inst);
             let after_cleanup_len = self.driver.pre_actions_len(inst);
-            let consume_last_use = self
-                .state
-                .uses
-                .last_uses_in(self.driver.ctx(), &[scrutinee]);
             self.rescue_reachability(inst, &[scrutinee]);
             self.driver.with_planner(
                 &mut self.state.stack,
@@ -380,11 +380,18 @@ impl<'d, 'a, 'ctx, O: StackifyObserver> BlockPlanner<'d, 'a, 'ctx, O> {
                     &mut self.state.free_slots,
                     PlannerActionSink::BrTableCase { inst, case_idx },
                     |planner| {
-                        let consume_last_use = BitSet::<ValueId>::default();
+                        // Only the final comparison can consume the selector.
+                        // Earlier misses still need it for the next comparison.
+                        let keep = BitSet::default();
+                        let last_use = if case_idx + 1 == table.len() {
+                            &consume_last_use
+                        } else {
+                            &keep
+                        };
                         let mut compare_args = smallvec::smallvec![scrutinee, case_val];
                         planner.prepare_operands_for_commutative_pair(
                             &mut compare_args,
-                            &consume_last_use,
+                            last_use,
                             &BitSet::default(),
                         );
                     },
