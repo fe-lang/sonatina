@@ -22,41 +22,17 @@ use crate::{
     module_analysis::CallGraphSchedule,
 };
 
-// At most three literals and one packed jump table.
+// Bound both the extra stack depth and the number of candidate sets.
 const LIMIT: usize = 4;
 
 type Code = VCode<OpCode>;
 type Site = (BlockId, VCodeInst);
 
-// The default speed preset should keep its gas cost. With no explicit runs
-// target, consider this trade only when the emitted code alone already
-// exceeds the runtime budget, before resorting to size-only lowering.
-fn budget(
-    backend: &EvmBackend,
-    funcs: &[(FuncRef, LoweredFunction<OpCode>)],
-) -> Option<RunsTarget> {
-    if let Some(policy) = backend.cost_policy() {
-        return (!policy.target_runs.is_max_runtime()).then_some(policy.target_runs);
-    }
-    let limit = backend.max_runtime_bytes()?;
-    let mut bytes = 0;
-    for (_, f) in funcs {
-        let code = &f.vcode;
-        for &block in &f.block_order {
-            for i in code.block_insns(block) {
-                bytes += 1 + match code.fixups.get(i) {
-                    Some((_, VCodeFixup::JumpTable(_))) => 32,
-                    Some(_) => 0,
-                    None => code.inst_imm_bytes.get(i).map_or(0, |(_, b)| b.len()),
-                };
-                if bytes > limit {
-                    return Some(RunsTarget::Finite(0));
-                }
-            }
-        }
-    }
-    None
-}
+// Use the runtime-focused end of RunsTarget's finite range when the
+// caller did not specify a price. Each retained value costs five gas
+// per region entry, so it must remove more than 250 bytes at this price.
+// Explicit policies (including MaxRuntime) always take precedence.
+const SPEED_PRICE: RunsTarget = RunsTarget::Finite(10_000);
 
 pub(super) fn run(
     backend: &EvmBackend,
@@ -67,9 +43,10 @@ pub(super) fn run(
     if !funcs.iter().any(|(_, f)| candidate(&f.vcode)) {
         return;
     }
-    let Some(runs) = budget(backend, funcs) else {
+    let runs = backend.cost_policy().map_or(SPEED_PRICE, |p| p.target_runs);
+    if runs.is_max_runtime() {
         return;
-    };
+    }
     // An outlined terminal tail cannot lead back into a switch. Ignore
     // only tails with no control transfers to other code.
     if units.iter().any(|u| {
@@ -293,12 +270,7 @@ struct Plan {
 // displacement of every lane *after* the planned PUSH-to-DUP rewrites.
 // An identical vector can use the first dispatch's ordinary Rel8 fixup.
 // The layout before a PC is irrelevant to these local differences.
-fn shared_table(
-    code: &Code,
-    sites: &[Site],
-    depths: &FxHashMap<u8, usize>,
-    runs: RunsTarget,
-) -> Option<VCodeInst> {
+fn shared_table(code: &Code, sites: &[Site], cached: &[u8]) -> Option<(VCodeInst, i64)> {
     let mut first = None;
     let mut offsets = Vec::new();
     let mut count = 0;
@@ -327,13 +299,13 @@ fn shared_table(
         }
         distance += 1;
         if let Some((_, bytes)) = code.inst_imm_bytes.get(inst)
-            && !(matches!(op, OpCode::PUSH1) && depths.contains_key(bytes.first()?))
+            && !(matches!(op, OpCode::PUSH1) && cached.contains(bytes.first()?))
         {
             distance += bytes.len();
         }
     }
     // Save 32 bytes per use, paying once for PUSH32 and POP.
-    first.filter(|_| runs.pays(-5, 34 - 32 * count))
+    Some((first?, 32 * count - 34))
 }
 
 fn plan(code: &Code, sites: &[Site], start: usize, end: usize, runs: RunsTarget) -> Option<Plan> {
@@ -360,22 +332,41 @@ fn plan(code: &Code, sites: &[Site], start: usize, end: usize, runs: RunsTarget)
     }
     let mut choices: Vec<_> = uses.into_iter().collect();
     choices.sort_unstable_by_key(|&(value, (count, _))| (std::cmp::Reverse(count), value));
-    let mut literals = Vec::new();
-    let mut depths = FxHashMap::default();
-    for (value, (count, inst)) in choices.into_iter().take(room.min(LIMIT - 1)) {
-        // One initial PUSH1 and a final POP per cached value.
-        if !runs.pays(-5, 3 - count as i64) {
-            break;
+    // For each prefix of the most frequent constants, price the table
+    // after that prefix changes the layout. A table can be worth more
+    // than a literal when there is only one spare stack slot.
+    let mut cached = Vec::new();
+    let mut saved = 0i64;
+    let mut best = (0, None);
+    let (mut best_gas, mut best_bytes) = (0, 0);
+    for n in 0..=room.min(choices.len()) {
+        if n > 0 {
+            let (value, (count, _)) = choices[n - 1];
+            cached.push(value);
+            saved += count as i64 - 3; // one PUSH1 and one POP
         }
-        depths.insert(value, literals.len());
-        literals.push(inst);
+        let mut bytes = saved;
+        let mut table = None;
+        if n < room
+            && let Some((inst, saving)) = shared_table(code, &sites[start..end], &cached)
+            && runs.pays(-5, -saving)
+        {
+            table = Some(inst);
+            bytes += saving;
+        }
+        let gas = 5 * (n as i64 + i64::from(table.is_some()));
+        if runs.pays(best_gas - gas, best_bytes - bytes) {
+            best = (n, table);
+            (best_gas, best_bytes) = (gas, bytes);
+        }
     }
-    let table_depth = literals.len();
-    if room > table_depth
-        && let Some(table) = shared_table(code, &sites[start..end], &depths, runs)
-    {
-        literals.push(table);
-    }
+    let (table_depth, table) = best;
+    cached.truncate(table_depth);
+    let literals: Vec<_> = choices[..table_depth]
+        .iter()
+        .map(|&(_, (_, inst))| inst)
+        .chain(table)
+        .collect();
     if literals.is_empty() {
         return None;
     }
@@ -384,10 +375,11 @@ fn plan(code: &Code, sites: &[Site], start: usize, end: usize, runs: RunsTarget)
     for &(_, i) in &sites[start..end] {
         let op = code.insts[i];
         if matches!(op, OpCode::PUSH1) {
-            if let Some(&depth) = depths.get(&code.inst_imm_bytes.get(i)?.1[0]) {
+            let value = code.inst_imm_bytes.get(i)?.1[0];
+            if let Some(depth) = cached.iter().position(|&v| v == value) {
                 replacements.push((i, dup_op((height as usize + depth) as u8)));
             }
-        } else if table_depth < literals.len() && relative(code, i).is_some() {
+        } else if table.is_some() && relative(code, i).is_some() {
             replacements.push((i, dup_op((height as usize + table_depth) as u8)));
         } else if is_dup(op) && op as u8 - OpCode::DUP1 as u8 >= height as u8 {
             replacements.push((
@@ -626,20 +618,13 @@ mod tests {
         }
     }
     #[test]
-    fn budgets_are_explicit_and_speed_wins_when_code_fits() {
-        use crate::isa::evm::{EvmCostPolicy, test_util::osaka_backend};
-        let (vcode, block_order) = fixture();
-        let f = [(FuncRef::from_u32(0), LoweredFunction { vcode, block_order })];
-        let fits = osaka_backend().with_max_runtime_bytes(Some(24576));
-        assert_eq!(budget(&fits, &f), None);
-        let tight = osaka_backend().with_max_runtime_bytes(Some(100));
-        assert_eq!(budget(&tight, &f), Some(RunsTarget::Finite(0)));
-        let priced = osaka_backend().with_cost_policy(EvmCostPolicy::for_runs(200));
-        assert_eq!(budget(&priced, &f), Some(RunsTarget::Finite(200)));
-        let max = osaka_backend()
-            .with_cost_policy(EvmCostPolicy::for_target(RunsTarget::MaxRuntime))
-            .with_max_runtime_bytes(Some(100));
-        assert_eq!(budget(&max, &f), None);
+    fn speed_price_requires_substantial_savings() {
+        let (mut v, order) = fixture();
+        let before = v.insts.len();
+        retain_literals(&mut v, &order, SPEED_PRICE);
+        assert_eq!(v.insts.len(), before);
+        assert!(!SPEED_PRICE.pays(-5, -250));
+        assert!(SPEED_PRICE.pays(-5, -251));
     }
 
     #[test]
@@ -704,13 +689,15 @@ mod tests {
         for i in dups {
             assert!(matches!(v.insts[i], OpCode::DUP16));
         }
-        assert_eq!(v.fixups.values().count(), 2);
+        // With one spare slot the table saves 30 bytes vs 27 for the literal.
+        assert_eq!(v.fixups.values().count(), 1);
     }
+
     // The two low nibbles independently select the starting steps of
     // two hash chains. Each fallthrough arm feeds a phi in the next step.
     #[test]
     fn repeated_switches_from_ir() {
-        use crate::isa::evm::{LateCleanupProfile, test_util::osaka_backend};
+        use crate::isa::evm::{EvmCostPolicy, LateCleanupProfile, test_util::osaka_backend};
         use std::fmt::Write;
         let mut src = String::from(
             r#"target = "evm-ethereum-osaka"
@@ -767,11 +754,11 @@ block0:
             }
         }
         src.push_str("    mstore 224.i256 v0 i256;\n    evm_return 160.i256 96.i256;\n}\nobject @Contract { section runtime { entry %entry; } }\n");
-        let compile = |limit| {
+        let compile = |runs| {
             let parsed = sonatina_parser::parse_module(&src).unwrap();
             let backend = osaka_backend()
                 .with_late_cleanup_profile(LateCleanupProfile::Speed)
-                .with_max_runtime_bytes(Some(limit));
+                .with_cost_policy(EvmCostPolicy::for_target(runs));
             let art = crate::object::compile_object(
                 &parsed.module,
                 &backend,
@@ -787,10 +774,10 @@ block0:
                 .bytes
                 .clone()
         };
-        let full = compile(24576);
+        let full = compile(RunsTarget::MaxRuntime);
         // A single ladder alone cannot save enough to meet this budget.
         let limit = full.len() - 100;
-        let compact = compile(limit);
+        let compact = compile(RunsTarget::Finite(200));
         assert!(compact.len() <= limit);
         // Both dispatches still use PC + ADD + JUMP.
         assert_eq!(
