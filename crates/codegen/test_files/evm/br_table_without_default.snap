@@ -6,25 +6,25 @@ input_file: test_files/evm/br_table_without_default.sntn
 evm.config: stack_reach=16 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false
 
 object: Contract
-  section runtime: 358 bytes
-  total: 358 bytes
+  section runtime: 337 bytes
+  total: 337 bytes
 
 functions:
   mem: global_dyn_base=0x20 arena_base=0x0 scratch_peak_words=1 stable_chain_peak_words=0
-  by_flag: ir_blocks=6 ir_insts=11 vcode_ops=38 fixups=4 imm_bytes=6
+  by_flag: ir_blocks=6 ir_insts=11 vcode_ops=35 fixups=4 imm_bytes=6
     mem: scratch_words=1 stable_words=0 stable_mode=None entry_abs_words=1 abs_words_end=1
-  by_three: ir_blocks=8 ir_insts=13 vcode_ops=65 fixups=8 imm_bytes=8
+  by_three: ir_blocks=8 ir_insts=13 vcode_ops=59 fixups=8 imm_bytes=8
     mem: scratch_words=1 stable_words=0 stable_mode=None entry_abs_words=1 abs_words_end=1
-  by_six: ir_blocks=14 ir_insts=22 vcode_ops=131 fixups=17 imm_bytes=20
+  by_six: ir_blocks=14 ir_insts=22 vcode_ops=125 fixups=17 imm_bytes=20
     mem: scratch_words=1 stable_words=0 stable_mode=None entry_abs_words=1 abs_words_end=1
   entry: ir_blocks=1 ir_insts=9 vcode_ops=33 fixups=6 imm_bytes=4
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=1 abs_words_end=0
 
 evm:
-  case inputs_3_0: calldata_len=64 success reason=Return gas_used=21670 gas_refunded=0 logs=0 output=call len=96 tx_gas=21268 runtime_gas=402
-  case inputs_10_4: calldata_len=64 success reason=Return gas_used=21903 gas_refunded=0 logs=0 output=call len=96 tx_gas=21280 runtime_gas=623
-  case inputs_2_5: calldata_len=64 success reason=Return gas_used=21924 gas_refunded=0 logs=0 output=call len=96 tx_gas=21280 runtime_gas=644
-  case inputs_7_9: calldata_len=64 success reason=Return gas_used=21815 gas_refunded=0 logs=0 output=call len=96 tx_gas=21280 runtime_gas=535
+  case inputs_3_0: calldata_len=64 success reason=Return gas_used=21665 gas_refunded=0 logs=0 output=call len=96 tx_gas=21268 runtime_gas=397
+  case inputs_10_4: calldata_len=64 success reason=Return gas_used=21878 gas_refunded=0 logs=0 output=call len=96 tx_gas=21280 runtime_gas=598
+  case inputs_2_5: calldata_len=64 success reason=Return gas_used=21899 gas_refunded=0 logs=0 output=call len=96 tx_gas=21280 runtime_gas=619
+  case inputs_7_9: calldata_len=64 success reason=Return gas_used=21810 gas_refunded=0 logs=0 output=call len=96 tx_gas=21280 runtime_gas=530
 
 
 --------------- DEBUG ---------------
@@ -57,7 +57,6 @@ by_flag:
     PUSH1 0x1 (1)  // v6.i256 = and v5 v4;
     AND
     PUSH1 0x1 (1)  // br_table v6 block5 (v4 block4);
-    DUP2
     EQ
     PUSH1 block4
     JUMPI
@@ -65,14 +64,12 @@ by_flag:
     JUMP
   block4:
     JUMPDEST
-    POP  // return 10.i256;
-    PUSH1 0xa (10)
+    PUSH1 0xa (10)  // return 10.i256;
     SWAP1
     JUMP
   block5:
     JUMPDEST
-    POP  // return 20.i256;
-    PUSH1 0x14 (20)
+    PUSH1 0x14 (20)  // return 20.i256;
     SWAP1
     JUMP
 
@@ -89,7 +86,6 @@ by_three:
     PUSH1 block1
     JUMPI
     PUSH1 0x1 (1)
-    DUP2
     EQ
     PUSH1 block2
     JUMPI
@@ -105,16 +101,14 @@ by_three:
     JUMP
   block2:
     JUMPDEST
-    POP  // evm_mstore v1 v4;
-    PUSH1 0x1 (1)
+    PUSH1 0x1 (1)  // evm_mstore v1 v4;
     PUSH0
     MSTORE
     PUSH1 block4  // jump block4;
     JUMP
   block3:
     JUMPDEST
-    POP  // evm_mstore v1 v5;
-    PUSH1 0x2 (2)
+    PUSH1 0x2 (2)  // evm_mstore v1 v5;
     PUSH0
     MSTORE
   block4:
@@ -127,7 +121,6 @@ by_three:
     PUSH1 block5
     JUMPI
     PUSH1 0x1 (1)
-    DUP2
     EQ
     PUSH1 block6
     JUMPI
@@ -141,14 +134,12 @@ by_three:
     JUMP
   block6:
     JUMPDEST
-    POP  // return 200.i256;
-    PUSH1 0xc8 (200)
+    PUSH1 0xc8 (200)  // return 200.i256;
     SWAP1
     JUMP
   block7:
     JUMPDEST
-    POP  // return 300.i256;
-    PUSH2 0x12c (300)
+    PUSH2 0x12c (300)  // return 300.i256;
     SWAP1
     JUMP
 
@@ -180,7 +171,6 @@ by_six:
     PUSH1 block4
     JUMPI
     PUSH1 0x4 (4)
-    DUP2
     EQ
     PUSH1 block5
     JUMPI
@@ -220,16 +210,14 @@ by_six:
     JUMP
   block5:
     JUMPDEST
-    POP  // evm_mstore v1 v7;
-    PUSH1 0x4 (4)
+    PUSH1 0x4 (4)  // evm_mstore v1 v7;
     PUSH0
     MSTORE
     PUSH1 block7  // jump block7;
     JUMP
   block6:
     JUMPDEST
-    POP  // evm_mstore v1 v8;
-    PUSH1 0x5 (5)
+    PUSH1 0x5 (5)  // evm_mstore v1 v8;
     PUSH0
     MSTORE
   block7:
@@ -257,7 +245,6 @@ by_six:
     PUSH1 block11
     JUMPI
     PUSH1 0x4 (4)
-    DUP2
     EQ
     PUSH1 block12
     JUMPI
@@ -289,14 +276,12 @@ by_six:
     JUMP
   block12:
     JUMPDEST
-    POP  // return 5000.i256;
-    PUSH2 0x1388 (5000)
+    PUSH2 0x1388 (5000)  // return 5000.i256;
     SWAP1
     JUMP
   block13:
     JUMPDEST
-    POP  // return 6000.i256;
-    PUSH2 0x1770 (6000)
+    PUSH2 0x1770 (6000)  // return 6000.i256;
     SWAP1
     JUMP
 

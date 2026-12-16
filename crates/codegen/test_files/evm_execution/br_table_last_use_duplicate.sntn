@@ -1,0 +1,30 @@
+#! evm.case: key_7
+#!   calldata: u256(7)
+#!   expect: return u256(10)
+#! evm.case: key_103
+#!   calldata: u256(103)
+#!   expect: return u256(40)
+#! evm.case: key_809
+#!   calldata: u256(809)
+#!   expect: return u256(10)
+#! evm.case: key_99
+#!   calldata: u256(99)
+#!   expect: return u256(40)
+
+target = "evm-ethereum-osaka"
+func public %entry() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    br_table v0 block4 (7.i256 block1) (103.i256 block4) (809.i256 block1);
+block1:
+    mstore 0.i256 10.i256 i256;
+    evm_return 0.i256 32.i256;
+block4:
+    mstore 0.i256 40.i256 i256;
+    evm_return 0.i256 32.i256;
+}
+object @Contract {
+  section runtime {
+    entry %entry;
+  }
+}

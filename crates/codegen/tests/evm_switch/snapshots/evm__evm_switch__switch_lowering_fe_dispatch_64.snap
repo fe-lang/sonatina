@@ -3,5 +3,5 @@ source: crates/codegen/tests/evm_switch/mod.rs
 expression: measurements
 ---
 strategy bytes min_gas mean_gas max_gas unknown_gas
-Linear 1687 90 797.6 1516 1500
-Tree 1864 175 210.4 244 225
+Linear 1686 90 797.6 1513 1497
+Tree 1846 175 209.6 241 222

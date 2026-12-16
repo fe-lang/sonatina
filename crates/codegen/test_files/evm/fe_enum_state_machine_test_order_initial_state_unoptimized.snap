@@ -6,19 +6,19 @@ input_file: test_files/evm/fe_enum_state_machine_test_order_initial_state_unopti
 evm.config: stack_reach=16 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false opt=2
 
 object: Contract
-  section runtime: 689 bytes
-  total: 689 bytes
+  section runtime: 666 bytes
+  total: 666 bytes
 
 object: Order
-  section init: 425 bytes
-  section runtime: 411 bytes
-  total: 836 bytes
+  section init: 402 bytes
+  section runtime: 388 bytes
+  total: 790 bytes
 
 functions:
   mem: global_dyn_base=0x100 arena_base=0xa0 scratch_peak_words=0 stable_chain_peak_words=3
   __Order_init: ir_blocks=1 ir_insts=5 vcode_ops=14 fixups=2 imm_bytes=4
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
-  __Order_runtime: ir_blocks=37 ir_insts=63 vcode_ops=239 fixups=40 imm_bytes=29
+  __Order_runtime: ir_blocks=37 ir_insts=63 vcode_ops=219 fixups=40 imm_bytes=29
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
   return_value__Evm_hef0af3106e109414_Sol_hfd482bb803ad8c5f_u256__c4b26908c66ef75f: ir_blocks=5 ir_insts=17 vcode_ops=54 fixups=4 imm_bytes=9
     mem: scratch_words=0 stable_words=3 stable_mode=StableAbs(base=0xa0) entry_abs_words=0 abs_words_end=3
@@ -28,7 +28,7 @@ functions:
     mem: scratch_words=0 stable_words=3 stable_mode=StableAbs(base=0xa0) entry_abs_words=0 abs_words_end=3
 
 evm:
-  case ok: calldata_len=0 success reason=Return gas_used=159617 gas_refunded=0 logs=0 output=call len=32 tx_gas=21000 runtime_gas=138617
+  case ok: calldata_len=0 success reason=Return gas_used=154991 gas_refunded=0 logs=0 output=call len=32 tx_gas=21000 runtime_gas=133991
 
 
 --------------- DEBUG ---------------
@@ -82,7 +82,6 @@ __Order_runtime:
     PUSH1 block16
     JUMPI
     PUSH1 0x5 (5)
-    DUP2
     EQ
     PUSH1 block21
     JUMPI
@@ -94,7 +93,6 @@ __Order_runtime:
     PUSH0
     SLOAD
     PUSH1 0x2 (2)  // br_table v18 block37 (2.i256 block13);
-    DUP2
     EQ
     PUSH1 block13
     JUMPI
@@ -102,8 +100,7 @@ __Order_runtime:
     JUMP
   block13:
     JUMPDEST
-    POP  // evm_sstore 0.i256 3.i256;
-    PUSH1 0x3 (3)
+    PUSH1 0x3 (3)  // evm_sstore 0.i256 3.i256;
     PUSH0
     SSTORE
     PUSH0  // jump block15;
@@ -111,8 +108,7 @@ __Order_runtime:
     JUMP
   block37:
     JUMPDEST
-    POP  // jump block15;
-    PUSH1 0x1 (1)
+    PUSH1 0x1 (1)  // jump block15;
   block15:
     JUMPDEST
     PUSH1 FuncRef(19)  // call %return_value__Evm_hef0af3106e109414_Sol_hfd482bb803ad8c5f_u256__c4b26908c66ef75f v9;
@@ -129,7 +125,6 @@ __Order_runtime:
     PUSH1 block17
     JUMPI
     PUSH1 0x1 (1)
-    DUP2
     EQ
     PUSH1 block18
     JUMPI
@@ -146,8 +141,7 @@ __Order_runtime:
     JUMP
   block18:
     JUMPDEST
-    POP  // evm_sstore 0.i256 v17;
-    PUSH1 0x4 (4)
+    PUSH1 0x4 (4)  // evm_sstore 0.i256 v17;
     PUSH0
     SSTORE
     PUSH0  // jump block20;
@@ -155,8 +149,7 @@ __Order_runtime:
     JUMP
   block38:
     JUMPDEST
-    POP  // jump block20;
-    PUSH1 0x1 (1)
+    PUSH1 0x1 (1)  // jump block20;
   block20:
     JUMPDEST
     PUSH1 FuncRef(19)  // call %return_value__Evm_hef0af3106e109414_Sol_hfd482bb803ad8c5f_u256__c4b26908c66ef75f v11;
@@ -164,8 +157,7 @@ __Order_runtime:
     INVALID  // unreachable;
   block21:
     JUMPDEST
-    POP  // v20.i256 = evm_sload 0.i256;
-    PUSH0
+    PUSH0  // v20.i256 = evm_sload 0.i256;
     SLOAD
     PUSH1 0x2 (2)  // v22.i256 = lt v20 2.i256;
     DUP2
@@ -184,7 +176,6 @@ __Order_runtime:
     PUSH1 block26
     JUMPI
     PUSH1 0x4 (4)
-    DUP2
     EQ
     PUSH1 block27
     JUMPI
@@ -204,8 +195,7 @@ __Order_runtime:
     JUMP
   block27:
     JUMPDEST
-    POP  // jump block23;
-    PUSH1 0x4 (4)
+    PUSH1 0x4 (4)  // jump block23;
     PUSH1 block23
     JUMP
   block32:
@@ -216,7 +206,6 @@ __Order_runtime:
     PUSH1 block40
     JUMPI
     PUSH1 0x1 (1)
-    DUP2
     EQ
     PUSH1 block24
     JUMPI
@@ -224,8 +213,7 @@ __Order_runtime:
     JUMP
   block24:
     JUMPDEST
-    POP  // jump block23;
-    PUSH1 0x1 (1)
+    PUSH1 0x1 (1)  // jump block23;
     PUSH1 block23
     JUMP
   block40:
@@ -248,7 +236,6 @@ __Order_runtime:
     PUSH1 block4
     JUMPI
     PUSH1 0x2 (2)
-    DUP2
     EQ
     PUSH1 block8
     JUMPI
@@ -259,17 +246,14 @@ __Order_runtime:
     POP  // v16.i256 = evm_sload 0.i256;
     PUSH0
     SLOAD
-    PUSH0  // br_table v16 block35 (0.i256 block5);
-    DUP2
-    EQ
+    ISZERO  // br_table v16 block35 (0.i256 block5);
     PUSH1 block5
     JUMPI
     PUSH1 block35
     JUMP
   block5:
     JUMPDEST
-    POP  // evm_sstore 0.i256 1.i256;
-    PUSH1 0x1 (1)
+    PUSH1 0x1 (1)  // evm_sstore 0.i256 1.i256;
     PUSH0
     SSTORE
     PUSH0  // jump block7;
@@ -277,8 +261,7 @@ __Order_runtime:
     JUMP
   block35:
     JUMPDEST
-    POP  // jump block7;
-    PUSH1 0x1 (1)
+    PUSH1 0x1 (1)  // jump block7;
   block7:
     JUMPDEST
     PUSH1 FuncRef(19)  // call %return_value__Evm_hef0af3106e109414_Sol_hfd482bb803ad8c5f_u256__c4b26908c66ef75f v1;
@@ -286,11 +269,9 @@ __Order_runtime:
     INVALID  // unreachable;
   block8:
     JUMPDEST
-    POP  // v25.i256 = evm_sload 0.i256;
-    PUSH0
+    PUSH0  // v25.i256 = evm_sload 0.i256;
     SLOAD
     PUSH1 0x1 (1)  // br_table v25 block36 (1.i256 block9);
-    DUP2
     EQ
     PUSH1 block9
     JUMPI
@@ -298,8 +279,7 @@ __Order_runtime:
     JUMP
   block9:
     JUMPDEST
-    POP  // evm_sstore 0.i256 2.i256;
-    PUSH1 0x2 (2)
+    PUSH1 0x2 (2)  // evm_sstore 0.i256 2.i256;
     PUSH0
     SSTORE
     PUSH0  // jump block11;
@@ -307,8 +287,7 @@ __Order_runtime:
     JUMP
   block36:
     JUMPDEST
-    POP  // jump block11;
-    PUSH1 0x1 (1)
+    PUSH1 0x1 (1)  // jump block11;
   block11:
     JUMPDEST
     PUSH1 FuncRef(19)  // call %return_value__Evm_hef0af3106e109414_Sol_hfd482bb803ad8c5f_u256__c4b26908c66ef75f v2;

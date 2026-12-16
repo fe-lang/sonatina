@@ -6,9 +6,9 @@ input_file: test_files/evm/fe_large_by_value_array_args.sntn
 evm.config: stack_reach=16 vcode=false bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false
 
 object: Contract
-  section init: 1360 bytes
-  section runtime: 1349 bytes
-  total: 2709 bytes
+  section init: 1359 bytes
+  section runtime: 1348 bytes
+  total: 2707 bytes
 
 functions:
   mem: global_dyn_base=0xa80 arena_base=0xa0 scratch_peak_words=38 stable_chain_peak_words=41
@@ -46,9 +46,9 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=41 abs_words_end=0
   eq: ir_blocks=1 ir_insts=6 vcode_ops=9 fixups=0 imm_bytes=0
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=41 abs_words_end=0
-  __fe_contract_runtime_root_C: ir_blocks=3 ir_insts=6 vcode_ops=16 fixups=2 imm_bytes=2
+  __fe_contract_runtime_root_C: ir_blocks=3 ir_insts=6 vcode_ops=15 fixups=2 imm_bytes=2
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=38 abs_words_end=0
 
 evm:
-  deploy: success reason=Return gas_used=344674 gas_refunded=0 logs=0 output=create len=1349 addr=0xbd770416a3345f91e4b34576cb804a576fa48eb1
+  deploy: success reason=Return gas_used=344458 gas_refunded=0 logs=0 output=create len=1348 addr=0xbd770416a3345f91e4b34576cb804a576fa48eb1
   <no evm.case directives>
