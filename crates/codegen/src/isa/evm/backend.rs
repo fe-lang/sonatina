@@ -520,6 +520,7 @@ impl EvmBackend {
                 );
             }
         }
+        super::retain_literals::run(self, prepared, lowered, &section_units);
         Ok(section_units)
     }
 
