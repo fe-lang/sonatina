@@ -88,11 +88,20 @@ fn terminator_info(ctx: &StackifyContext<'_>, inst: InstId) -> Option<Terminator
 pub(super) struct BlockPlanner<'d, 'a, 'ctx, O: StackifyObserver> {
     driver: &'d mut FunctionPlanner<'a, 'ctx, O>,
     state: BlockSimState,
+    reuse: Option<ValueId>,
 }
 
 impl<'d, 'a, 'ctx, O: StackifyObserver> BlockPlanner<'d, 'a, 'ctx, O> {
-    pub(super) fn new(driver: &'d mut FunctionPlanner<'a, 'ctx, O>, state: BlockSimState) -> Self {
-        Self { driver, state }
+    pub(super) fn new(
+        driver: &'d mut FunctionPlanner<'a, 'ctx, O>,
+        state: BlockSimState,
+        reuse: Option<ValueId>,
+    ) -> Self {
+        Self {
+            driver,
+            state,
+            reuse,
+        }
     }
 
     pub(super) fn run(mut self) -> BlockSimState {
@@ -176,6 +185,7 @@ impl<'d, 'a, 'ctx, O: StackifyObserver> BlockPlanner<'d, 'a, 'ctx, O> {
                     &mut self.state.stack,
                     live_future,
                     live_out,
+                    self.reuse,
                     actions,
                 );
             });

@@ -12,7 +12,7 @@ use crate::{
     stackalloc::{Action, normalize_value_alias_map},
 };
 use cranelift_entity::{EntityRef, SecondaryMap};
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use sonatina_ir::{
     BlockId, Function, I256, InstDowncast, ValueId, cfg::ControlFlowGraph,
@@ -167,7 +167,6 @@ pub struct StackifyBuilder<'a> {
     search_profile: StackifySearchProfile,
     scratch_barred: Vec<BitSet<ValueId>>,
     value_aliases_override: Option<&'a SecondaryMap<ValueId, Option<ValueId>>>,
-    stack_cached_immediates: FxHashSet<I256>,
     cache_hot_immediates: bool,
     hot_immediate_min_block_uses: u32,
     hot_immediate_min_materialization_bytes: usize,
@@ -199,7 +198,7 @@ pub(super) struct StackifyContext<'a> {
     pub(super) search_profile: StackifySearchProfile,
     pub(super) value_aliases: SecondaryMap<ValueId, Option<ValueId>>,
     pub(super) remat_actions: SecondaryMap<ValueId, Option<Action>>,
-    pub(super) stack_cached_immediates: FxHashSet<I256>,
+    pub(super) hot_immediates: HotImmediates,
     pub(super) runs_target: Option<RunsTarget>,
     pub(super) record_entry_stacks: bool,
     pub(super) jump_table_mode: DenseJumpTableMode,
@@ -223,7 +222,7 @@ impl StackifyContext<'_> {
         self.func
             .dfg
             .value_imm(value)
-            .is_some_and(|imm| self.stack_cached_immediates.contains(&imm.as_i256()))
+            .is_some_and(|imm| self.hot_immediates.words.contains(&imm.as_i256()))
     }
 
     /// The value participates in per-block use counting (`UseTracker`): pinned values and cached
@@ -250,7 +249,6 @@ impl<'a> StackifyBuilder<'a> {
             search_profile: StackifySearchProfile::default(),
             scratch_barred: Vec::new(),
             value_aliases_override: None,
-            stack_cached_immediates: FxHashSet::default(),
             cache_hot_immediates: false,
             hot_immediate_min_block_uses: HOT_IMMEDIATE_DEFAULT_MIN_BLOCK_USES,
             hot_immediate_min_materialization_bytes:
@@ -391,17 +389,18 @@ impl<'a> StackifyBuilder<'a> {
         canonicalize_immediate_aliases(self.func, &mut value_aliases, self.imm_mode);
         normalize_value_alias_map(self.func, &mut value_aliases);
 
-        let mut stack_cached_immediates = self.stack_cached_immediates;
-        if self.cache_hot_immediates {
-            stack_cached_immediates.extend(compute_hot_stack_cached_immediates(
+        let hot_immediates = if self.cache_hot_immediates {
+            compute_hot_stack_cached_immediates(
                 self.func,
                 &value_aliases,
                 self.hot_immediate_min_block_uses,
                 self.hot_immediate_min_materialization_bytes,
                 self.imm_mode,
                 self.runs_target,
-            ));
-        }
+            )
+        } else {
+            HotImmediates::default()
+        };
 
         let remat_actions = compute_remat_actions(self.func, &value_aliases, self.imm_mode);
         let phi_results = compute_phi_results(self.func, &value_aliases);
@@ -443,7 +442,7 @@ impl<'a> StackifyBuilder<'a> {
             search_profile: self.search_profile,
             value_aliases,
             remat_actions,
-            stack_cached_immediates,
+            hot_immediates,
             runs_target: self.runs_target,
             record_entry_stacks: self.record_entry_stacks,
             jump_table_mode: self.jump_table_mode,
@@ -636,6 +635,13 @@ const HOT_IMMEDIATE_DEFAULT_MIN_MATERIALIZATION_BYTES: usize = 17;
 pub(crate) const HOT_IMMEDIATE_SIZE_MIN_MATERIALIZATION_BYTES: usize = 3;
 const HOT_IMMEDIATE_HIGH_GAS_THRESHOLD: u32 = 6;
 
+#[derive(Default)]
+pub(super) struct HotImmediates {
+    words: FxHashSet<I256>,
+    // At most one candidate per block, chosen among expensive cached immediates.
+    pub(super) preferred: FxHashMap<BlockId, ValueId>,
+}
+
 fn compute_hot_stack_cached_immediates(
     func: &Function,
     value_aliases: &SecondaryMap<ValueId, Option<ValueId>>,
@@ -643,11 +649,11 @@ fn compute_hot_stack_cached_immediates(
     min_materialization_bytes: usize,
     imm_mode: ImmediateMaterializationMode,
     runs_target: Option<RunsTarget>,
-) -> FxHashSet<I256> {
-    let mut hot = FxHashSet::default();
+) -> HotImmediates {
+    let mut hot = HotImmediates::default();
 
     for block in func.layout.iter_block() {
-        let mut counts: BTreeMap<I256, (u32, usize, u32)> = BTreeMap::new();
+        let mut counts: BTreeMap<ValueId, (u32, usize, u32)> = BTreeMap::new();
         for inst in func.layout.iter_inst(block) {
             if func.dfg.is_phi(inst) {
                 continue;
@@ -662,25 +668,30 @@ fn compute_hot_stack_cached_immediates(
                     Some(runs) => immediate_materialization_plan_for_runs(imm, runs).cost(),
                     None => immediate_materialization_plan_for_mode(imm, imm_mode).cost(),
                 };
-                let entry = counts.entry(imm.as_i256()).or_insert((0, 0, 0));
+                let entry = counts.entry(value).or_insert((0, 0, 0));
                 entry.0 += 1;
                 entry.1 = entry.1.max(cost.bytes as usize);
                 entry.2 = entry.2.max(cost.gas);
             }
         }
 
-        hot.extend(
-            counts
-                .into_iter()
-                .filter(|(_, (uses, materialization_bytes, materialization_gas))| {
-                    let cache_for_gas = min_materialization_bytes
-                        > HOT_IMMEDIATE_SIZE_MIN_MATERIALIZATION_BYTES
-                        && *materialization_gas > HOT_IMMEDIATE_HIGH_GAS_THRESHOLD;
-                    *uses >= min_block_uses
-                        && (*materialization_bytes >= min_materialization_bytes || cache_for_gas)
-                })
-                .map(|(imm, _)| imm),
-        );
+        // Immediate aliases have already been canonicalized to one ValueId per word.
+        let mut best_uses = 0;
+        for (value, (uses, bytes, gas)) in counts {
+            let expensive = gas > HOT_IMMEDIATE_HIGH_GAS_THRESHOLD;
+            let cache_for_gas = min_materialization_bytes
+                > HOT_IMMEDIATE_SIZE_MIN_MATERIALIZATION_BYTES
+                && expensive;
+            if uses < min_block_uses || (bytes < min_materialization_bytes && !cache_for_gas) {
+                continue;
+            }
+            hot.words
+                .insert(func.dfg.value_imm(value).unwrap().as_i256());
+            if expensive && uses > best_uses {
+                best_uses = uses;
+                hot.preferred.insert(block, value);
+            }
+        }
     }
 
     hot
@@ -1128,6 +1139,93 @@ block0:
             assert_eq!(large_pushes, 1);
             assert!(dup_count >= 2);
         });
+    }
+
+    #[test]
+    fn cached_immediate_successor_reuses_only_hot_inherited_copies() {
+        // The fourth BYTE duplicates a buried constant. The ADDs then expose
+        // that spare copy directly below v8, where cleanup would swap and pop it.
+        fn check(src: &str, reach: u8, reuse: bool) {
+            let parsed = parse_module(src).unwrap();
+            let fref = parsed.debug.func_order[0];
+            parsed.module.func_store.view(fref, |func| {
+                let mut cfg = ControlFlowGraph::new();
+                cfg.compute(func);
+                let mut liveness = Liveness::new();
+                liveness.compute(func, &cfg);
+                let mut dom = DomTree::new();
+                dom.compute(&cfg);
+                let alloc = StackifyBuilder::new(func, &cfg, &dom, &liveness, reach)
+                    .with_hot_immediate_caching()
+                    .compute();
+                let mut pushes = 0;
+                alloc.for_each_action(|action| {
+                    if matches!(action, Action::Push(imm) if imm.as_i256().to_string() == K) {
+                        pushes += 1;
+                    }
+                });
+                assert_eq!(pushes, if reuse { 1 } else { 2 }, "{src}");
+                // Even if the successor normalizes its entry stack, check the
+                // decision at the predecessor, before the edge fixup.
+                let discarded = func.layout.iter_inst(cfg.entry().unwrap()).any(|inst| {
+                    alloc.pre_actions[inst].starts_with(&[Action::StackSwap(1), Action::Pop])
+                });
+                assert_eq!(discarded, !reuse, "{src}");
+            });
+        }
+
+        const K: &str =
+            "18194991073087801826048797662650574875991429170025124030736300660911398453248";
+        let src = format!(
+            r#"
+target = "evm-ethereum-osaka"
+func public %f(v0.i256, v13.i256) -> i256 {{
+block0:
+    v1.i256 = evm_byte v0 {K}.i256;
+    v2.i256 = evm_byte v1 {K}.i256;
+    v3.i256 = evm_byte v2 {K}.i256;
+    v4.i256 = evm_calldata_size;
+    v5.i256 = evm_caller;
+    v6.i256 = evm_byte v5 {K}.i256;
+    v7.i256 = add v4 v6;
+    v8.i256 = add v3 v7;
+    jump block1;
+block1:
+    v9.i256 = evm_byte v8 {K}.i256;
+    v10.i256 = evm_byte v9 {K}.i256;
+    v11.i256 = evm_byte v10 {K}.i256;
+    v12.i256 = evm_byte v11 {K}.i256;
+    v14.i256 = add v12 v13;
+    return v14;
+}}
+"#
+        );
+        check(&src, 16, true);
+        // [v8, K, v13, return address] needs four more slots of headroom.
+        check(&src, 8, true);
+        check(&src, 7, false);
+        let cold = src.replace(&format!("evm_byte v11 {K}.i256"), "add v11 v11");
+        check(&cold, 16, false);
+        let branch = src.replace(
+            "jump block1;",
+            "v15.i1 = eq v8 v13;\n    br v15 block1 block2;\nblock2:\n    return v13;",
+        );
+        check(&branch, 16, true);
+        let switch = src.replace(
+            "jump block1;",
+            "br_table v8 block1 (0.i256 block2) (1.i256 block3);\nblock2:\n    return v13;\nblock3:\n    return v8;",
+        );
+        check(&switch, 16, false);
+        let phi = src.replace(
+            "v9.i256 = evm_byte v8",
+            "v15.i256 = phi (v8 block0);\n    v9.i256 = evm_byte v15",
+        );
+        check(&phi, 16, false);
+        let merge = src.replace(
+            "return v14;",
+            "v15.i1 = eq v14 v13;\n    br v15 block2 block3;\nblock2:\n    jump block1;\nblock3:\n    return v14;",
+        );
+        check(&merge, 16, false);
     }
 
     #[test]

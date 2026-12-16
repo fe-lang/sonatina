@@ -1,7 +1,8 @@
 //! Purely local, bounded-effort stack cleanups run before operand preparation:
 //!
 //! - dead-prefix cleanup (`clean_dead_stack_prefix`): pop dead values off the top and swap a live
-//!   top past a contiguous dead chain beneath it;
+//!   top past a contiguous dead chain beneath it, sparing an expensive immediate
+//!   that an inheriting successor can reuse when stack pressure is low;
 //! - reachability rescue (`improve_reachability_before_operands`): when an operand sits just past
 //!   `DUP16` reach, evict a bounded number of dead / cheap / duplicate stack items to bring it
 //!   back into range.
@@ -28,6 +29,10 @@ use super::{
 /// deciding whether an aggressive cleanup can bring it back into `DUP16` range.
 const AGGRESSIVE_REACHABILITY_DEPTH: usize = 20;
 
+/// Leave room for transient operands (including a call continuation) before
+/// trading a free stack slot for a possible saving in the next block.
+const REUSE_HEADROOM: usize = 4;
+
 /// Upper bound on evictions per instruction, to avoid pathological swap chains.
 const MAX_DELETIONS: usize = 8;
 
@@ -50,6 +55,7 @@ pub(super) fn clean_dead_stack_prefix(
     stack: &mut SymStack,
     live_future: &BitSet<ValueId>,
     live_out: &BitSet<ValueId>,
+    reuse: Option<ValueId>,
     actions: &mut Actions,
 ) {
     // Two local cleanups:
@@ -77,6 +83,20 @@ pub(super) fn clean_dead_stack_prefix(
             .take_while(|&v| matches!(v, StackItem::Value(v) if is_dead(*v)))
             .count();
         if dead_run == 0 {
+            break;
+        }
+        // Avoid SWAP1 POP followed by an expensive re-push in the successor.
+        // Only spare a single dead slot under a live top, with room in DUP reach.
+        // Top pops, last-use consumption and reachability rescue stay unchanged.
+        if dead_run == 1
+            && let Some(value) = reuse
+            && stack.len() + REUSE_HEADROOM <= reach.dup_max
+            && stack.item_at(1) == Some(&StackItem::Value(value))
+            && !stack
+                .iter()
+                .skip(2)
+                .any(|item| item == &StackItem::Value(value))
+        {
             break;
         }
 
@@ -228,4 +248,24 @@ fn is_evictable_imm(func: &Function, v: ValueId, imm_mode: ImmediateMaterializat
         return false;
     };
     immediate_materialization_code_len_for_mode(imm, imm_mode) <= MAX_MATERIALIZATION_BYTES
+}
+
+#[test]
+fn cached_immediate_successor_does_not_keep_duplicate_copies() {
+    let [top, cached, live] = [0, 1, 2].map(ValueId::from_u32);
+    let mut stack = SymStack::opaque_prefix_empty(false);
+    for value in [cached, live, cached, top] {
+        stack.push_value(value);
+    }
+    let mut actions = Actions::default();
+    clean_dead_stack_prefix(
+        StackifyReachability::new(16),
+        &mut stack,
+        &[top, live].into_iter().collect(),
+        &BitSet::default(),
+        Some(cached),
+        &mut actions,
+    );
+    assert_eq!(stack.len(), 3);
+    assert_eq!(stack.item_at(2), Some(&StackItem::Value(cached)));
 }
