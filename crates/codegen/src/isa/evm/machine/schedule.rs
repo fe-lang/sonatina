@@ -35,7 +35,7 @@ pub(super) fn schedule_hash_stores(func: &mut Function) -> bool {
         }
         moves.push((hash, inst));
     }
-    // Eligible moves cannot overlap because neither a hash nor a store is pure.
+    // Eligible moves are disjoint because neither hashes nor stores can be crossed.
     for &(hash, inst) in &moves {
         func.layout.remove_inst(hash);
         func.layout.insert_inst_before(hash, inst);
@@ -44,7 +44,8 @@ pub(super) fn schedule_hash_stores(func: &mut Function) -> bool {
 }
 
 /// Stay in this block. The store is the hash's only user, so no intervening
-/// instruction depends on its result. Cross only pure, non-faulting operations.
+/// instruction depends on its result. Use `can_speculate` to exclude calls,
+/// since even a pure callee may use the scratch memory being hashed.
 fn can_sink_hash(func: &Function, hash: InstId, store: InstId) -> bool {
     const MAX_GAP: usize = 8;
     let mut cursor = store;
@@ -53,7 +54,7 @@ fn can_sink_hash(func: &Function, hash: InstId, store: InstId) -> bool {
             return false;
         };
         if prev == hash {
-            return cursor != store;
+            return true;
         }
         if !func.dfg.can_speculate(prev) {
             return false;
@@ -77,14 +78,39 @@ mod tests {
                     v4.i256 = add v3 42.i256;
                     evm_mstore v4 v1;
                     return v4;";
+        // The address calculation itself contributes three instructions.
+        let gap = |extra: usize| {
+            let padding = (5..5 + extra)
+                .map(|i| format!("v{i}.i256 = add v0 {i}.i256;\n"))
+                .collect::<String>();
+            body.replace("v2.i256", &format!("{padding}v2.i256"))
+        };
         for (body, expected) in [
             (body.to_owned(), true),
+            (gap(5), true),
+            (gap(6), false),
+            (
+                body.replace("v2.i256", "v5.i256 = call %id v0;\nv2.i256"),
+                false,
+            ),
+            (
+                body.replace("evm_mstore", "v5.i256 = add v0 1.i256;\nevm_mstore"),
+                false,
+            ),
             (body.replace("return v4", "return v0"), false),
             (
                 body.replace("return v4", "v5.i256 = add v4 v1;\nreturn v5"),
                 false,
             ),
             (body.replace("and v0", "and v1"), false),
+            (
+                body.replace("v2.i256", "v5.i256 = evm_gas;\nv2.i256"),
+                false,
+            ),
+            (
+                body.replace("v2.i256", "v5.i256 = evm_mload 0.i256;\nv2.i256"),
+                false,
+            ),
             (body.replace("0.i256 64.i256", "v0 64.i256"), false),
             (body.replace("64.i256", "v0"), false),
             (
@@ -101,16 +127,29 @@ mod tests {
             ),
         ] {
             let src = format!(
-                "target = \"evm-ethereum-osaka\"\nevm_fixed_memory_limit = 0x400\nfunc public %entry(v0.i256) -> i256 {{\nblock0:\n{body}\n}}"
+                r#"
+target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x400
+func public %entry(v0.i256) -> i256 {{
+block0:
+    {body}
+}}
+func private %id(v0.i256) -> i256 {{
+block0:
+    return v0;
+}}
+"#
             );
-            let module = parse_module(&src).unwrap().module;
-            let f = module.funcs()[0];
+            let parsed = parse_module(&src).unwrap();
+            let f = parsed.debug.func_order[0];
+            let module = parsed.module;
             module.func_store.modify(f, |func| {
                 let before: Vec<_> = func.layout.iter_all_insts().collect();
                 assert_eq!(schedule_hash_stores(func), expected, "{body}");
                 let mut order = before;
                 if expected {
-                    order[..4].rotate_left(1);
+                    let store = order.len() - 2;
+                    order[..store].rotate_left(1);
                 }
                 assert_eq!(func.layout.iter_all_insts().collect::<Vec<_>>(), order);
                 assert!(!schedule_hash_stores(func));

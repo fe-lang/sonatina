@@ -1201,3 +1201,65 @@ fn machine_verify_rejects_use_of_detached_definition() {
         assert!(err.contains("detached value definition"), "{err}");
     });
 }
+
+#[test]
+fn machine_steps_record_hash_store_scheduling_when_optimized() {
+    use crate::object::lowering::StepKind;
+    let src = r#"
+target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x400
+func public %entry(v0.i256) -> i256 {
+block0:
+    v1.i256 = evm_keccak256 0.i256 64.i256;
+    v2.i256 = and v0 1.i256;
+    v3.i256 = mul v2 20.i256;
+    v4.i256 = add v3 42.i256;
+    evm_mstore v4 v1;
+    return v4;
+}
+"#;
+    for profile in [
+        LateCleanupProfile::Off,
+        LateCleanupProfile::Speed,
+        LateCleanupProfile::Size,
+    ] {
+        let module = parse_module(src).unwrap().module;
+        let f = module.funcs()[0];
+        let mut recorder = StepRecorder::new(&module, &[f]);
+        run_machine_opt_pipeline(
+            &module,
+            &[f],
+            profile,
+            SwitchLoweringStrategy::Auto,
+            ImmediateMaterializationMode::Balanced,
+            16,
+            Some(&mut recorder),
+        )
+        .unwrap();
+        let steps = recorder.finish(profile);
+        let pass = steps
+            .passes
+            .iter()
+            .find(|p| p.kind == MachinePassKind::ScheduleHashStores);
+        if profile == LateCleanupProfile::Off {
+            assert!(pass.is_none());
+            continue;
+        }
+        let [step] = &pass.unwrap().steps[..] else {
+            panic!("expected one scheduling step")
+        };
+        assert_eq!(step.kind, StepKind::ScheduleHashStores);
+        let [change] = &step.funcs[..] else {
+            panic!("expected the changed function")
+        };
+        let ir = &change.out.text;
+        assert!(
+            ir.find(" add ").unwrap() < ir.find(" evm_keccak256 ").unwrap(),
+            "{ir}"
+        );
+        assert!(
+            ir.find(" evm_keccak256 ").unwrap() < ir.find("evm_mstore ").unwrap(),
+            "{ir}"
+        );
+    }
+}
