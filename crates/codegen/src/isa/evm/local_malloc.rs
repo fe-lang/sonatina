@@ -642,6 +642,50 @@ func public %run() {{
     evm_sstore 0.i256 v3;";
 
     #[test]
+    fn counted_pointer_uses_the_last_access_including_its_width() {
+        let run = r#"block0:
+    v0.*i8 = evm_malloc 82.i256;
+    v1.i256 = ptr_to_int v0 i256;
+    v2.i256 = add v1 10.i256;
+    jump block1;
+block1:
+    v3.i256 = phi (0.i256 block0) (v5 block2);
+    v4.i256 = phi (v6 block2) (v2 block0);
+    jump block2;
+block2:
+    mstore v4 7.i256 i256;
+    v5.i256 = add v3 1.i256;
+    v6.i256 = add v4 20.i256;
+    v7.i1 = lt v5 3.i256;
+    br v7 block1 block3;
+block3:
+    evm_stop;"#;
+        // Three overlapping word stores at offsets 10, 30 and 50.
+        for (from, to) in [
+            ("82.i256", "82.i256"),
+            ("add v4 20.i256", "add 20.i256 v4"),
+            ("add v3 1.i256", "add 1.i256 v3"),
+            ("lt v5 3.i256", "lt v5 0.i256"),
+        ] {
+            assert_eq!(run_promotion(&run.replace(from, to), "").0.len(), 0, "{to}");
+        }
+        for (from, to) in [
+            ("82.i256", "81.i256"),
+            ("lt v5 3.i256", "lt v5 4.i256"),
+            ("lt v5 3.i256", "lt v3 3.i256"),
+            ("lt v5 3.i256", "lt v5 4294967295.i256"),
+            ("br v7 block1 block3", "br v7 block3 block1"),
+            ("add v3 1.i256", "add v3 0.i256"),
+            ("(0.i256 block0)", "(-1.i256 block0)"),
+            ("(v5 block2)", "(v3 block2)"),
+            ("add v4 20.i256", "sub v4 20.i256"),
+            ("evm_stop;", "mstore v6 9.i256 i256;\n    evm_stop;"),
+        ] {
+            assert_eq!(run_promotion(&run.replace(from, to), "").0.len(), 1, "{to}");
+        }
+    }
+
+    #[test]
     fn promotes_a_buffer_that_runs_once() {
         let run = format!("block0:\n    {BUFFER}\n    evm_stop;");
         assert_eq!(mallocs_left_after_promotion(&run, ""), 0);
