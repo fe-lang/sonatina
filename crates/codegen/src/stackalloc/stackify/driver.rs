@@ -7,7 +7,7 @@ use super::{
     alloc::StackifyAlloc,
     block::{BlockPlanner, BlockSimState, PlannerActionSink},
     builder::StackifyContext,
-    entry::{DeferredEdge, EdgeDisposition, EntryTable, RecordEdge, ResolvedEntry},
+    entry::{DeferredEdge, EdgeDisposition, EntryKind, EntryTable, RecordEdge, ResolvedEntry},
     planner::{self, MemState, NormalizeSearchScratch, Planner},
     slots::{FreeSlotPools, SlotPool},
     sym_stack::SymStack,
@@ -81,6 +81,27 @@ impl<'a, 'ctx, O: StackifyObserver> FunctionPlanner<'a, 'ctx, O> {
         self.entries.debug_assert_no_pending_edges();
     }
 
+    // Only a forward, phi-free inherited entry keeps the predecessor's exact stack.
+    // Never require a copy on an edge or change the successor's entry template.
+    fn successor_immediate(&self, block: BlockId) -> Option<ValueId> {
+        let preferred = &self.ctx.hot_immediates.preferred;
+        let &value = preferred.get(&block)?;
+        // A retained copy can cost a POP on every other arm of a wide switch.
+        if self.ctx.cfg.succ_num_of(block) > 2 {
+            return None;
+        }
+        self.ctx
+            .cfg
+            .succs_of(block)
+            .any(|&dest| {
+                self.entries.kind(dest) == EntryKind::Inherited
+                    && !self.entries.is_frozen(dest)
+                    && self.ctx.phi_results[dest].is_empty()
+                    && preferred.get(&dest) == Some(&value)
+            })
+            .then_some(value)
+    }
+
     fn plan_block(&mut self, block: BlockId) {
         let mut free_slots: FreeSlotPools = FreeSlotPools::default();
 
@@ -91,7 +112,8 @@ impl<'a, 'ctx, O: StackifyObserver> FunctionPlanner<'a, 'ctx, O> {
         }
 
         let state = BlockSimState::new(block, stack, free_slots, prologue, uses);
-        let state = BlockPlanner::new(self, state).run();
+        let reuse = self.successor_immediate(block);
+        let state = BlockPlanner::new(self, state, reuse).run();
 
         // The block walk injects the prologue on every non-phi instruction (including the
         // terminator that every block has), so a non-empty prologue is always injected.
