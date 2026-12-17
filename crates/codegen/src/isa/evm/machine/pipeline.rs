@@ -145,8 +145,17 @@ pub(crate) fn run_machine_opt_pipeline_with_policy(
         });
     }
     let kind = (MachinePassKind::CoalesceCopies, StepKind::CoalesceCopies);
-    StepRecorder::run_pass(recorder, module, funcs, kind, |function| {
+    StepRecorder::run_pass(recorder.as_deref_mut(), module, funcs, kind, |function| {
         coalesce_machine_copies(function);
     });
+    if profile != LateCleanupProfile::Off {
+        let kind = (
+            MachinePassKind::ScheduleHashStores,
+            StepKind::ScheduleHashStores,
+        );
+        StepRecorder::run_pass(recorder, module, funcs, kind, |function| {
+            super::schedule::schedule_hash_stores(function);
+        });
+    }
     verify_machine_module(module, funcs)
 }
