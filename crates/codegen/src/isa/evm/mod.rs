@@ -26,6 +26,7 @@ mod prepare;
 mod private_malloc;
 mod ptr_escape;
 mod ptr_provenance;
+mod retain_literals;
 pub(crate) mod static_arena_alloc;
 #[doc(hidden)]
 pub mod test_util;
