@@ -1,0 +1,30 @@
+#! evm.config: { vcode: true, opt: 2 }
+#! evm.case: hash_on_left
+#!   calldata: u256(0) u256(0x112233445566778899aabbccddeeff0011223344000000000000000000000000)
+#!   expect: return 0x290decd9548b62a8d60345a988386fc84ba6bc95112233445566778899aabbccddeeff0011223344
+#! evm.case: hash_on_right
+#!   calldata: u256(1) u256(0x112233445566778899aabbccddeeff0011223344000000000000000000000000)
+#!   expect: return 0x112233445566778899aabbccddeeff0011223344b10e2d527612073b26eecdfd717e6a320cf44b4a
+
+target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x100
+
+func public %entry() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    mstore 0.i256 v0 i256;
+    # Place the first 20 hash bytes in the selected slot and the sibling in the other.
+    v1.i256 = evm_keccak256 0.i256 32.i256;
+    v2.i256 = and v0 1.i256;
+    v3.i256 = mul v2 20.i256;
+    v4.i256 = add v3 160.i256;
+    mstore v4 v1 i256;
+    v5.i256 = sub 340.i256 v4;
+    evm_calldata_copy v5 32.i256 20.i256;
+    evm_return 160.i256 40.i256;
+}
+object @Contract {
+  section runtime {
+    entry %entry;
+  }
+}

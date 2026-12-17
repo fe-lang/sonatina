@@ -1,0 +1,28 @@
+---
+source: crates/codegen/tests/evm.rs
+expression: opt_ir_snapshot
+input_file: test_files/evm/schedule_hash_store.sntn
+---
+target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x100
+
+func public %entry() {
+    block0:
+        v0.i256 = evm_calldata_load 0.i256;
+        mstore 0.i256 v0 i256;
+        v1.i256 = evm_keccak256 0.i256 32.i256;
+        v2.i256 = and v0 1.i256;
+        v3.i256 = mul v2 20.i256;
+        v4.i256 = add v3 160.i256;
+        mstore v4 v1 i256;
+        v5.i256 = sub 340.i256 v4;
+        evm_calldata_copy v5 32.i256 20.i256;
+        evm_return 160.i256 40.i256;
+}
+
+
+object @Contract {
+    section runtime {
+        entry %entry;
+    }
+}

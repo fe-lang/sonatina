@@ -138,6 +138,7 @@ pub enum MachinePassKind {
     LowerSwitches,
     BranchConditions,
     CoalesceCopies,
+    ScheduleHashStores,
     EdgeSplit,
 }
 
@@ -171,6 +172,7 @@ pub enum StepKind {
     LowerSwitches,
     BranchConditions,
     CoalesceCopies,
+    ScheduleHashStores,
     EdgeSplit,
 }
 
