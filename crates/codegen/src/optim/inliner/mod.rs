@@ -263,8 +263,8 @@ pub struct InlineStats {
     /// chain, which would unroll its recursion.
     pub skipped_inline_history: usize,
     pub skipped_recursive_guard: usize,
-    /// Calls to a callee over the block or instruction cap. A call that
-    /// exceeds several limits counts against the first of these four.
+    /// Calls to a callee over the block or instruction cap. A deferred
+    /// block check after specialization follows depth and growth checks.
     pub skipped_inlinee_size: usize,
     /// Calls to a callee at the inline depth limit.
     pub skipped_depth: usize,
@@ -418,11 +418,12 @@ impl Inliner {
                     });
 
                     let callee_calls = call_counts.get(&site.callee).copied().unwrap_or(0);
-                    let (known_arg_mask, known_args) =
+                    let (known_arg_mask, known_args, result_used) =
                         module.func_store.view(caller_ref, |caller| {
                             (
                                 callsite_known_arg_mask(caller, site.call_inst),
                                 callsite_known_args(caller, site.call_inst),
+                                matches!(caller.dfg.inst_results(site.call_inst), [result] if caller.dfg.users_num(*result) != 0),
                             )
                         });
 
@@ -545,6 +546,7 @@ impl Inliner {
                             local_object_args: local_object_args.as_ref(),
                             object_effects: object_effects.as_ref(),
                             known_args: &known_args,
+                            result_used,
                         },
                         cost::InlineRequest {
                             callee_ref: site.callee,

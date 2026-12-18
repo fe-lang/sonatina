@@ -2557,9 +2557,79 @@ func public %caller(v0.i256, v1.i256) -> i256 {
     assert_eq!(stats.full_calls_inlined, 1, "{dump}");
     assert_eq!(dump.matches("call %end").count(), 1);
     assert_eq!(dump.matches("evm_calldata_load").count(), 2);
-    let (_, dynamic) = run(&source.replace("return v5;", "return v7;"), config);
-    assert_eq!(dynamic.full_calls_inlined, 0);
+    // The raw block cap still applies when the small-helper cap is looser.
+    // A callee that already fits the raw cap can also expose a constant.
+    for settings in [
+        InlinerConfig {
+            small_function_block_limit: 0,
+            ..config
+        },
+        InlinerConfig {
+            max_inlinee_blocks: 8,
+            inline_threshold: -1000,
+            ..config
+        },
+    ] {
+        assert_eq!(run(source, settings).1.full_calls_inlined, 1);
+    }
+    for (from, to) in [
+        ("return v5;", "return v7;"),
+        ("return v5;", "return 196.i256;"),
+        ("add v2 v3", "add v1 v3"),
+        ("return v4;", "evm_revert 0.i256 0.i256;"),
+    ] {
+        assert_eq!(
+            run(&source.replace(from, to), config).1.full_calls_inlined,
+            0,
+            "{to}"
+        );
+    }
+
+    // Inlining a read into the helper first consumes one level of depth.
+    let nested = source
+        .replace("evm_calldata_load v5", "call %read v5")
+        .replace(
+            "func private %end",
+            r#"func private %read(v0.i256) -> i256 {
+    block0:
+        v1.i256 = evm_calldata_load v0;
+        return v1;
+}
+
+func private %end"#,
+        );
+    let nested_config = InlinerConfig {
+        enable_single_block_splice: false,
+        max_inline_depth: 1,
+        ..config
+    };
+    let (shallow, stats) = run(&nested, nested_config);
+    assert!(stats.skipped_depth > 0, "{shallow}");
+    assert_eq!(shallow.matches("call %end").count(), 2);
+    let (deep, _) = run(
+        &nested,
+        InlinerConfig {
+            max_inline_depth: 2,
+            ..nested_config
+        },
+    );
+    assert_eq!(deep.matches("call %end").count(), 1, "{deep}");
+
+    // A constant argument returned through unchanged guards saves no work.
+    let unchanged = source
+        .replace("uaddo v1", "uaddo v0")
+        .replace("return v5;", "return v1;");
+    let size = InlinerConfig {
+        max_single_use_caller_insts: 0,
+        inline_threshold: -1000,
+        ..Pipeline::size().inliner_config
+    };
+    assert_eq!(run(&unchanged, size).1.full_calls_inlined, 0);
     for config in [
+        InlinerConfig {
+            max_inlinee_insts: 0,
+            ..config
+        },
         InlinerConfig {
             max_inlinee_insts: 8,
             ..config
