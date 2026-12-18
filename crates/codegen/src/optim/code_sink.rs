@@ -217,20 +217,28 @@ fn plan_sink_inst(
     let calldata_load = is_constant_calldata_load(func, inst);
     if !domtree.dominates(source_block, dest_block)
         || lpt.loop_of_block(source_block) != lpt.loop_of_block(dest_block)
-        || (!calldata_load
-            && if dest_block == source_block {
-                chain_head.is_none()
-            } else {
-                crosses_cold_guard_to_hot_continuation(
-                    cfg,
-                    domtree,
-                    facts,
-                    source_block,
-                    dest_block,
-                )
-            })
     {
         return None;
+    }
+    if !calldata_load {
+        if dest_block == source_block {
+            chain_head?;
+        } else {
+            let avoid_loops = lpt.loop_num() != 0
+                && func.ctx().triple.architecture == Architecture::Evm
+                && func.dfg.inst_results(inst).len() == 1
+                && !has_at_most_one_input(func, inst);
+            if crosses_sink_barrier(
+                cfg,
+                domtree,
+                facts,
+                source_block,
+                dest_block,
+                avoid_loops.then_some(lpt),
+            ) {
+                return None;
+            }
+        }
     }
 
     let mut before = chain_head.or_else(|| insertion_anchor(func, dest_block, facts, use_sites))?;
@@ -255,21 +263,33 @@ fn plan_sink_inst(
         })
 }
 
-fn crosses_cold_guard_to_hot_continuation(
+/// Source dominates dest and both belong to the same loop (or neither does).
+fn crosses_sink_barrier(
     cfg: &ControlFlowGraph,
     domtree: &DomTree,
     facts: &SinkFacts,
     source: BlockId,
     dest: BlockId,
+    avoid_loops: Option<&LoopTree>,
 ) -> bool {
-    if !facts.can_reach_normal_exit(dest) {
+    let normal_exit = facts.can_reach_normal_exit(dest);
+    if !normal_exit && avoid_loops.is_none() {
         return false;
     }
 
     let mut child = dest;
     while let Some(parent) = domtree.idom_of(child) {
+        // Only count loops whose header dominates the use. When a loop
+        // can be bypassed, sinking may still save work on another path.
+        // Carrying two inputs instead of one result through every iteration
+        // can push hot EVM values beyond DUP16, even after unrolling.
+        if let Some(lpt) = avoid_loops
+            && lpt.loop_of_block(parent) != lpt.loop_of_block(source)
+        {
+            return true;
+        }
         let succs = cfg.succs_as_slice(parent);
-        if succs.len() > 1 {
+        if normal_exit && succs.len() > 1 {
             // Avoid moving work from before a guard into the normal continuation
             // when the only skipped paths are non-committing exits.
             let mut path_can_reach_normal_exit = false;
@@ -367,6 +387,11 @@ fn is_chain_link(func: &Function, inst: InstId, head: InstId, use_sites: &[UseSi
     {
         return false;
     }
+    has_at_most_one_input(func, inst)
+}
+
+/// Repeated uses of one value need only one stack slot. Literals can be rematerialized.
+fn has_at_most_one_input(func: &Function, inst: InstId) -> bool {
     let mut operand = None;
     let mut unary = true;
     func.dfg.inst(inst).for_each_value(&mut |value| {
