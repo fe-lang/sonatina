@@ -14,7 +14,12 @@ func public %entry() {
     block0:
         v0.i256 = evm_calldata_load 0.i32;
         v1.i256 = evm_calldata_load 32.i32;
+        v19.i256 = add v0 v1;
+        v21.[i256; 3] = agg.make [i256; 3] v0 v1 v19;
         v2.i256 = evm_calldata_load 64.i32;
+        v22.i256 = extract_value v21 v2;
+        v25.i256 = add v0 1.i256;
+        v33.i256 = add v1 v25;
         jump block3;
 
     block3:
@@ -31,13 +36,8 @@ func public %entry() {
     block5:
         v51.i256 = mul v58 100.i256;
         v52.i256 = add v51 v56;
-        v19.i256 = add v0 v1;
         mstore 0.i32 v19 i256;
-        v21.[i256; 3] = agg.make [i256; 3] v0 v1 v19;
-        v22.i256 = extract_value v21 v2;
         mstore 32.i32 v22 i256;
-        v25.i256 = add v0 1.i256;
-        v33.i256 = add v1 v25;
         mstore 64.i32 v33 i256;
         mstore 96.i32 v52 i256;
         evm_return 0.i8 -128.i8;

@@ -9,6 +9,7 @@ use sonatina_verifier::{VerificationLevel, VerifierConfig, verify_module_or_pani
 #[test]
 fn sinking_preserves_effects_and_is_idempotent() {
     for fixture in [
+        include_str!("../../filecheck/fixtures/code_sink/across_loop.sntn"),
         include_str!("../../filecheck/fixtures/code_sink/calldata.sntn"),
         include_str!("../../filecheck/fixtures/code_sink/branch_condition.sntn"),
     ] {
