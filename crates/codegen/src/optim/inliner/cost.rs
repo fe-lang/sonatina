@@ -254,6 +254,7 @@ pub(super) fn decide_inline(
         && (exceeds_cap(summary.insts, config.max_inlinee_insts)
             || (over_blocks
                 && (config.max_inlinee_insts == 0
+                    || config.small_function_inst_limit == 0
                     || summary.calls != 0
                     || summary.has_loop
                     || ctx.known_args.is_empty()

@@ -2624,7 +2624,19 @@ func private %end"#,
         inline_threshold: -1000,
         ..Pipeline::size().inliner_config
     };
+    assert_eq!(run(source, size).1.full_calls_inlined, 1);
     assert_eq!(run(&unchanged, size).1.full_calls_inlined, 0);
+
+    // Without specialization the raw block cap rejects both calls first.
+    let disabled = InlinerConfig {
+        small_function_inst_limit: 0,
+        max_growth_per_caller: 1,
+        ..config
+    };
+    let (_, stats) = run(source, disabled);
+    assert!(stats.skipped_inlinee_size >= 2);
+    assert_eq!(stats.skipped_caller_growth, 0);
+
     for config in [
         InlinerConfig {
             max_inlinee_insts: 0,
