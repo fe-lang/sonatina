@@ -1,3 +1,4 @@
+use crate::analysis::induction::detect_basic_iv_step;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sonatina_ir::{
     Function, InstId, InstSetExt, Module, Type, Value, ValueId,
@@ -583,6 +584,65 @@ impl<'a> PrivateMallocUseAnalysis<'a> {
         .0
     }
 
+    /// Strength reduction can turn base + i * stride into a second phi:
+    /// (ptr, i) starts at (base, 0) and advances by (stride, 1) only
+    /// when i + 1 < limit. Match both phis by edge, irrespective of order.
+    fn counted_pointer(&self, value: ValueId, inst: InstId) -> Option<(ValueId, u32)> {
+        if self.function.dfg.value_ty(value) != Type::I256 {
+            return None;
+        }
+        let f = self.function;
+        let header = f.layout.try_inst_block(inst)?;
+        let [a, b] = f.dfg.cast_phi(inst)?.args().as_slice() else {
+            return None;
+        };
+        [(a, b), (b, a)]
+            .into_iter()
+            .find_map(|(&(base, entry), &(next, latch))| {
+                let (_, step) = detect_basic_iv_step(f, value, next)?;
+                let stride = u32::try_from(step.signed_step_i64()?).ok()?;
+                let EvmInstKind::Br(br) = self.resolve(f.layout.last_inst_of(latch)?) else {
+                    return None;
+                };
+                if *br.nz_dest() != header || *br.z_dest() == header {
+                    return None;
+                }
+                let EvmInstKind::Lt(lt) = self.resolve(f.dfg.value_inst(*br.cond())?) else {
+                    return None;
+                };
+                let limit = value_imm_u32(f, *lt.rhs())?;
+                let EvmInstKind::Add(add) = self.resolve(f.dfg.value_inst(*lt.lhs())?) else {
+                    return None;
+                };
+                let index = if value_imm_u32(f, *add.rhs()) == Some(1) {
+                    *add.lhs()
+                } else if value_imm_u32(f, *add.lhs()) == Some(1) {
+                    *add.rhs()
+                } else {
+                    return None;
+                };
+                // The counter cannot wrap before it reaches a u32 bound.
+                if f.dfg.value_ty(index) != Type::I256 {
+                    return None;
+                }
+                let counter = f.dfg.value_inst(index)?;
+                if f.layout.try_inst_block(counter)? != header {
+                    return None;
+                }
+                let args = f.dfg.cast_phi(counter)?.args();
+                if args.len() == 2
+                    && args.contains(&(*lt.lhs(), latch))
+                    && args
+                        .iter()
+                        .any(|&(v, p)| p == entry && value_imm_u32(f, v) == Some(0))
+                {
+                    Some((base, limit.saturating_sub(1).checked_mul(stride)?))
+                } else {
+                    None
+                }
+            })
+    }
+
     fn derived_offset_range_impl(
         &self,
         value: ValueId,
@@ -670,6 +730,20 @@ impl<'a> PrivateMallocUseAnalysis<'a> {
                         derived_cache,
                         range_cache,
                     ),
+                    EvmInstKind::Phi(_)
+                        if let Some((base, delta)) = self.counted_pointer(value, *inst) =>
+                    {
+                        let (range, cycle) = self.derived_offset_range_impl(
+                            base,
+                            visiting,
+                            derived_cache,
+                            range_cache,
+                        );
+                        (
+                            range.and_then(|(lo, hi)| Some((lo, hi.checked_add(delta)?))),
+                            cycle,
+                        )
+                    }
                     EvmInstKind::Phi(phi) => {
                         let mut args = phi.args().iter();
                         if let Some((first, _)) = args.next() {
