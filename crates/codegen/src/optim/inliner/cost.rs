@@ -69,6 +69,7 @@ pub(super) struct InlineeSummary {
     pub calls: usize,
     pub phis: usize,
     pub returns: usize,
+    pub returns_constant: bool,
     pub has_loop: bool,
     pub base_cost: i32,
     pub scalarization: ScalarizationBenefitSummary,
@@ -243,13 +244,36 @@ pub(super) fn decide_inline(
     };
     let growth = predicted_growth.saturating_sub(removed_insts);
 
-    // The limits, in the order `InlineSkipReason` reports them.
-    if !removable_single_use
-        && !hints.contains(FuncHints::INLINEHINT)
-        && (exceeds_cap(summary.blocks, config.max_inlinee_blocks)
-            || exceeds_cap(summary.insts, config.max_inlinee_insts))
-    {
-        return InlineDecision::Skip(InlineSkipReason::InlineeSize);
+    // Binding a constant argument can remove checked arithmetic and expose
+    // a constant return value even when the remaining guards are dynamic.
+    // Keep the instruction cap on the original body to bound the SCCP probe.
+    let mut reduces_to_small = || {
+        request.call_continuation_may_commit
+            && reduces_to_small_leaf_helper(
+                module,
+                summary_cache,
+                callee,
+                ctx,
+                request.callee_ref,
+                summary,
+                config,
+            )
+    };
+    let mut specialized = false;
+    if !removable_single_use && !hints.contains(FuncHints::INLINEHINT) {
+        if exceeds_cap(summary.insts, config.max_inlinee_insts) {
+            return InlineDecision::Skip(InlineSkipReason::InlineeSize);
+        }
+        if exceeds_cap(summary.blocks, config.max_inlinee_blocks) {
+            if config.max_inlinee_insts == 0
+                || summary.calls != 0
+                || summary.has_loop
+                || !reduces_to_small()
+            {
+                return InlineDecision::Skip(InlineSkipReason::InlineeSize);
+            }
+            specialized = true;
+        }
     }
     if config.max_inline_depth > 0 && request.callee_depth + 1 > config.max_inline_depth {
         return InlineDecision::Skip(InlineSkipReason::Depth);
@@ -261,7 +285,7 @@ pub(super) fn decide_inline(
         return InlineDecision::Skip(InlineSkipReason::ModuleGrowth);
     }
 
-    if removable_single_use {
+    if removable_single_use || specialized {
         return InlineDecision::Inline(InlinePlan { removed_insts });
     }
 
@@ -275,20 +299,11 @@ pub(super) fn decide_inline(
     // A small leaf helper that known arguments or scalarization may shrink
     // inlines for the cleanup after it, as does a callee the call's
     // immediate arguments reduce to one.
-    let should_force_small_cleanup_helper = request.call_continuation_may_commit
-        && ((is_multi_block_small_leaf_helper(summary, config)
-            && (request.known_arg_mask != 0
-                || (config.scalarization_bonus_cap > 0
-                    && summary.scalarization.has_opportunity())))
-            || reduces_to_small_leaf_helper(
-                module,
-                summary_cache,
-                callee,
-                ctx,
-                request.callee_ref,
-                summary,
-                config,
-            ));
+    let should_force_small_cleanup_helper = (request.call_continuation_may_commit
+        && is_multi_block_small_leaf_helper(summary, config)
+        && (request.known_arg_mask != 0
+            || (config.scalarization_bonus_cap > 0 && summary.scalarization.has_opportunity())))
+        || reduces_to_small();
 
     if should_force_small_cleanup_helper {
         return InlineDecision::Inline(InlinePlan { removed_insts: 0 });
@@ -470,7 +485,17 @@ fn reduces_to_small_leaf_helper(
                 bind,
             )
         });
+    if !bound.has_body || exceeds_cap(bound.blocks, config.max_inlinee_blocks) {
+        return false;
+    }
+    // A newly constant result also simplifies the caller. Allow the normal
+    // block limit for these guards, keeping the small instruction limit.
     is_small_leaf_helper(bound, config)
+        || (bound.returns_constant
+            && !summary.returns_constant
+            && bound.calls == 0
+            && !bound.has_loop
+            && !exceeds_cap(bound.insts, config.small_function_inst_limit))
 }
 
 fn compute_scalarization_helper_cluster_bonus(
@@ -725,6 +750,7 @@ fn compute_inlinee_summary(
     let mut calls = 0usize;
     let mut phis = 0usize;
     let mut returns = 0usize;
+    let mut returns_constant = false;
     let mut base_cost = 0i32;
     let mut scalarization = ScalarizationBenefitSummary {
         local_object_arg_count: local_object_args
@@ -791,6 +817,7 @@ fn compute_inlinee_summary(
             if func.dfg.is_return(inst_id) {
                 returns += 1;
                 if let Some(ret) = func.dfg.downcast::<&control_flow::Return>(inst_id) {
+                    returns_constant = matches!(ret.args().as_slice(), [value] if func.dfg.value_imm(*value).is_some());
                     scalarization.aggregate_return_count += ret
                         .args()
                         .iter()
@@ -831,6 +858,7 @@ fn compute_inlinee_summary(
         calls,
         phis,
         returns,
+        returns_constant: returns == 1 && returns_constant,
         has_loop,
         base_cost,
         scalarization,

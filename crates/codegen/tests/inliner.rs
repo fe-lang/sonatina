@@ -2503,6 +2503,85 @@ func public %caller(v0.i32, v1.i32) -> i32 {
     assert!(stats.full_calls_inlined >= 2);
 }
 
+#[test]
+fn checked_offset_specialization_keeps_dynamic_guards_and_growth_limits() {
+    // The two overflow edges fold with a known offset. The two calldata
+    // checks must stay. A second call with an unknown offset keeps the body.
+    let source = r#"
+target = "evm-ethereum-london"
+
+func private %end(v0.i256, v1.i256) -> i256 {
+    block0:
+        (v2.i256, v3.i1) = uaddo v1 32.i256;
+        br v3 block6 block1;
+    block1:
+        v4.i1 = eq v0 v2;
+        br v4 block2 block4;
+    block2:
+        (v5.i256, v6.i1) = uaddo v2 64.i256;
+        br v6 block6 block3;
+    block3:
+        v7.i256 = evm_calldata_load v5;
+        v8.i1 = is_zero v7;
+        br v8 block5 block7;
+    block4:
+        evm_revert 0.i256 0.i256;
+    block5:
+        return v5;
+    block6:
+        evm_revert 0.i256 32.i256;
+    block7:
+        evm_revert 0.i256 0.i256;
+}
+
+func public %caller(v0.i256, v1.i256) -> i256 {
+    block0:
+        v2.i256 = call %end v0 100.i256;
+        v3.i256 = call %end v0 v1;
+        v4.i256 = add v2 v3;
+        return v4;
+}
+"#;
+    let config = InlinerConfig {
+        max_inlinee_blocks: 6,
+        max_single_use_caller_insts: 0,
+        ..Pipeline::speed().inliner_config
+    };
+    let run = |input: &str, config| {
+        let mut parsed = sonatina_parser::parse_module(input).unwrap();
+        let stats = Inliner::new(config).run(&mut parsed.module);
+        assert_module_verified(&parsed.module);
+        (dump_module(&parsed.module), stats)
+    };
+    let (dump, stats) = run(source, config);
+    assert_eq!(stats.full_calls_inlined, 1, "{dump}");
+    assert_eq!(dump.matches("call %end").count(), 1);
+    assert_eq!(dump.matches("evm_calldata_load").count(), 2);
+    let (_, dynamic) = run(&source.replace("return v5;", "return v7;"), config);
+    assert_eq!(dynamic.full_calls_inlined, 0);
+    for config in [
+        InlinerConfig {
+            max_inlinee_insts: 8,
+            ..config
+        },
+        InlinerConfig {
+            max_growth_per_caller: 1,
+            ..config
+        },
+        InlinerConfig {
+            max_total_growth: 1,
+            ..config
+        },
+        InlinerConfig {
+            max_inlinee_blocks: 3,
+            small_function_block_limit: 6,
+            ..config
+        },
+    ] {
+        assert_eq!(run(source, config).1.full_calls_inlined, 0);
+    }
+}
+
 /// A small bounds-checked read, called twice from `%caller`'s `BODY`.
 const BOUNDED_READ: &str = r#"
 target = "evm-ethereum-london"
