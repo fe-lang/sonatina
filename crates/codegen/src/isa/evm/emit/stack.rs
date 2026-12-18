@@ -420,17 +420,20 @@ fn prune_redundant_opcode_sequences_impl(
                 }
             }
 
-            // E; PUSH A; PUSH B; SWAP2 -> PUSH B; PUSH A; E'.
-            // Keep label and table pushes subject to their own layout rules.
+            // E; A; PUSH B; SWAP2 -> PUSH B; A; E'. A can also be a
+            // DUP of the incoming stack: B replaces E's result above
+            // its source, so the DUP depth stays the same. DUP1 reads E.
             if matches!(vcode.insts[insts[i]], OpCode::SWAP2)
                 && is_plain_inst(vcode, &label_targets, insts[i])
                 && let [expr @ .., a, b] = kept.as_slice()
-                && [*a, *b].into_iter().all(|inst| {
-                    matches!(
-                        classify_stack_opcode_peephole_op(vcode, &label_targets, inst),
-                        Some(StackPeepholeOp::Push)
-                    )
-                })
+                && matches!(
+                    classify_stack_opcode_peephole_op(vcode, &label_targets, *a),
+                    Some(StackPeepholeOp::Push | StackPeepholeOp::Dup(2..=16))
+                )
+                && matches!(
+                    classify_stack_opcode_peephole_op(vcode, &label_targets, *b),
+                    Some(StackPeepholeOp::Push)
+                )
                 && let Some(start) = prepare_hoist(vcode, &label_targets, expr, 2)
             {
                 let end = kept.len();
@@ -463,7 +466,7 @@ const MAX_SWAP2_HOIST_WINDOW: usize = 24;
 /// inserted pure `PUSH` or `DUP` without changing stack, memory, or PC-relative
 /// semantics. Local memory stores (`MSTORE`/`MSTORE8`) are allowed because
 /// `PUSH`/`DUP` neither reads nor writes memory and all operands of the window
-/// remain in their original order. Only the two-literal SWAP2 rule
+/// remain in their original order. Only the SWAP2 rule
 /// sets `allow_keccak`, leaving the SWAP1 expression set unchanged.
 fn pure_hoistable_stack_effect(
     vcode: &VCode<OpCode>,
@@ -526,7 +529,7 @@ fn pure_hoistable_stack_effect(
         | OpCode::SHR
         | OpCode::SAR => Some((2, 1, None)),
         OpCode::ADDMOD | OpCode::MULMOD => Some((3, 1, None)),
-        // Only literals move across the hash. All reads and writes retain
+        // Only pushes and duplicates move across the hash. All reads and writes retain
         // their relative order, including memory expansion.
         OpCode::KECCAK256 if allow_keccak => Some((2, 1, None)),
         OpCode::MSTORE | OpCode::MSTORE8 => Some((2, 0, None)),
@@ -1324,6 +1327,33 @@ mod tests {
         assert_eq!(code.insts[expr[4]] as u8, DUP1 as u8);
         assert_eq!(code.insts[expr[5]] as u8, DUP16 as u8);
         assert_eq!(code.insts[expr[15]] as u8, DUP2 as u8);
+    }
+
+    #[test]
+    fn prune_swap2_hoists_an_incoming_copy_source_at_the_same_depth() {
+        use OpCode::*;
+        let block = BlockId(0);
+        for depth in 1..=16 {
+            let mut code = VCode::<OpCode>::default();
+            let input = code.add_inst_to_block(DUP14, None, block);
+            let off = push_imm(&mut code, block, &[104]);
+            let dest = code.add_inst_to_block(SUB, None, block);
+            let src = code.add_inst_to_block(dup_op(depth - 1), None, block);
+            let len = push_imm(&mut code, block, &[20]);
+            let swap = code.add_inst_to_block(SWAP2, None, block);
+            let copy = code.add_inst_to_block(CALLDATACOPY, None, block);
+            prune_redundant_opcode_sequences(&mut code, &[block]);
+            let after = code.block_insns(block).collect::<Vec<_>>();
+            if depth == 1 {
+                // The source is the computed destination itself.
+                assert_eq!(after, [input, off, dest, src, len, swap, copy]);
+                assert_eq!(code.insts[input] as u8, DUP14 as u8);
+            } else {
+                assert_eq!(after, [len, src, input, off, dest, copy]);
+                assert_eq!(code.insts[input] as u8, DUP16 as u8);
+            }
+            assert_eq!(code.insts[src] as u8, dup_op(depth - 1) as u8);
+        }
     }
 
     #[test]
