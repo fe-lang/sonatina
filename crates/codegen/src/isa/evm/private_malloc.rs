@@ -592,54 +592,55 @@ impl<'a> PrivateMallocUseAnalysis<'a> {
             return None;
         }
         let f = self.function;
-        let header = f.layout.inst_block(inst);
+        let header = f.layout.try_inst_block(inst)?;
         let [a, b] = f.dfg.cast_phi(inst)?.args().as_slice() else {
             return None;
         };
-        for (&(base, entry), &(next, latch)) in [(a, b), (b, a)] {
-            let Some((_, step)) = detect_basic_iv_step(f, value, next) else {
-                continue;
-            };
-            let stride = u32::try_from(step.signed_step_i64()?).ok()?;
-            let EvmInstKind::Br(br) = self.resolve(f.layout.last_inst_of(latch)?) else {
-                return None;
-            };
-            if *br.nz_dest() != header || *br.z_dest() == header {
-                return None;
-            }
-            let EvmInstKind::Lt(lt) = self.resolve(f.dfg.value_inst(*br.cond())?) else {
-                return None;
-            };
-            let limit = value_imm_u32(f, *lt.rhs())?;
-            let EvmInstKind::Add(add) = self.resolve(f.dfg.value_inst(*lt.lhs())?) else {
-                return None;
-            };
-            let index = if value_imm_u32(f, *add.rhs()) == Some(1) {
-                *add.lhs()
-            } else if value_imm_u32(f, *add.lhs()) == Some(1) {
-                *add.rhs()
-            } else {
-                return None;
-            };
-            // The counter cannot wrap before it reaches a u32 bound.
-            if f.dfg.value_ty(index) != Type::I256 {
-                return None;
-            }
-            let counter = f.dfg.value_inst(index)?;
-            if f.layout.inst_block(counter) != header {
-                return None;
-            }
-            let args = f.dfg.cast_phi(counter)?.args();
-            if args.len() == 2
-                && args.contains(&(*lt.lhs(), latch))
-                && args
-                    .iter()
-                    .any(|&(v, p)| p == entry && value_imm_u32(f, v) == Some(0))
-            {
-                return Some((base, limit.saturating_sub(1).checked_mul(stride)?));
-            }
-        }
-        None
+        [(a, b), (b, a)]
+            .into_iter()
+            .find_map(|(&(base, entry), &(next, latch))| {
+                let (_, step) = detect_basic_iv_step(f, value, next)?;
+                let stride = u32::try_from(step.signed_step_i64()?).ok()?;
+                let EvmInstKind::Br(br) = self.resolve(f.layout.last_inst_of(latch)?) else {
+                    return None;
+                };
+                if *br.nz_dest() != header || *br.z_dest() == header {
+                    return None;
+                }
+                let EvmInstKind::Lt(lt) = self.resolve(f.dfg.value_inst(*br.cond())?) else {
+                    return None;
+                };
+                let limit = value_imm_u32(f, *lt.rhs())?;
+                let EvmInstKind::Add(add) = self.resolve(f.dfg.value_inst(*lt.lhs())?) else {
+                    return None;
+                };
+                let index = if value_imm_u32(f, *add.rhs()) == Some(1) {
+                    *add.lhs()
+                } else if value_imm_u32(f, *add.lhs()) == Some(1) {
+                    *add.rhs()
+                } else {
+                    return None;
+                };
+                // The counter cannot wrap before it reaches a u32 bound.
+                if f.dfg.value_ty(index) != Type::I256 {
+                    return None;
+                }
+                let counter = f.dfg.value_inst(index)?;
+                if f.layout.try_inst_block(counter)? != header {
+                    return None;
+                }
+                let args = f.dfg.cast_phi(counter)?.args();
+                if args.len() == 2
+                    && args.contains(&(*lt.lhs(), latch))
+                    && args
+                        .iter()
+                        .any(|&(v, p)| p == entry && value_imm_u32(f, v) == Some(0))
+                {
+                    Some((base, limit.saturating_sub(1).checked_mul(stride)?))
+                } else {
+                    None
+                }
+            })
     }
 
     fn derived_offset_range_impl(

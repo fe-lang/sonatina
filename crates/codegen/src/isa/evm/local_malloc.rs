@@ -660,6 +660,28 @@ block2:
     br v7 block1 block3;
 block3:
     evm_stop;"#;
+        // A single iteration still writes one full word at offset 10.
+        let once = run.replace("lt v5 3.i256", "lt v5 1.i256");
+        for (size, remaining) in [(42, 0), (41, 1)] {
+            let body = once.replace("82.i256", &format!("{size}.i256"));
+            assert_eq!(run_promotion(&body, "").0.len(), remaining);
+        }
+        let narrow = run
+            .replace("v3.i256", "v3.i8")
+            .replace("0.i256 block0", "0.i8 block0")
+            .replace("v5.i256 = add v3 1.i256", "v5.i8 = add v3 1.i8")
+            .replace("lt v5 3.i256", "lt v5 3.i8");
+        assert_eq!(run_promotion(&narrow, "").0.len(), 1);
+
+        // The lower bound must survive the counted increment too.
+        for (delta, remaining) in [(10, 0), (11, 1)] {
+            let body = run.replace(
+                "mstore v4",
+                &format!("v8.i256 = sub v4 {delta}.i256;\n    mstore v8"),
+            );
+            assert_eq!(run_promotion(&body, "").0.len(), remaining);
+        }
+
         // Three overlapping word stores at offsets 10, 30 and 50.
         for (from, to) in [
             ("82.i256", "82.i256"),
@@ -675,6 +697,7 @@ block3:
             ("lt v5 3.i256", "lt v3 3.i256"),
             ("lt v5 3.i256", "lt v5 4294967295.i256"),
             ("br v7 block1 block3", "br v7 block3 block1"),
+            ("br v7 block1 block3", "br v7 block1 block1"),
             ("add v3 1.i256", "add v3 0.i256"),
             ("(0.i256 block0)", "(-1.i256 block0)"),
             ("(v5 block2)", "(v3 block2)"),
@@ -682,6 +705,42 @@ block3:
             ("evm_stop;", "mstore v6 9.i256 i256;\n    evm_stop;"),
         ] {
             assert_eq!(run_promotion(&run.replace(from, to), "").0.len(), 1, "{to}");
+        }
+    }
+
+    #[test]
+    fn nested_counted_pointers_compose_only_with_a_bounded_base() {
+        // Two rows of three overlapping stores. The last starts at 60 + 40.
+        let run = r#"block0:
+    v0.*i8 = evm_malloc 132.i256;
+    v1.i256 = ptr_to_int v0 i256;
+    jump block1;
+block1:
+    v2.i256 = phi (0.i256 block0) (v9 block3);
+    v3.i256 = phi (v1 block0) (v10 block3);
+    jump block2;
+block2:
+    v4.i256 = phi (0.i256 block1) (v6 block2);
+    v5.i256 = phi (v3 block1) (v7 block2);
+    mstore v5 7.i256 i256;
+    v6.i256 = add v4 1.i256;
+    v7.i256 = add v5 20.i256;
+    v8.i1 = lt v6 3.i256;
+    br v8 block2 block3;
+block3:
+    v9.i256 = add v2 1.i256;
+    v10.i256 = add v3 60.i256;
+    v11.i1 = lt v9 2.i256;
+    br v11 block1 block4;
+block4:
+    evm_stop;"#;
+        assert_eq!(run_promotion(run, "").0.len(), 0);
+        for (from, to) in [
+            ("132.i256", "131.i256"),
+            // A loop-carried inner result makes the base itself cyclic.
+            ("(v10 block3)", "(v7 block3)"),
+        ] {
+            assert_eq!(run_promotion(&run.replace(from, to), "").0.len(), 1);
         }
     }
 
