@@ -23,7 +23,7 @@ use super::{
 use crate::{
     isa::evm::{EvmBackend, collect_unsupported_evm_calls, is_runtime_section_name},
     machinst::{
-        assemble::CodeUnitOwner,
+        assemble::{CodeUnitOwner, LayoutError},
         lower::{
             SectionWorkModule, build_section_membership, compute_section_function_emission_order,
         },
@@ -532,10 +532,7 @@ fn compile_section(
         }]
     };
 
-    let compile_with_backend = |active_backend: &EvmBackend| -> Result<
-        super::artifact::SectionArtifact,
-        Vec<ObjectCompileError>,
-    > {
+    let lower_and_link = |active_backend: &EvmBackend| -> Result<_, Vec<ObjectCompileError>> {
         let prepared = {
             let _span =
                 trace_span!("sonatina.codegen.object.prepare_section_work_module").entered();
@@ -611,7 +608,7 @@ fn compile_section(
             section = %section_name.0
         )
         .entered();
-        link_section(
+        Ok(link_section(
             active_backend,
             &prepared,
             object_name,
@@ -619,8 +616,26 @@ fn compile_section(
             &embeds,
             section_name,
             opts,
-        )
-        .map_err(|e| match e {
+        ))
+    };
+    let compile_with_backend = |active_backend: &EvmBackend| {
+        let mut result = lower_and_link(active_backend)?;
+        // Table offsets are only known after final layout. Retry just this
+        // section from the original IR, keeping the same optimization policy.
+        if matches!(
+            result,
+            Err(LinkSectionError::Layout(
+                LayoutError::JumpTableOffsetOverflow { .. }
+            ))
+        ) {
+            result = lower_and_link(&active_backend.without_jump_tables())?;
+        }
+        result.map_err(|e| match e {
+            LinkSectionError::Layout(error) => vec![ObjectCompileError::LinkError {
+                object: object_name.clone(),
+                section: section_name.clone(),
+                message: error.to_string(),
+            }],
             LinkSectionError::Backend { func, error } => {
                 vec![ObjectCompileError::BackendError {
                     object: object_name.clone(),

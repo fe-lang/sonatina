@@ -456,7 +456,19 @@ fn form_switch(
                 .filter(|(idx, _)| *idx != default)
                 .any(|(_, (_, _, values))| values.iter().any(|k| k >= max_entries));
         let standard_ok = keys_in_range
-            && qualifies_for_dense_jump_table(func, value, keys as usize, tests, reachable_targets);
+            && qualifies_for_dense_jump_table(func, value, keys as usize, tests, reachable_targets)
+            && jt_mode.admits_keys(keys as usize, Some(root_max))
+            && (jt_mode != DenseJumpTableMode::Compact
+                || packed_tree_is_profitable(
+                    func,
+                    root,
+                    &root_test,
+                    &region,
+                    &targets,
+                    default,
+                    tests,
+                    RunsTarget::Finite(0),
+                ));
         let four_target_ok = !standard_ok
             && jt_mode.four_target_runs().is_some_and(|runs| {
                 qualifies_for_four_target_tree(
@@ -641,8 +653,7 @@ fn qualifies_for_four_target_tree(
 
     // Price the actual decision tree paths against the conservative uncompressed
     // Abs16 jump table plus any newly created phi edge blocks.
-    if !four_target_tree_is_profitable(func, root, root_test, region, targets, default, tests, runs)
-    {
+    if !packed_tree_is_profitable(func, root, root_test, region, targets, default, tests, runs) {
         return false;
     }
 
@@ -668,7 +679,7 @@ fn qualifies_for_four_target_tree(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn four_target_tree_is_profitable(
+fn packed_tree_is_profitable(
     func: &Function,
     root: BlockId,
     root_test: &Test,
@@ -681,12 +692,38 @@ fn four_target_tree_is_profitable(
     let mut block_costs: FxHashMap<BlockId, (u64, u64)> = FxHashMap::default();
     for (&block, test) in region.iter().chain(std::iter::once((&root, root_test))) {
         let has_region_child = region.contains_key(&test.nz) || region.contains_key(&test.z);
-        block_costs.insert(
-            block,
-            four_target_test_cost(func, test, has_region_child, runs),
-        );
+        block_costs.insert(block, packed_test_cost(func, test, has_region_child, runs));
     }
 
+    let mut old_bytes: u64 = block_costs.values().map(|&(_, b)| b).sum();
+    let nz_targets: FxHashSet<BlockId> = region.values().chain([root_test]).map(|t| t.nz).collect();
+    old_bytes += (nz_targets.len() as u64) * JUMPDEST_BYTES;
+
+    // Count new phi edge blocks that `form_switch` will insert when multiple
+    // reachable targets share a destination block with differing phi inputs.
+    let mut unique_dests = FxHashSet::default();
+    let mut extra_bridges = 0u64;
+    for (idx, (dest, _, values)) in targets.iter().enumerate() {
+        if idx != default && values.is_empty() {
+            continue;
+        }
+        if !unique_dests.insert(*dest) {
+            extra_bridges += 1;
+        }
+    }
+
+    // Keep the four-target model's extra byte of layout slack per bridge.
+    let destinations = unique_dests.len() as u64 + extra_bridges;
+    let new_bytes = ABS16_DISPATCH_BYTES
+        + destinations * JUMPDEST_BYTES
+        + extra_bridges * (JUMPDEST_BYTES + JUMP_BYTES);
+    if runs.is_min_size() {
+        // Leave one short jump of slack for folded tests and layout changes.
+        return new_bytes + JUMP_BYTES <= old_bytes;
+    }
+
+    // Only the four-target extension prices execution paths.
+    debug_assert_eq!(destinations, FOUR_TARGET_ENTRIES as u64);
     // Uniform distribution over the 4 reachable lanes (`0..=3`) as a documented
     // heuristic: sum the exact path gas for each input through the decision tree.
     let mut old_gas_x4: u64 = 0;
@@ -715,35 +752,14 @@ fn four_target_tree_is_profitable(
         }
     }
 
-    let mut old_bytes: u64 = block_costs.values().map(|&(_, b)| b).sum();
-    let nz_targets: FxHashSet<BlockId> = region.values().chain([root_test]).map(|t| t.nz).collect();
-    old_bytes += (nz_targets.len() as u64) * JUMPDEST_BYTES;
-
-    // Count new phi edge blocks that `form_switch` will insert when multiple
-    // reachable targets share a destination block with differing phi inputs.
-    let mut unique_dests = FxHashSet::default();
-    let mut extra_bridges = 0u64;
-    for (idx, (dest, _, values)) in targets.iter().enumerate() {
-        if idx != default && values.is_empty() {
-            continue;
-        }
-        if !unique_dests.insert(*dest) {
-            extra_bridges += 1;
-        }
-    }
-
     let new_gas_x4 = (FOUR_TARGET_ENTRIES as u64) * (ABS16_DISPATCH_GAS + JUMPDEST_GAS)
         + extra_bridges * (JUMPDEST_GAS + JUMP_GAS);
-    let new_bytes = ABS16_DISPATCH_BYTES
-        + (FOUR_TARGET_ENTRIES as u64) * JUMPDEST_BYTES
-        + extra_bridges * (JUMPDEST_BYTES + JUMP_BYTES);
-
     let gas_saved_x4 = i128::from(old_gas_x4) - i128::from(new_gas_x4);
     let bytes_added = apply_growth_margin(new_bytes as i64 - old_bytes as i64);
     runs.pays_scaled(gas_saved_x4, bytes_added, FOUR_TARGET_ENTRIES as i128)
 }
 
-fn four_target_test_cost(
+fn packed_test_cost(
     func: &Function,
     test: &Test,
     has_region_child: bool,

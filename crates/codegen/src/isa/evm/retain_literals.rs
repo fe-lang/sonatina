@@ -14,7 +14,7 @@ use sonatina_ir::{
 };
 
 use super::{
-    EvmBackend, EvmPreparedSection, OpCode, RunsTarget,
+    EvmBackend, EvmPreparedSection, LateCleanupProfile, OpCode, RunsTarget,
     emit::{dup_op, prune_redundant_opcode_sequences_post_jump_tables},
     late_block_merge::{
         create_inst, is_non_fallthrough_terminal, opcode_stack_summary, replace_block_insts,
@@ -55,7 +55,7 @@ struct EntrySlot<'a> {
 }
 
 // Use the runtime-focused end of RunsTarget's finite range when the
-// caller did not specify a price. Each retained value costs five gas
+// speed profile has no explicit price. Each retained value costs five gas
 // per region entry, so it must remove more than 250 bytes at this price.
 // Explicit policies take precedence. The existing speed recovery retry
 // clears its policy, so this price also applies to that retry.
@@ -71,7 +71,11 @@ pub(super) fn run(
     if !funcs.iter().any(|(_, f)| candidate(&f.vcode)) {
         return;
     }
-    let runs = backend.cost_policy().map_or(SPEED_PRICE, |p| p.target_runs);
+    let runs = match backend.cost_policy() {
+        Some(policy) => policy.target_runs,
+        None if backend.late_cleanup_profile == LateCleanupProfile::Size => RunsTarget::Finite(0),
+        None => SPEED_PRICE,
+    };
     if runs.is_max_runtime() {
         return;
     }
@@ -1271,10 +1275,10 @@ block0:
             }
         }
         src.push_str("    mstore 224.i256 v0 i256;\n    evm_return 160.i256 96.i256;\n}\nobject @Contract { section runtime { entry %entry; } }\n");
-        let compile = |source: &str, runs: Option<RunsTarget>, record: bool| {
+        let compile_for = |profile, source: &str, runs: Option<RunsTarget>, record: bool| {
             let parsed = sonatina_parser::parse_module(source).unwrap();
             let mut backend = osaka_backend()
-                .with_late_cleanup_profile(LateCleanupProfile::Speed)
+                .with_late_cleanup_profile(profile)
                 .with_lowering_record(record);
             if let Some(target) = runs {
                 backend = backend.with_cost_policy(EvmCostPolicy::for_target(target));
@@ -1290,6 +1294,9 @@ block0:
                 .find(|(n, _)| n.0 == "runtime")
                 .unwrap()
                 .1
+        };
+        let compile = |source: &str, runs, record| {
+            compile_for(LateCleanupProfile::Speed, source, runs, record)
         };
         let full = compile(&src, Some(RunsTarget::MaxRuntime), false).bytes;
         // Small ladders cannot justify setup at the default speed price.
@@ -1314,6 +1321,13 @@ block2:
 func private %chains() {"#,
         );
         let direct = compile(&wrapper, runs, false).bytes;
+        // Implicit size and zero runs should both outline the ladders.
+        for (source, expected) in [(&src, &outlined), (&wrapper, &direct)] {
+            for price in [None, Some(RunsTarget::Finite(0))] {
+                let art = compile_for(LateCleanupProfile::Size, source, price, true);
+                assert_eq!(&art.bytes, expected);
+            }
+        }
         use crate::object::lowering::CodeLabel;
         // Each ladder has 15 steps. Relative dispatch moves the second
         // ladder to the first. Direct dispatch moves both into the entry.

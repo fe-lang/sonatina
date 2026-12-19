@@ -227,8 +227,21 @@ fn switch_lowering_unsigned_words_and_narrow_values() {
 
 #[test]
 fn switch_lowering_automatic_profile_selection() {
+    // Sparse, unbounded switches still stay linear under Os.
     let keys: Vec<_> = (0..16).map(|index| U256::from(index * 3)).collect();
     let source = switch_source(&keys, 256);
+    let (minimum, _) = compile_switch_with_policy(
+        &source,
+        SwitchLoweringStrategy::Auto,
+        OptLevel::Os,
+        Some(EvmCostPolicy::min_size()),
+        true,
+        false,
+    );
+    assert_eq!(
+        minimum,
+        compile_switch(&source, SwitchLoweringStrategy::Linear, OptLevel::Os)
+    );
     for (level, expected) in [
         (OptLevel::O0, SwitchLoweringStrategy::Linear),
         (OptLevel::Os, SwitchLoweringStrategy::Linear),
@@ -529,6 +542,96 @@ object @Contract { section runtime { entry %entry; } }
     }
 }
 
+fn masked_switch(keys: usize) -> String {
+    let values = (0..keys).map(U256::from).collect::<Vec<_>>();
+    switch_source(&values, 256).replace("br_table v0", "v1.i256 = and v0 15.i256;\nbr_table v1")
+}
+
+#[test]
+fn size_dispatch_needs_enough_bounded_cases() {
+    for (keys, packed) in [(7, false), (8, true)] {
+        let source = masked_switch(keys);
+        let bytes = compile_switch(&source, SwitchLoweringStrategy::Auto, OptLevel::Os);
+        let linear = compile_switch(&source, SwitchLoweringStrategy::Linear, OptLevel::Os);
+        assert_eq!(has_any_jump_table(&bytes), packed);
+        if packed {
+            assert!(bytes.len() < linear.len());
+        } else {
+            assert_eq!(bytes, linear);
+        }
+        let mut harness = EvmHarness::from_runtime(&bytes);
+        for i in 0..16 {
+            let expected = if i < keys { i + 1 } else { 0 };
+            check_call(
+                &mut harness,
+                &U256::from(i).to_big_endian(),
+                U256::from(expected),
+            );
+        }
+    }
+}
+
+#[test]
+fn size_dispatch_retries_linear_for_distant_targets() {
+    // Keep the last arm beyond relative range, and put the whole switch
+    // above 64 KiB. Uncapped section compilation must still succeed.
+    let mut prefix = String::new();
+    for i in 0..500 {
+        let mut log = String::from("evm_log4 0.i256 0.i256");
+        for j in 0..4 {
+            write!(
+                log,
+                " 0x123456789abcdef0123456789abcdef0123456789abcdef0123456789abc{:04x}.i256",
+                4 * i + j
+            )
+            .unwrap();
+        }
+        writeln!(prefix, "{log};").unwrap();
+    }
+    let mut source = masked_switch(16);
+    for arm in 2..18 {
+        let block = format!("block{arm}:");
+        source = source.replace(
+            &block,
+            &format!(
+                "{block}\nevm_log1 0.i256 0.i256 0x123456789abcdef0123456789abcdef0{arm:02x}.i256;"
+            ),
+        );
+    }
+    let auto = |src| {
+        compile_switch_with_policy(
+            src,
+            SwitchLoweringStrategy::Auto,
+            OptLevel::Os,
+            None,
+            true,
+            false,
+        )
+        .0
+    };
+    let b = auto(&source);
+    assert!(has_abs16_jump_table(&b));
+    let large = source.replace(
+        "v0.i256 = evm_calldata_load",
+        &format!("{prefix}v0.i256 = evm_calldata_load"),
+    );
+    let result = auto(&large);
+    assert!(result.len() > u16::MAX as usize);
+    assert!(!has_any_jump_table(&result));
+    assert_eq!(
+        result,
+        compile_switch_with_policy(
+            &large,
+            SwitchLoweringStrategy::Linear,
+            OptLevel::Os,
+            None,
+            false,
+            false
+        )
+        .0
+    );
+}
+
 #[test]
 fn switch_lowering_dense_jump_tables_revm() {
     // 1) Bounded 16-case switch (`and 15`) -> Rel8 jump table (BYTE + PC + ADD + JUMP).
@@ -556,6 +659,27 @@ fn switch_lowering_dense_jump_tables_revm() {
         "block17:\nmstore 0.i256 9999.i256 i256;\nevm_return 0.i256 32.i256;\n}\n\
          object @Contract { section runtime { entry %entry; } }\n",
     );
+    let linear = compile_switch(&bounded, SwitchLoweringStrategy::Linear, OptLevel::Os);
+    for policy in [None, Some(EvmCostPolicy::min_size())] {
+        let (small, _) = compile_switch_with_policy(
+            &bounded,
+            SwitchLoweringStrategy::Auto,
+            OptLevel::Os,
+            policy,
+            true,
+            false,
+        );
+        assert!(has_any_jump_table(&small));
+        assert!(small.len() < linear.len());
+        let mut harness = EvmHarness::from_runtime(&small);
+        for input in 0..32u64 {
+            check_call(
+                &mut harness,
+                &U256::from(input).to_big_endian(),
+                U256::from((input & 15) * 100 + 7),
+            );
+        }
+    }
     let bytes = compile_switch(&bounded, SwitchLoweringStrategy::Auto, OptLevel::O2);
     // Verify Rel8 sequence `BYTE(0x1a) PC(0x58) ADD(0x01) JUMP(0x56)` (the
     // `SWAP1` before `BYTE` may be eliminated by hoisting `PUSH32` past the index).
@@ -625,53 +749,58 @@ fn switch_lowering_dense_jump_tables_revm() {
         };
         check_call(&mut uharness, &input.to_big_endian(), expected);
     }
+}
 
-    // 3) End-to-end SwitchFormation::run_evm_dense from an i256 if/else chain.
-    let mut chain = String::from(
-        "target = \"evm-ethereum-osaka\"\n\
-         func public %entry() {\nblock0:\n\
+#[test]
+fn switch_formation_respects_the_size_cutoff() {
+    for (mask, level, packed) in [
+        (7, OptLevel::O2, true),
+        (7, OptLevel::Os, false),
+        (15, OptLevel::Os, true),
+    ] {
+        let mut chain = format!(
+            "target = \"evm-ethereum-osaka\"\n\
+         func public %entry() {{\nblock0:\n\
          v0.i256 = evm_calldata_load 0.i256;\n\
-         v1.i256 = and v0 7.i256;\n\
+         v1.i256 = and v0 {mask}.i256;\n\
          v2.i1 = eq v1 0.i256;\n\
-         br v2 block10 block1;\n",
-    );
-    for k in 1..7 {
-        let next = if k < 6 {
-            format!("block{}", k + 1)
-        } else {
-            "block17".to_string()
-        };
-        writeln!(
-            chain,
-            "block{k}:\nv{}.i1 = eq v1 {k}.i256;\nbr v{} block{} {next};",
-            10 + k,
-            10 + k,
-            10 + k
-        )
-        .unwrap();
-    }
-    for k in 0..8 {
-        writeln!(
-            chain,
-            "block{}:\nmstore 0.i256 {}.i256 i256;\nevm_return 0.i256 32.i256;",
-            10 + k,
-            k * 11 + 3
-        )
-        .unwrap();
-    }
-    chain.push_str("}\nobject @Contract { section runtime { entry %entry; } }\n");
-    let cbytes = compile_switch(&chain, SwitchLoweringStrategy::Auto, OptLevel::O2);
-    assert!(
-        cbytes.windows(4).any(|w| w == [0x1a, 0x58, 0x01, 0x56]),
-        "if/else chain should form dense switch and lower to Rel8 jump table"
-    );
-    let mut charness = EvmHarness::from_runtime(&cbytes);
-    for k in 0..16u64 {
-        check_call(
-            &mut charness,
-            &U256::from(k).to_big_endian(),
-            U256::from((k & 7) * 11 + 3),
+         br v2 block20 block1;\n",
         );
+        for k in 1..mask {
+            let next = if k < mask - 1 {
+                format!("block{}", k + 1)
+            } else {
+                format!("block{}", 20 + mask)
+            };
+            writeln!(
+                chain,
+                "block{k}:\nv{}.i1 = eq v1 {k}.i256;\nbr v{} block{} {next};",
+                20 + k,
+                20 + k,
+                20 + k
+            )
+            .unwrap();
+        }
+        for k in 0..=mask {
+            writeln!(
+                chain,
+                "block{}:\nmstore 0.i256 {}.i256 i256;\nevm_return 0.i256 32.i256;",
+                20 + k,
+                k * 11 + 3
+            )
+            .unwrap();
+        }
+        chain.push_str("}\nobject @Contract { section runtime { entry %entry; } }\n");
+        let cbytes = compile_switch(&chain, SwitchLoweringStrategy::Auto, level);
+        assert_eq!(has_any_jump_table(&cbytes), packed);
+        let mut harness = EvmHarness::from_runtime(&cbytes);
+        for k in 0..32u64 {
+            check_call(
+                &mut harness,
+                &U256::from(k).to_big_endian(),
+                U256::from((k & mask) * 11 + 3),
+            );
+        }
     }
 }
 
