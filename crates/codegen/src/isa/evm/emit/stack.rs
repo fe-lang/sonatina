@@ -420,6 +420,23 @@ fn prune_redundant_opcode_sequences_impl(
                 }
             }
 
+            // E; constant; DUP1; SWAP2 -> constant; DUP1; E'. The two
+            // copies are equal, so only E's reads of older words move.
+            if matches!(vcode.insts[insts[i]], OpCode::SWAP2)
+                && is_plain_inst(vcode, &label_targets, insts[i])
+                && let [prefix @ .., dup] = kept.as_slice()
+                && matches!(vcode.insts[*dup], OpCode::DUP1)
+                && is_plain_inst(vcode, &label_targets, *dup)
+                && let Some(width) = constant_suffix_len(vcode, &label_targets, prefix)
+                && let Some(start) =
+                    prepare_hoist(vcode, &label_targets, &prefix[..prefix.len() - width], 2)
+            {
+                kept[start..].rotate_right(width + 1);
+                changed = true;
+                i += 1;
+                continue;
+            }
+
             // E; A; PUSH B; SWAP2 -> PUSH B; A; E'. A can also be a
             // DUP of the incoming stack: B replaces E's result above
             // its source, so the DUP depth stays the same. DUP1 reads E.
@@ -455,6 +472,32 @@ fn prune_redundant_opcode_sequences_impl(
             }
             vcode.blocks[block] = list;
         }
+    }
+}
+
+// Literal pushes may have been materialized with a shift.
+fn constant_suffix_len(
+    code: &VCode<OpCode>,
+    labels: &FxHashSet<VCodeInst>,
+    insts: &[VCodeInst],
+) -> Option<usize> {
+    let push = |i| {
+        matches!(
+            classify_stack_opcode_peephole_op(code, labels, i),
+            Some(StackPeepholeOp::Push)
+        )
+    };
+    match insts {
+        [.., a] if push(*a) => Some(1),
+        [.., a, b, op]
+            if push(*a)
+                && push(*b)
+                && matches!(code.insts[*op], OpCode::SHL)
+                && is_plain_inst(code, labels, *op) =>
+        {
+            Some(3)
+        }
+        _ => None,
     }
 }
 
@@ -1292,6 +1335,52 @@ mod tests {
             block_ops(&vcode_abs, block),
             vec![OpCode::PUSH32 as u8, OpCode::DUP3 as u8]
         );
+    }
+
+    #[test]
+    fn prune_swap2_can_move_both_copies_of_a_literal() {
+        use OpCode::*;
+        let b = BlockId(0);
+        for shifted in [false, true] {
+            for depth in [14, 15] {
+                let mut code = VCode::default();
+                let read = code.add_inst_to_block(dup_op(depth - 1), None, b);
+                let mask = push_imm(&mut code, b, &[1]);
+                let and = code.add_inst_to_block(AND, None, b);
+                let mut literal = vec![push_imm(&mut code, b, &[42, 62])];
+                if shifted {
+                    literal.push(push_imm(&mut code, b, &[240]));
+                    literal.push(code.add_inst_to_block(SHL, None, b));
+                }
+                literal.push(code.add_inst_to_block(DUP1, None, b));
+                code.add_inst_to_block(SWAP2, None, b);
+                let before = block_ops(&code, b);
+                prune_redundant_opcode_sequences(&mut code, &[b]);
+                if depth == 15 {
+                    assert_eq!(block_ops(&code, b), before);
+                } else {
+                    literal.extend([read, mask, and]);
+                    assert_eq!(code.block_insns(b).collect::<Vec<_>>(), literal);
+                    assert_eq!(code.insts[read] as u8, DUP16 as u8);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prune_swap2_keeps_duplicate_of_a_relocation() {
+        use OpCode::*;
+        let b = BlockId(0);
+        let mut code = VCode::default();
+        code.add_inst_to_block(DUP2, None, b);
+        let push = code.add_inst_to_block(PUSH0, None, b);
+        let label = code.labels.push(Label::Block(b));
+        code.fixups.insert((push, VCodeFixup::Label(label)));
+        code.add_inst_to_block(DUP1, None, b);
+        code.add_inst_to_block(SWAP2, None, b);
+        let before = block_ops(&code, b);
+        prune_redundant_opcode_sequences(&mut code, &[b]);
+        assert_eq!(block_ops(&code, b), before);
     }
 
     #[test]
