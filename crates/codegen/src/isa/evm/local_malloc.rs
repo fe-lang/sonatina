@@ -1,4 +1,5 @@
-use rustc_hash::{FxHashMap, FxHashSet};
+use indexmap::IndexMap;
+use rustc_hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use sonatina_ir::{
     BlockId, Function, InstId, InstSetExt, Module, Type, Value, ValueId,
     cfg::ControlFlowGraph,
@@ -317,7 +318,8 @@ fn collect_func_promotion_state(
                 return None;
             }
             let uses = PrivateMallocUseAnalysis::new(function, module_ctx, isa, inst);
-            let mut mask_candidates = FxHashMap::default();
+            // Rewrite in first-store order when several masks share a raw word.
+            let mut mask_candidates = IndexMap::<_, _, FxBuildHasher>::default();
             for user in function.layout.iter_all_insts() {
                 if !uses.inst_uses_derived_value(user) {
                     continue;

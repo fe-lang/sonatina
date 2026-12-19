@@ -1072,6 +1072,9 @@ pub(crate) struct WordTailMask {
 }
 
 pub(crate) fn word_tail_mask(func: &Function, value: ValueId) -> Option<WordTailMask> {
+    if func.dfg.value_ty(value) != Type::I256 {
+        return None;
+    }
     let outer = func.dfg.downcast::<&Shl>(func.dfg.value_inst(value)?)?;
     let inner = func
         .dfg
