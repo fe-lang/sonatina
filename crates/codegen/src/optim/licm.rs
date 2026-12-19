@@ -23,7 +23,7 @@
 use std::iter;
 
 use rustc_hash::{FxHashMap, FxHashSet};
-use sonatina_ir::{BlockId, ControlFlowGraph, Function, InstId, ValueId};
+use sonatina_ir::{BlockId, ControlFlowGraph, Function, InstId, ValueId, inst::arith::Add};
 
 use crate::{
     cfg_edit::CfgEditor,
@@ -35,6 +35,7 @@ use crate::{
 #[derive(Debug)]
 pub struct LicmSolver {
     invariants: Vec<InstId>,
+    add_candidates: Vec<InstId>,
 }
 
 #[derive(Clone, Copy)]
@@ -50,11 +51,13 @@ impl LicmSolver {
     pub fn new() -> Self {
         Self {
             invariants: Vec::default(),
+            add_candidates: Vec::default(),
         }
     }
 
     pub fn clear(&mut self) {
         self.invariants.clear();
+        self.add_candidates.clear();
     }
 
     /// Run loop invariant code motion ont the function.
@@ -94,12 +97,34 @@ impl LicmSolver {
                 },
             );
 
-            if !self.invariants.is_empty() {
+            if !self.invariants.is_empty() || !self.add_candidates.is_empty() {
                 if let Some(preheader) = self.create_preheader(func, cfg, lpt, lp) {
                     self.hoist_invariants(func, preheader);
-                    changed = true;
+                    changed |= !self.invariants.is_empty();
+                    // Walk in definition order. Re-match after each move since
+                    // a longer chain may now have a different invariant base.
+                    for &outer in &self.add_candidates {
+                        if let Some((inner, base, offset, index)) = split_add(func, lpt, lp, outer)
+                        {
+                            let sum = func.dfg.inst_result(inner).unwrap();
+                            func.dfg.replace_inst(
+                                inner,
+                                Box::new(Add::new_unchecked(func.inst_set(), base, offset)),
+                            );
+                            func.dfg.replace_inst(
+                                outer,
+                                Box::new(Add::new_unchecked(func.inst_set(), sum, index)),
+                            );
+                            func.layout.remove_inst(inner);
+                            func.layout.insert_inst_before(
+                                inner,
+                                func.layout.last_inst_of(preheader).unwrap(),
+                            );
+                            changed = true;
+                        }
+                    }
                 }
-                self.invariants.clear();
+                self.clear();
             }
         }
         changed
@@ -158,6 +183,9 @@ impl LicmSolver {
                 if self.is_invariant(func, ctx, &loop_var, inst, guaranteed) {
                     self.invariants.push(inst);
                 } else {
+                    if split_add(func, ctx.lpt, ctx.lp, inst).is_some() {
+                        self.add_candidates.push(inst);
+                    }
                     loop_var.extend(func.dfg.inst_results(inst).iter().copied());
                 }
                 reached &= !func.dfg.may_transfer_control(inst);
@@ -246,6 +274,44 @@ impl LicmSolver {
             func.layout.remove_inst(invariant);
             func.layout.insert_inst_before(invariant, last_inst);
         }
+    }
+}
+
+/// Match a wrapping sum of a loop-varying index, a base and a constant.
+/// Reuse the single-use inner add so the rewrite never duplicates arithmetic.
+fn split_add(
+    func: &Function,
+    lpt: &LoopTree,
+    lp: Loop,
+    outer: InstId,
+) -> Option<(InstId, ValueId, ValueId, ValueId)> {
+    let split = |inst| {
+        let add = func.dfg.downcast::<&Add>(inst)?;
+        let (a, b) = (*add.lhs(), *add.rhs());
+        let varies = |v| {
+            func.dfg
+                .value_inst(v)
+                .is_some_and(|i| lpt.is_in_loop(func.layout.inst_block(i), lp))
+        };
+        match (varies(a), varies(b)) {
+            (true, false) => Some((a, b)),
+            (false, true) => Some((b, a)),
+            _ => None,
+        }
+    };
+    let (sum, a) = split(outer)?;
+    let inner = func.dfg.value_inst(sum)?;
+    if func.dfg.users_num(sum) != 1
+        || func.layout.inst_block(inner) != func.layout.inst_block(outer)
+    {
+        return None;
+    }
+    let (index, b) = split(inner)?;
+    if func.dfg.value_imm(b).is_some() {
+        Some((inner, a, b, index))
+    } else {
+        func.dfg.value_imm(a)?;
+        Some((inner, b, a, index))
     }
 }
 
