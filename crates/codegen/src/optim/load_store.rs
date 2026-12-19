@@ -1051,14 +1051,28 @@ fn masked_store_tail(
         return None;
     }
     let store = func.dfg.downcast::<&Mstore>(inst)?;
-    let outer = func
-        .dfg
-        .downcast::<&Shl>(func.dfg.value_inst(*store.value())?)?;
     // Reusing the unmasked word should eliminate the mask. Otherwise both
     // words could stay live across the store.
     if func.dfg.users_num(*store.value()) != 1 || store.addr() == store.value() {
         return None;
     }
+    let mask = word_tail_mask(func, *store.value())?;
+    let mut tail = key.range();
+    tail.bytes = i64::from(mask.tail_bytes);
+    tail.offset = tail.offset.checked_add(32 - tail.bytes)?;
+    let new = Mstore::new_unchecked(func.inst_set(), *store.addr(), mask.raw, Type::I256);
+    Some((new, tail))
+}
+
+/// An EVM word with its low bits cleared by equal logical shifts.
+pub(crate) struct WordTailMask {
+    pub raw: ValueId,
+    pub shifted: ValueId,
+    pub tail_bytes: u32,
+}
+
+pub(crate) fn word_tail_mask(func: &Function, value: ValueId) -> Option<WordTailMask> {
+    let outer = func.dfg.downcast::<&Shl>(func.dfg.value_inst(value)?)?;
     let inner = func
         .dfg
         .downcast::<&Shr>(func.dfg.value_inst(*outer.value())?)?;
@@ -1069,12 +1083,12 @@ fn masked_store_tail(
     {
         return None;
     }
-    // Include a partially masked byte in the proof too.
-    let mut tail = key.range();
-    tail.bytes = (shift.trunc_to_i64() + 7) / 8;
-    tail.offset = tail.offset.checked_add(32 - tail.bytes)?;
-    let new = Mstore::new_unchecked(func.inst_set(), *store.addr(), *inner.value(), Type::I256);
-    Some((new, tail))
+    Some(WordTailMask {
+        raw: *inner.value(),
+        shifted: *outer.value(),
+        // Include a partially masked byte in the proof too.
+        tail_bytes: (shift.trunc_to_i64() as u32).div_ceil(8),
+    })
 }
 
 /// Whether `key` lies in an allocation the function makes itself, which no
