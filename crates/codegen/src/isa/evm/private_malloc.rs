@@ -1,7 +1,7 @@
 use crate::analysis::induction::detect_basic_iv_step;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sonatina_ir::{
-    Function, InstId, InstSetExt, Module, Type, Value, ValueId,
+    BlockId, Function, InstId, InstSetExt, Module, Type, Value, ValueId,
     inst::evm::inst_set::EvmInstKind,
     isa::{Isa, evm::Evm},
     module::{FuncRef, ModuleCtx},
@@ -600,14 +600,13 @@ impl<'a> PrivateMallocUseAnalysis<'a> {
         .0
     }
 
-    /// Strength reduction can turn base + i * stride into a second phi:
-    /// (ptr, i) starts at (base, 0) and advances by (stride, 1) only
-    /// when i + 1 < limit. Match both phis by edge, irrespective of order.
+    /// Strength reduction can turn base + i * stride into a second phi.
+    /// Match the pointer and zero-based counter on the same two edges.
     fn counted_pointer(&self, value: ValueId, inst: InstId) -> Option<(ValueId, u32)> {
-        if self.function.dfg.value_ty(value) != Type::I256 {
+        let f = self.function;
+        if f.dfg.value_ty(value) != Type::I256 {
             return None;
         }
-        let f = self.function;
         let header = f.layout.try_inst_block(inst)?;
         let [a, b] = f.dfg.cast_phi(inst)?.args().as_slice() else {
             return None;
@@ -617,46 +616,101 @@ impl<'a> PrivateMallocUseAnalysis<'a> {
             .find_map(|(&(base, entry), &(next, latch))| {
                 let (_, step) = detect_basic_iv_step(f, value, next)?;
                 let stride = u32::try_from(step.signed_step_i64()?).ok()?;
-                let EvmInstKind::Br(br) = self.resolve(f.layout.last_inst_of(latch)?) else {
-                    return None;
-                };
-                if *br.nz_dest() != header || *br.z_dest() == header {
-                    return None;
-                }
-                let EvmInstKind::Lt(lt) = self.resolve(f.dfg.value_inst(*br.cond())?) else {
-                    return None;
-                };
-                let limit = value_imm_u32(f, *lt.rhs())?;
-                let EvmInstKind::Add(add) = self.resolve(f.dfg.value_inst(*lt.lhs())?) else {
-                    return None;
-                };
-                let index = if value_imm_u32(f, *add.rhs()) == Some(1) {
-                    *add.lhs()
-                } else if value_imm_u32(f, *add.lhs()) == Some(1) {
-                    *add.rhs()
-                } else {
-                    return None;
-                };
-                // The counter cannot wrap before it reaches a u32 bound.
-                if f.dfg.value_ty(index) != Type::I256 {
-                    return None;
-                }
-                let counter = f.dfg.value_inst(index)?;
-                if f.layout.try_inst_block(counter)? != header {
-                    return None;
-                }
-                let args = f.dfg.cast_phi(counter)?.args();
-                if args.len() == 2
-                    && args.contains(&(*lt.lhs(), latch))
-                    && args
-                        .iter()
-                        .any(|&(v, p)| p == entry && value_imm_u32(f, v) == Some(0))
-                {
-                    Some((base, limit.saturating_sub(1).checked_mul(stride)?))
-                } else {
-                    None
-                }
+                let last = self.last_counter_value(header, entry, latch)?;
+                Some((base, last.checked_mul(stride)?))
             })
+    }
+
+    fn last_counter_value(&self, header: BlockId, entry: BlockId, latch: BlockId) -> Option<u32> {
+        let f = self.function;
+        if entry == latch || entry == header {
+            return None;
+        }
+        let (br, at_header) = match self.resolve(f.layout.last_inst_of(latch)?) {
+            EvmInstKind::Br(br) if *br.nz_dest() == header && *br.z_dest() != header => (br, false),
+            EvmInstKind::Jump(jump) if *jump.dest() == header && latch != header => {
+                let EvmInstKind::Br(br) = self.resolve(f.layout.last_inst_of(header)?) else {
+                    return None;
+                };
+                (br, true)
+            }
+            _ => return None,
+        };
+        let EvmInstKind::Lt(lt) = self.resolve(f.dfg.value_inst(*br.cond())?) else {
+            return None;
+        };
+        let limit = value_imm_u32(f, *lt.rhs())?;
+        let tested = *lt.lhs();
+        let index = if at_header {
+            tested
+        } else {
+            self.increment_input(tested)?
+        };
+        // A word-sized counter cannot wrap before reaching a u32 limit.
+        let counter = f.dfg.value_inst(index)?;
+        if f.dfg.value_ty(index) != Type::I256 || f.layout.try_inst_block(counter)? != header {
+            return None;
+        }
+        let args = f.dfg.cast_phi(counter)?.args();
+        if args.len() != 2
+            || !args
+                .iter()
+                .any(|&(v, p)| p == entry && value_imm_u32(f, v) == Some(0))
+        {
+            return None;
+        }
+        let &(next, _) = args.iter().find(|(_, p)| *p == latch)?;
+        if !at_header {
+            // The rotated loop always executes once and tests i + 1.
+            return (next == tested).then(|| limit.saturating_sub(1));
+        }
+        if self.increment_input(next)? != index || br.nz_dest() == br.z_dest() {
+            return None;
+        }
+        // If the false edge can reach the latch without another header
+        // visit, the counter could keep advancing after the test failed.
+        // The pointer phi itself is visible on exit, where i == limit.
+        self.excludes_latch(*br.z_dest(), header, latch)
+            .then_some(limit)
+    }
+
+    fn excludes_latch(&self, exit: BlockId, header: BlockId, latch: BlockId) -> bool {
+        let mut work = vec![exit];
+        let mut seen = FxHashSet::default();
+        let mut budget = MAX_OFFSET_QUERY_VISITS;
+        while let Some(block) = work.pop() {
+            if block == latch {
+                return false;
+            }
+            if block == header || !seen.insert(block) {
+                continue;
+            }
+            let Some(term) = self.function.layout.last_inst_of(block) else {
+                return false;
+            };
+            if let Some(branch) = self.function.dfg.branch_info(term) {
+                let dests = branch.dests();
+                let Some(remaining) = budget.checked_sub(dests.len()) else {
+                    return false;
+                };
+                budget = remaining;
+                work.extend(dests);
+            }
+        }
+        true
+    }
+
+    fn increment_input(&self, value: ValueId) -> Option<ValueId> {
+        let f = self.function;
+        let EvmInstKind::Add(add) = self.resolve(f.dfg.value_inst(value)?) else {
+            return None;
+        };
+        let (a, b) = (*add.lhs(), *add.rhs());
+        if value_imm_u32(f, b) == Some(1) {
+            Some(a)
+        } else {
+            (value_imm_u32(f, a) == Some(1)).then_some(b)
+        }
     }
 
     fn derived_offset_range_impl(
