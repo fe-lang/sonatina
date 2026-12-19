@@ -8,7 +8,10 @@
 //! After caching, identical ladders may also share their executable steps
 //! when the selected runs target pays for the extra return jumps.
 use rustc_hash::{FxHashMap, FxHashSet};
-use sonatina_ir::{BlockId, module::FuncRef};
+use sonatina_ir::{
+    BlockId, ControlFlowGraph, Function, Linkage,
+    module::{FuncHints, FuncRef},
+};
 
 use super::{
     EvmBackend, EvmPreparedSection, OpCode, RunsTarget,
@@ -83,9 +86,63 @@ pub(super) fn run(
     {
         return;
     }
+    let module = prepared.module();
+    // The fallback speed price is a heuristic, not a requested lifetime.
+    let counts = if backend.cost_policy().is_some() && !runs.is_min_size() {
+        module.func_store.view(funcs[0].0, sequential_calls)
+    } else {
+        FxHashMap::default()
+    };
     retain_section(funcs, direct, |f| {
-        runs.for_func_hints(prepared.module().ctx.func_hints(f))
+        helper_price(
+            runs,
+            module.ctx.func_linkage(f),
+            module.ctx.func_hints(f),
+            counts.get(&f).copied().unwrap_or(1),
+        )
     });
+}
+
+fn helper_price(runs: RunsTarget, linkage: Linkage, hints: FuncHints, calls: u64) -> RunsTarget {
+    if let RunsTarget::Finite(n) = runs
+        && linkage == Linkage::Private
+        && !hints.contains(FuncHints::COLD)
+    {
+        return RunsTarget::Finite(n.saturating_mul(calls));
+    }
+    runs.for_func_hints(hints)
+}
+
+/// Estimate direct calls on the path reaching the last site in this entry.
+/// Earlier sites must dominate later ones. Early exits can skip a suffix.
+/// Do not add up mutually exclusive sites or guess a loop trip count.
+/// The headroom check already excludes recursive sections.
+fn sequential_calls(entry: &Function) -> FxHashMap<FuncRef, u64> {
+    let mut cfg = ControlFlowGraph::new();
+    cfg.compute(entry);
+    let mut dom = crate::domtree::DomTree::new();
+    dom.compute(&cfg);
+    let mut loops = crate::loop_analysis::LoopTree::new();
+    loops.compute(&cfg, &dom);
+    let mut sites = FxHashMap::default();
+    for &block in dom.rpo() {
+        for inst in entry.layout.iter_inst(block) {
+            let Some(call) = entry.dfg.call_info(inst) else {
+                continue;
+            };
+            let (prev, count) = sites.entry(call.callee()).or_insert((block, Some(0u64)));
+            if loops.loop_of_block(block).is_some() || !dom.dominates(*prev, block) {
+                *count = None;
+            } else if let Some(n) = count {
+                *n += 1;
+            }
+            *prev = block;
+        }
+    }
+    sites
+        .into_iter()
+        .filter_map(|(f, (_, count))| Some((f, count.filter(|&n| n > 1)?)))
+        .collect()
 }
 
 fn retain_section(
@@ -1088,6 +1145,69 @@ mod tests {
         }
         // With one spare slot the table saves 30 bytes vs 27 for the literal.
         assert_eq!(v.fixups.values().count(), 1);
+    }
+
+    #[test]
+    fn count_only_sequential_entry_calls() {
+        for (body, expected) in [
+            ("call %helper; return;", None),
+            ("call %helper; call %helper; call %helper; return;", Some(3)),
+            (
+                "call %helper; br v0 block1 block2; block1: call %helper; call %helper; return; block2: return;",
+                Some(3),
+            ),
+            (
+                "br v0 block1 block2; block1: call %helper; return; block2: call %helper; return;",
+                None,
+            ),
+            (
+                "call %helper; jump block1; block1: call %helper; br v0 block1 block2; block2: return;",
+                None,
+            ),
+        ] {
+            let body = body.replace("; ", ";\n    ").replace(": ", ":\n    ");
+            let source = format!(
+                r#"target = "evm-ethereum-osaka"
+func private %helper() {{
+block0:
+    return;
+}}
+func public %entry(v0.i1) {{
+block0:
+    {body}
+}}
+"#
+            );
+            let module = sonatina_parser::parse_module(&source).unwrap().module;
+            let entry = module
+                .funcs()
+                .into_iter()
+                .find(|&f| module.ctx.func_sig(f, |s| s.name() == "entry"))
+                .unwrap();
+            let counts = module.func_store.view(entry, sequential_calls);
+            assert_eq!(counts.values().next().copied(), expected, "{body}");
+        }
+    }
+
+    #[test]
+    fn price_runtime_only_for_repeated_hot_private_calls() {
+        use RunsTarget::{Finite, MaxRuntime};
+        let price = |runs, count| helper_price(runs, Linkage::Private, FuncHints::empty(), count);
+        // Save 5768 bytes once at a cost of 400 gas per invocation.
+        assert!(price(Finite(961), 3).pays(-400, -5768));
+        assert!(!price(Finite(962), 3).pays(-400, -5768));
+        assert!(price(Finite(962), 1).pays(-400, -5768));
+        assert_eq!(price(Finite(0), 3), Finite(0));
+        assert_eq!(price(MaxRuntime, 3), MaxRuntime);
+        assert_eq!(price(Finite(u64::MAX), 3), Finite(u64::MAX));
+        assert_eq!(
+            helper_price(Finite(320), Linkage::Private, FuncHints::COLD, 3),
+            Finite(20)
+        );
+        assert_eq!(
+            helper_price(Finite(320), Linkage::Public, FuncHints::empty(), 3),
+            Finite(320)
+        );
     }
 
     // The two low nibbles independently select the starting steps of
