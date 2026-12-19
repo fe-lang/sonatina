@@ -239,7 +239,7 @@ fn prune_redundant_opcode_sequences_impl(
     let label_targets = super::layout::referenced_insn_label_targets(vcode);
 
     for block in block_order.iter().copied() {
-        let insts: Vec<VCodeInst> = vcode.block_insns(block).collect();
+        let mut insts: Vec<VCodeInst> = vcode.block_insns(block).collect();
         if insts.len() < 2 {
             continue;
         }
@@ -248,6 +248,22 @@ fn prune_redundant_opcode_sequences_impl(
         let mut changed = false;
         let mut i = 0usize;
         while i < insts.len() {
+            // DUP2 SWAP1 maps [a,b,..] to [a,b,b,..]. If the third
+            // word survives untouched until POP, keep the original pair.
+            if matches!(vcode.insts[insts[i]], OpCode::DUP2)
+                && i + 1 < insts.len()
+                && matches!(vcode.insts[insts[i + 1]], OpCode::SWAP1)
+                && is_plain_inst(vcode, &label_targets, insts[i])
+                && is_plain_inst(vcode, &label_targets, insts[i + 1])
+                && let Some(len) = drop_unused_copy(vcode, &label_targets, &insts[i + 2..])
+            {
+                // Bring the POP next to the two discarded instructions so
+                // the remaining window still goes through the other rules.
+                insts[i + 2..=i + 2 + len].rotate_right(1);
+                i += 3;
+                changed = true;
+                continue;
+            }
             if i + 1 < insts.len() {
                 let push = insts[i];
                 let eq = insts[i + 1];
@@ -420,6 +436,23 @@ fn prune_redundant_opcode_sequences_impl(
                 }
             }
 
+            // E; constant; DUP1; SWAP2 -> constant; DUP1; E'. The two
+            // copies are equal, so only E's reads of older words move.
+            if matches!(vcode.insts[insts[i]], OpCode::SWAP2)
+                && is_plain_inst(vcode, &label_targets, insts[i])
+                && let [prefix @ .., dup] = kept.as_slice()
+                && matches!(vcode.insts[*dup], OpCode::DUP1)
+                && is_plain_inst(vcode, &label_targets, *dup)
+                && let Some(width) = constant_suffix_len(vcode, &label_targets, prefix)
+                && let Some(start) =
+                    prepare_hoist(vcode, &label_targets, &prefix[..prefix.len() - width], 2)
+            {
+                kept[start..].rotate_right(width + 1);
+                changed = true;
+                i += 1;
+                continue;
+            }
+
             // E; A; PUSH B; SWAP2 -> PUSH B; A; E'. A can also be a
             // DUP of the incoming stack: B replaces E's result above
             // its source, so the DUP depth stays the same. DUP1 reads E.
@@ -455,6 +488,77 @@ fn prune_redundant_opcode_sequences_impl(
             }
             vcode.blocks[block] = list;
         }
+    }
+}
+
+fn drop_unused_copy(
+    code: &mut VCode<OpCode>,
+    labels: &FxHashSet<VCodeInst>,
+    suffix: &[VCodeInst],
+) -> Option<usize> {
+    use super::super::late_block_merge::{is_non_fallthrough_terminal, opcode_stack_summary};
+    // Track the words above the redundant copy. A DUP may read
+    // below it, but no other instruction may reach it. Commit the
+    // depth adjustments only once we find the matching POP.
+    let mut height = 2u16;
+    let mut reads = SmallVec::<[(VCodeInst, u8); 4]>::new();
+    for (n, &i) in suffix.iter().take(MAX_STACK_PEEPHOLE_WINDOW).enumerate() {
+        let op = code.insts[i];
+        // Stay within a straight-line region. Avoid changing the gas
+        // spent between a GAS observation and the end of this window.
+        if labels.contains(&i)
+            || code.fixups.get(i).is_some()
+            || is_non_fallthrough_terminal(op)
+            || matches!(
+                op,
+                OpCode::JUMPDEST | OpCode::JUMPI | OpCode::PC | OpCode::GAS
+            )
+        {
+            return None;
+        }
+        if height == 0 && matches!(op, OpCode::POP) {
+            for (inst, depth) in reads {
+                code.insts[inst] = dup_op(depth - 2);
+            }
+            return Some(n);
+        }
+        let effect = opcode_stack_summary(op);
+        if effect.min_before > height {
+            if effect.min_before == height + 1
+                || !(OpCode::DUP1 as u8..=OpCode::DUP16 as u8).contains(&(op as u8))
+            {
+                return None;
+            }
+            reads.push((i, effect.min_before as u8));
+        }
+        height = height.checked_add_signed(effect.delta)?;
+    }
+    None
+}
+
+// Literal pushes may have been materialized with a shift.
+fn constant_suffix_len(
+    code: &VCode<OpCode>,
+    labels: &FxHashSet<VCodeInst>,
+    insts: &[VCodeInst],
+) -> Option<usize> {
+    let push = |i| {
+        matches!(
+            classify_stack_opcode_peephole_op(code, labels, i),
+            Some(StackPeepholeOp::Push)
+        )
+    };
+    match insts {
+        [.., a] if push(*a) => Some(1),
+        [.., a, b, op]
+            if push(*a)
+                && push(*b)
+                && matches!(code.insts[*op], OpCode::SHL)
+                && is_plain_inst(code, labels, *op) =>
+        {
+            Some(3)
+        }
+        _ => None,
     }
 }
 
@@ -1292,6 +1396,131 @@ mod tests {
             block_ops(&vcode_abs, block),
             vec![OpCode::PUSH32 as u8, OpCode::DUP3 as u8]
         );
+    }
+
+    #[test]
+    fn prune_discarded_copy_updates_outer_reads_only_on_success() {
+        use OpCode::*;
+        let block = BlockId(0);
+        for op in [DUP1, DUP2, DUP3, ADD, SWAP1, JUMPDEST, JUMP, JUMPI, PC, GAS] {
+            let mut code = VCode::default();
+            // After BYTE one result is above the word to be discarded.
+            for step in [DUP2, SWAP1, BYTE, DUP4, ADD, op, ADD, POP, POP] {
+                code.add_inst_to_block(step, None, block);
+            }
+            let before = block_ops(&code, block);
+            prune_redundant_opcode_sequences(&mut code, &[block]);
+            if matches!(op, DUP1 | DUP3) {
+                let next = if matches!(op, DUP1) { DUP1 } else { DUP2 };
+                assert_eq!(
+                    block_ops(&code, block),
+                    [BYTE, DUP3, ADD, next, ADD, POP].map(|v| v as u8)
+                );
+            } else {
+                assert_eq!(block_ops(&code, block), before);
+            }
+        }
+    }
+
+    #[test]
+    fn prune_discarded_copy_still_simplifies_the_inner_expression() {
+        use OpCode::*;
+        let b = BlockId(0);
+        let mut code = VCode::default();
+        for op in [DUP2, SWAP1, ADD, PUSH0, EQ, POP, POP] {
+            code.add_inst_to_block(op, None, b);
+        }
+        prune_redundant_opcode_sequences(&mut code, &[b]);
+        assert_eq!(block_ops(&code, b), [ADD, ISZERO, POP].map(|op| op as u8));
+    }
+
+    #[test]
+    fn prune_discarded_copy_respects_search_window() {
+        use OpCode::*;
+        let b = BlockId(0);
+        for extra in 0..=1 {
+            let mut code = VCode::default();
+            for op in [DUP2, SWAP1, ADD, DUP16, ADD] {
+                code.add_inst_to_block(op, None, b);
+            }
+            // Three instructions above, then a string of NOTs and two POPs.
+            for _ in 0..MAX_STACK_PEEPHOLE_WINDOW - 5 + extra {
+                code.add_inst_to_block(NOT, None, b);
+            }
+            code.add_inst_to_block(POP, None, b);
+            code.add_inst_to_block(POP, None, b);
+            let before = block_ops(&code, b);
+            prune_redundant_opcode_sequences(&mut code, &[b]);
+            if extra == 0 {
+                let mut expected = before[2..before.len() - 1].to_vec();
+                expected[1] = DUP15 as u8;
+                assert_eq!(block_ops(&code, b), expected);
+            } else {
+                assert_eq!(block_ops(&code, b), before);
+            }
+        }
+    }
+
+    #[test]
+    fn prune_discarded_copy_keeps_targeted_instructions() {
+        use OpCode::*;
+        let b = BlockId(0);
+        for target in 0..5 {
+            let mut code = VCode::default();
+            let insts = [DUP2, SWAP1, BYTE, POP, POP].map(|op| code.add_inst_to_block(op, None, b));
+            let label = code.labels.push(Label::Insn(insts[target]));
+            let push = code.add_inst_to_block(PUSH0, None, b);
+            code.fixups.insert((push, VCodeFixup::Label(label)));
+            let before = block_ops(&code, b);
+            prune_redundant_opcode_sequences(&mut code, &[b]);
+            assert_eq!(block_ops(&code, b), before);
+        }
+    }
+
+    #[test]
+    fn prune_swap2_can_move_both_copies_of_a_literal() {
+        use OpCode::*;
+        let b = BlockId(0);
+        for shifted in [false, true] {
+            for depth in [14, 15] {
+                let mut code = VCode::default();
+                let read = code.add_inst_to_block(dup_op(depth - 1), None, b);
+                let mask = push_imm(&mut code, b, &[1]);
+                let and = code.add_inst_to_block(AND, None, b);
+                let mut literal = vec![push_imm(&mut code, b, &[42, 62])];
+                if shifted {
+                    literal.push(push_imm(&mut code, b, &[240]));
+                    literal.push(code.add_inst_to_block(SHL, None, b));
+                }
+                literal.push(code.add_inst_to_block(DUP1, None, b));
+                code.add_inst_to_block(SWAP2, None, b);
+                let before = block_ops(&code, b);
+                prune_redundant_opcode_sequences(&mut code, &[b]);
+                if depth == 15 {
+                    assert_eq!(block_ops(&code, b), before);
+                } else {
+                    literal.extend([read, mask, and]);
+                    assert_eq!(code.block_insns(b).collect::<Vec<_>>(), literal);
+                    assert_eq!(code.insts[read] as u8, DUP16 as u8);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prune_swap2_keeps_duplicate_of_a_relocation() {
+        use OpCode::*;
+        let b = BlockId(0);
+        let mut code = VCode::default();
+        code.add_inst_to_block(DUP2, None, b);
+        let push = code.add_inst_to_block(PUSH0, None, b);
+        let label = code.labels.push(Label::Block(b));
+        code.fixups.insert((push, VCodeFixup::Label(label)));
+        code.add_inst_to_block(DUP1, None, b);
+        code.add_inst_to_block(SWAP2, None, b);
+        let before = block_ops(&code, b);
+        prune_redundant_opcode_sequences(&mut code, &[b]);
+        assert_eq!(block_ops(&code, b), before);
     }
 
     #[test]
