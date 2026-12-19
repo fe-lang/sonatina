@@ -460,6 +460,12 @@ impl Inliner {
                     let splice_site = trivial::SpliceSite {
                         callee_calls,
                         reconstruction_insts,
+                        local_arg: !recursive_callsite
+                            && self.config.scalarization_bonus_cap > 0
+                            && local_object_args
+                                .as_ref()
+                                .and_then(|a| a.get(&site.callee))
+                                .is_some_and(|args| args.contains_key(&0)),
                         // Constant indices alone let the pack fold. Since splicing
                         // bypasses the growth budget, limit the extra allowance to
                         // calls where a known argument may also simplify the fields.
@@ -1007,6 +1013,7 @@ func public %caller(v0.i256) {{
                         callee_calls: counts[&site.callee],
                         reconstruction_insts: 0,
                         projects_result: false,
+                        local_arg: false,
                     },
                     &InlinerConfig::default(),
                     &mut stats,

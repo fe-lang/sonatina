@@ -4207,3 +4207,56 @@ func public %caller(v0.i256, v1.i256) -> i256 {
     assert_ne!(projections, source);
     assert_eq!(run(&projections, 4), 2);
 }
+
+#[test]
+fn splice_charges_for_residual_work_in_a_borrowed_cursor() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+type @base = { i256 };
+type @cursor = { @base, i256 };
+
+func private %read(noalias nocapture v0.objref<@cursor>) -> @base {
+block0:
+    v1.objref<i256> = obj.proj v0 1.i256;
+    v2.i256 = obj.load v1;
+    v3.objref<@base> = obj.proj v0 0.i256;
+    v4.@base = obj.load v3;
+    v5.i256 = extract_value v4 0.i256;
+    v6.i256 = add v5 v2;
+    v7.i256 = evm_calldata_load v6;
+    v8.@base = agg.make @base v7;
+    v9.i256 = add v2 16.i256;
+    obj.store v1 v9;
+    return v8;
+}
+
+func private %caller(v0.objref<@cursor>) -> @base {
+block0:
+    v1.@base = call %read v0;
+    v2.@base = call %read v0;
+    return v2;
+}
+"#;
+    let count = |src: &str, limit, bonus| {
+        let mut parsed = sonatina_parser::parse_module(src).unwrap();
+        let mut inliner = Inliner::new(InlinerConfig {
+            enable_full_inliner: true,
+            // Isolate the splice decision while computing object effects.
+            max_inlinee_insts: 1,
+            splice_max_insts: limit,
+            scalarization_bonus_cap: bonus,
+            ..Default::default()
+        });
+        inliner.run(&mut parsed.module);
+        assert_module_verified(&parsed.module);
+        dump_module(&parsed.module).matches("call %read").count()
+    };
+    assert_eq!(count(source, 6, 10), 0);
+    assert_eq!(count(source, 5, 10), 2);
+    assert_eq!(count(source, 6, 0), 2);
+    let repeated = source.replace(
+        "v9.i256 = add v2",
+        "v10.i256 = obj.load v1;\n    v9.i256 = add v10",
+    );
+    assert_eq!(count(&repeated, 6, 10), 2);
+}
