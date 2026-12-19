@@ -1054,6 +1054,11 @@ fn masked_store_tail(
     let outer = func
         .dfg
         .downcast::<&Shl>(func.dfg.value_inst(*store.value())?)?;
+    // Reusing the unmasked word should eliminate the mask. Otherwise both
+    // words could stay live across the store.
+    if func.dfg.users_num(*store.value()) != 1 || store.addr() == store.value() {
+        return None;
+    }
     let inner = func
         .dfg
         .downcast::<&Shr>(func.dfg.value_inst(*outer.value())?)?;

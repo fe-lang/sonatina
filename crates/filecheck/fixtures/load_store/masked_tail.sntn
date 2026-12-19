@@ -121,3 +121,35 @@ func public %unknown_read_after_overwrite(v0.i256, v1.i256) -> i256 {
         v7.i256 = mload v1 i256;
         return v7;
 }
+
+#! Keep a shared mask to avoid extending the original word's live range.
+# sameln: func public %shared_mask(v0.i256) -> i256 {
+# check: mstore v2 v4 i256;
+# check: return v4;
+func public %shared_mask(v0.i256) -> i256 {
+    block0:
+        v1.*i8 = evm_malloc 64.i256;
+        v2.i256 = ptr_to_int v1 i256;
+        v3.i256 = shr 192.i256 v0;
+        v4.i256 = shl 192.i256 v3;
+        mstore v2 v4 i256;
+        v5.i256 = add v2 8.i256;
+        mstore v5 1.i256 i256;
+        return v4;
+}
+
+#! Unknown reads can observe the tail before the covering write.
+# sameln: func public %unknown_read_before_overwrite(v0.i256, v1.i256) -> i256 {
+# check: mstore v3 v5 i256;
+func public %unknown_read_before_overwrite(v0.i256, v1.i256) -> i256 {
+    block0:
+        v2.*i8 = evm_malloc 64.i256;
+        v3.i256 = ptr_to_int v2 i256;
+        v4.i256 = shr 224.i256 v0;
+        v5.i256 = shl 224.i256 v4;
+        mstore v3 v5 i256;
+        v6.i256 = add v3 4.i256;
+        v7.i256 = mload v1 i256;
+        mstore v6 1.i256 i256;
+        return v7;
+}
