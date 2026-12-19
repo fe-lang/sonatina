@@ -927,6 +927,76 @@ block3:
     }
 
     #[test]
+    fn header_tested_pointer_includes_the_exit_value() {
+        let run = r#"block0:
+    v0.*i8 = evm_malloc 102.i256;
+    v1.i256 = ptr_to_int v0 i256;
+    v2.i256 = add v1 10.i256;
+    jump block1;
+block1:
+    v3.i256 = phi (0.i256 block0) (v5 block4);
+    v4.i256 = phi (v6 block4) (v2 block0);
+    v7.i1 = lt v3 3.i256;
+    br v7 block2 block3;
+block2:
+    mstore v4 7.i256 i256;
+    jump block4;
+block4:
+    v5.i256 = add v3 1.i256;
+    v6.i256 = add v4 20.i256;
+    jump block1;
+block3:
+    mstore v4 9.i256 i256;
+    evm_stop;"#;
+        // Body offsets 10, 30, 50. The exit writes the word at 70.
+        for (from, to) in [
+            ("102.i256", "102.i256"),
+            ("add v3 1.i256", "add 1.i256 v3"),
+            ("add v4 20.i256", "add 20.i256 v4"),
+        ] {
+            assert_eq!(run_promotion(&run.replace(from, to), "").0.len(), 0, "{to}");
+        }
+        for (from, to) in [
+            ("102.i256", "101.i256"),
+            ("lt v3 3.i256", "lt v3 4294967295.i256"),
+            ("add v3 1.i256", "add v3 0.i256"),
+            ("(0.i256 block0)", "(-1.i256 block0)"),
+            ("br v7 block2 block3", "br v7 block3 block2"),
+            // The exit path rejoins the latch without the true edge.
+            ("evm_stop;", "jump block4;"),
+            ("evm_stop;", "jump block2;"),
+            ("add v4 20.i256", "sub v4 20.i256"),
+        ] {
+            assert_eq!(run_promotion(&run.replace(from, to), "").0.len(), 1, "{to}");
+        }
+        // Entry dominates every reachable latch even though taking the
+        // false edge here bypasses the guard on every increment.
+        let bypass = run
+            .replace("br v7 block2 block3", "br v7 block0 block3")
+            .replace("block2:\n    mstore v4 7.i256 i256;\n    jump block4;", "")
+            .replace("evm_stop;", "jump block4;");
+        assert_eq!(run_promotion(&bypass, "").0.len(), 1);
+
+        let duplicate = run
+            .replace("br v7 block2 block3", "br v7 block2 block2")
+            .replace("mstore v4 9.i256 i256;", "");
+        assert_eq!(run_promotion(&duplicate, "").0.len(), 1);
+
+        let narrow = run
+            .replace("v3.i256", "v3.i8")
+            .replace("0.i256 block0", "0.i8 block0")
+            .replace("v5.i256 = add v3 1.i256", "v5.i8 = add v3 1.i8")
+            .replace("lt v3 3.i256", "lt v3 3.i8");
+        assert_eq!(run_promotion(&narrow, "").0.len(), 1);
+
+        let zero = run.replace("lt v3 3.i256", "lt v3 0.i256");
+        for (size, remaining) in [(42, 0), (41, 1)] {
+            let body = zero.replace("102.i256", &format!("{size}.i256"));
+            assert_eq!(run_promotion(&body, "").0.len(), remaining);
+        }
+    }
+
+    #[test]
     fn nested_counted_pointers_compose_only_with_a_bounded_base() {
         // Two rows of three overlapping stores. The last starts at 60 + 40.
         let run = r#"block0:
