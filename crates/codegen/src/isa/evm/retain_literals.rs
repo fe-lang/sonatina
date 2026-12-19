@@ -5,6 +5,8 @@
 //! Keep the cache below the operands produced inside the region. Deeper
 //! inputs can be duplicated. A final-use SWAP1 in the prefix can also
 //! read the next input by DUP if we defer its POP until region exit.
+//! After caching, identical ladders may also share their executable steps
+//! when the selected runs target pays for the extra return jumps.
 use rustc_hash::{FxHashMap, FxHashSet};
 use sonatina_ir::{BlockId, module::FuncRef};
 
@@ -30,6 +32,24 @@ const MAX_DEFERRED: usize = 4;
 
 type Code = VCode<OpCode>;
 type Site = (BlockId, VCodeInst);
+type Edits = FxHashMap<(BlockId, VCodeInst, bool), Vec<VCodeInst>>;
+
+mod outline;
+
+/// At most one table per section can name byte addresses in the entry
+/// function. Keep the predictions until the linker knows the real offsets.
+#[derive(Default)]
+pub(crate) struct DirectTable {
+    pub targets: Vec<(VCodeInst, u8)>,
+    // Source blocks whose code now lives at synthetic entry instructions.
+    pub moved: Vec<(FuncRef, BlockId)>,
+}
+
+struct EntrySlot<'a> {
+    entry: &'a mut LoweredFunction<OpCode>,
+    caller: FuncRef,
+    direct: &'a mut DirectTable,
+}
 
 // Use the runtime-focused end of RunsTarget's finite range when the
 // caller did not specify a price. Each retained value costs five gas
@@ -43,6 +63,7 @@ pub(super) fn run(
     prepared: &EvmPreparedSection,
     funcs: &mut [(FuncRef, LoweredFunction<OpCode>)],
     units: &[SectionCodeUnit<OpCode>],
+    direct: Option<&mut DirectTable>,
 ) {
     if !funcs.iter().any(|(_, f)| candidate(&f.vcode)) {
         return;
@@ -62,10 +83,36 @@ pub(super) fn run(
     {
         return;
     }
-    for (func, f) in funcs {
+    retain_section(funcs, direct, |f| {
+        runs.for_func_hints(prepared.module().ctx.func_hints(f))
+    });
+}
+
+fn retain_section(
+    funcs: &mut [(FuncRef, LoweredFunction<OpCode>)],
+    direct: Option<&mut DirectTable>,
+    price: impl Fn(FuncRef) -> RunsTarget,
+) {
+    let Some(((func, entry), rest)) = funcs.split_first_mut() else {
+        return;
+    };
+    if candidate(&entry.vcode) {
+        retain_literals(&mut entry.vcode, &entry.block_order, price(*func));
+    }
+    // Finish rewriting the entry before measuring its prefix. Only one
+    // helper may use the short-address range in a section.
+    let mut direct = direct;
+    for (func, f) in rest {
         if candidate(&f.vcode) {
-            let runs = runs.for_func_hints(prepared.module().ctx.func_hints(*func));
-            retain_literals(&mut f.vcode, &f.block_order, runs);
+            let mut slot = direct
+                .as_deref_mut()
+                .filter(|d| d.targets.is_empty())
+                .map(|direct| EntrySlot {
+                    entry: &mut *entry,
+                    caller: *func,
+                    direct,
+                });
+            retain_region(&mut f.vcode, &f.block_order, price(*func), &mut slot);
         }
     }
 }
@@ -126,7 +173,8 @@ fn fits_stack(funcs: &[(FuncRef, LoweredFunction<OpCode>)], results: usize) -> b
             growth += height.max(0) as usize;
         }
     }
-    growth + peak + LIMIT + MAX_DEFERRED <= 1024
+    // At most one more word for an outlined ladder return address.
+    growth + peak + LIMIT + MAX_DEFERRED < 1024
 }
 
 fn candidate(code: &Code) -> bool {
@@ -444,6 +492,15 @@ fn plan(code: &Code, sites: &[Site], start: usize, end: usize, runs: RunsTarget)
 }
 
 fn retain_literals(code: &mut Code, order: &[BlockId], runs: RunsTarget) {
+    retain_region(code, order, runs, &mut None);
+}
+
+fn retain_region(
+    code: &mut Code,
+    order: &[BlockId],
+    runs: RunsTarget,
+    slot: &mut Option<EntrySlot<'_>>,
+) {
     let scan = Scan::new(code, order);
     let mut plans = Vec::new();
     let mut region: Option<(usize, usize, usize)> = None;
@@ -476,17 +533,20 @@ fn retain_literals(code: &mut Code, order: &[BlockId], runs: RunsTarget) {
         return;
     }
     let sites = scan.sites;
-    let mut edits = FxHashMap::<_, Vec<_>>::default();
+    let mut edits = Edits::default();
+    let mut removed = FxHashSet::default();
     let mut cleanup = Vec::new();
     for p in plans {
         let (block, first) = sites[p.start];
         // Move one copy of each immediate into the prologue, including
         // its relocation when the immediate is the shared table.
+        let mut table = None;
         for lit in p.literals.iter().rev() {
             let new = create_inst(code, code.insts[*lit]);
             code.inst_imm_bytes
                 .insert((new, code.inst_imm_bytes.get(*lit).unwrap().1.clone()));
             if let Some((_, fixup)) = code.fixups.remove(*lit) {
+                table = Some(new);
                 code.fixups.insert((new, fixup));
             }
             edits.entry((block, first, true)).or_default().push(new);
@@ -495,6 +555,17 @@ fn retain_literals(code: &mut Code, order: &[BlockId], runs: RunsTarget) {
             code.insts[i] = op;
             code.inst_imm_bytes.remove(i);
             code.fixups.remove(i);
+        }
+        if let Some(table) = table {
+            outline::outline(
+                code,
+                &sites[p.start..p.end],
+                table,
+                runs,
+                &mut edits,
+                &mut removed,
+                slot,
+            );
         }
         let (block, last) = sites[p.end - 1];
         for _ in 0..p.literals.len() + p.prefixes.len() {
@@ -511,12 +582,14 @@ fn retain_literals(code: &mut Code, order: &[BlockId], runs: RunsTarget) {
             if let Some(ids) = edits.get(&(block, i, true)) {
                 new.extend(ids);
             }
-            new.push(i);
+            if !removed.contains(&i) {
+                new.push(i);
+            }
             if let Some(ids) = edits.get(&(block, i, false)) {
                 new.extend(ids);
             }
         }
-        if new.len() != code.blocks[block].len(&code.insts_pool) {
+        if new.as_slice() != code.blocks[block].as_slice(&code.insts_pool) {
             replace_block_insts(code, block, &new);
         }
     }
@@ -619,9 +692,18 @@ mod tests {
     }
 
     fn assemble(v: Code, order: Vec<BlockId>) -> Vec<u8> {
-        let mut obj = ObjectLayout::new(vec![(FuncRef::from_u32(0), v, order)], Vec::new(), 0);
+        assemble_funcs(vec![(FuncRef::from_u32(0), v, order)], 0)
+    }
+
+    fn assemble_funcs(funcs: Vec<(FuncRef, Code, Vec<BlockId>)>, base: u32) -> Vec<u8> {
+        let mut obj = ObjectLayout::new(funcs, Vec::new(), base);
+        let backend = crate::isa::evm::test_util::osaka_backend();
         while obj
-            .resize(&mut |_, _| smallvec![], &mut |_, _| {}, 0)
+            .resize(
+                &mut |op, pc| backend.update_opcode_with_label(op, pc),
+                &mut |_, _| {},
+                base,
+            )
             .unwrap()
         {}
         obj.validate_jump_tables().unwrap();
@@ -629,7 +711,7 @@ mod tests {
         obj.emit(
             &mut |op, b| b.push(*op as u8),
             &mut |imm, b| b.extend_from_slice(imm),
-            &mut |_, _| unreachable!(),
+            &mut |addr, b| backend.emit_label(addr, b),
             &mut bytes,
         );
         bytes
@@ -712,7 +794,7 @@ mod tests {
         let (v, order) = switches(2);
         let original = assemble(v, order);
         let (mut v, order) = switches(2);
-        retain_literals(&mut v, &order, RunsTarget::Finite(200));
+        retain_literals(&mut v, &order, RunsTarget::Finite(500));
         assert_eq!(v.fixups.values().count(), 1);
         // The new DUP lets the peephole hoist the table over both masks.
         assert_eq!(
@@ -727,6 +809,146 @@ mod tests {
         assert!(compact.len() < original.len());
         for pair in 0..=255 {
             assert_eq!(execute(&compact, pair), execute(&original, pair));
+        }
+    }
+
+    #[test]
+    fn outlined_switches_preserve_accumulator_and_consumed_selectors() {
+        let (v, order) = switches(2);
+        let original = assemble(v, order);
+        let (mut v, order) = switches(2);
+        retain_literals(&mut v, &order, RunsTarget::Finite(200));
+        // Three return PCs, three base labels, one retained table.
+        assert_eq!(v.fixups.values().count(), 7);
+        let outlined = assemble(v, order);
+        for pair in 0..=255 {
+            assert_eq!(execute(&outlined, pair), execute(&original, pair));
+        }
+    }
+
+    #[test]
+    fn equal_width_different_steps_share_only_the_table() {
+        for change_push in [false, true] {
+            let (mut v, order) = fixture();
+            let first = order[17];
+            if change_push {
+                let push = v.block_insns(first).nth(1).unwrap();
+                v.inst_imm_bytes.get_mut(push).unwrap().1[0] = 13;
+            } else {
+                let add = v.block_insns(first).last().unwrap();
+                v.insts[add] = OpCode::XOR;
+            }
+            retain_literals(&mut v, &order, RunsTarget::Finite(1));
+            assert_eq!(v.fixups.values().count(), 1);
+            let bytes = assemble(v, order);
+            assert_eq!(
+                execute(&bytes, 0)[31],
+                if change_push { 216 } else { (105 ^ 7) + 98 }
+            );
+        }
+    }
+
+    #[test]
+    fn direct_byte_targets_across_functions() {
+        // An entry conditional jumps over the revert and the shared steps.
+        // The next block falls through to the test function at layout time.
+        use OpCode::*;
+        let entry = |padding: usize| {
+            let mut v = Code::default();
+            let b = BlockId(0);
+            for _ in 0..padding {
+                v.add_inst_to_block(JUMPDEST, None, b);
+            }
+            v.add_inst_to_block(PUSH0, None, b);
+            v.add_inst_to_block(ISZERO, None, b);
+            let dest = v.add_inst_to_block(PUSH0, None, b);
+            let label = v.labels.push(Label::Block(BlockId(1)));
+            v.fixups.insert((dest, VCodeFixup::Label(label)));
+            for op in [JUMPI, PUSH0, PUSH0, REVERT] {
+                v.add_inst_to_block(op, None, b);
+            }
+            v.add_inst_to_block(JUMPDEST, None, BlockId(1));
+            LoweredFunction {
+                vcode: v,
+                block_order: vec![b, BlockId(1)],
+            }
+        };
+        let (v, order) = switches(2);
+        let original = assemble(v, order);
+        // 8 bytes through the REVERT plus 45 bytes of steps and a 3-byte
+        // exit. The entry label at byte 255 is the last valid PUSH1.
+        for (padding, base, direct) in [
+            (0, Some(0), true),
+            (199, Some(0), true),
+            (200, Some(0), false),
+            (1, None, false),
+            (1, Some(256), false),
+        ] {
+            let (vcode, block_order) = switches(2);
+            let mut funcs = vec![
+                (FuncRef::from_u32(0), entry(padding)),
+                (FuncRef::from_u32(1), LoweredFunction { vcode, block_order }),
+            ];
+            let mut placed = DirectTable::default();
+            retain_section(&mut funcs, (base == Some(0)).then_some(&mut placed), |_| {
+                RunsTarget::Finite(200)
+            });
+            assert_eq!(!placed.targets.is_empty(), direct);
+            let has_table_fixup = funcs[1]
+                .1
+                .vcode
+                .fixups
+                .values()
+                .any(|(_, f)| matches!(f, VCodeFixup::JumpTable(_)));
+            assert_eq!(has_table_fixup, !direct);
+            // A caller that gave no placement guarantee may relocate the
+            // result. Start execution with a jump to its new entry address.
+            let offset = base.unwrap_or(256);
+            let mut bytes = Vec::new();
+            if offset != 0 {
+                bytes.extend([PUSH2 as u8, 1, 0, JUMP as u8]);
+                bytes.resize(offset as usize, 0);
+            }
+            bytes.extend(assemble_funcs(
+                funcs
+                    .into_iter()
+                    .map(|(f, c)| (f, c.vcode, c.block_order))
+                    .collect(),
+                offset,
+            ));
+            for pair in 0..=255 {
+                assert_eq!(execute(&bytes, pair), execute(&original, pair));
+            }
+        }
+    }
+
+    #[test]
+    fn direct_table_requires_a_stable_prefix_and_a_terminal() {
+        use OpCode::*;
+        for terminal in [STOP, JUMPDEST] {
+            let (mut v, order) = switches(2);
+            let mut entry = LoweredFunction {
+                vcode: Code::default(),
+                block_order: vec![BlockId(0)],
+            };
+            if matches!(terminal, STOP) {
+                let push = entry.vcode.add_inst_to_block(PUSH0, None, BlockId(0));
+                let label = entry
+                    .vcode
+                    .labels
+                    .push(Label::Function(FuncRef::from_u32(1)));
+                entry.vcode.fixups.insert((push, VCodeFixup::Label(label)));
+            }
+            entry.vcode.add_inst_to_block(terminal, None, BlockId(0));
+            let mut placed = DirectTable::default();
+            let mut slot = Some(EntrySlot {
+                entry: &mut entry,
+                caller: FuncRef::from_u32(1),
+                direct: &mut placed,
+            });
+            retain_region(&mut v, &order, RunsTarget::Finite(200), &mut slot);
+            assert!(slot.is_some());
+            assert_eq!(v.fixups.values().count(), 7);
         }
     }
 
@@ -752,7 +974,13 @@ mod tests {
         let (mut v, order) = switches(5);
         retain_literals(&mut v, &order, RunsTarget::Finite(200));
         // Five dispatches share a table, and the sixth uses its own.
-        assert_eq!(v.fixups.values().count(), 2);
+        assert_eq!(
+            v.fixups
+                .values()
+                .filter(|(_, f)| matches!(f, VCodeFixup::JumpTable(_)))
+                .count(),
+            2
+        );
         let compact = assemble(v, order);
         for pair in [0, 0x03, 0x37, 0xf0, 0xff] {
             assert_eq!(execute(&compact, pair), execute(&original, pair));
@@ -760,7 +988,7 @@ mod tests {
     }
 
     #[test]
-    fn reserves_stack_for_both_constants_and_deferred_inputs() {
+    fn reserves_stack_for_constants_deferred_inputs_and_return_pc() {
         let fits = |words| {
             let mut vcode = Code::default();
             let block = BlockId(0);
@@ -776,7 +1004,7 @@ mod tests {
             };
             fits_stack(&[(FuncRef::from_u32(0), f)], 0)
         };
-        let available = 1024 - LIMIT - MAX_DEFERRED;
+        let available = 1024 - LIMIT - MAX_DEFERRED - 1;
         assert!(fits(available));
         assert!(!fits(available + 1));
     }
@@ -923,31 +1151,86 @@ block0:
             }
         }
         src.push_str("    mstore 224.i256 v0 i256;\n    evm_return 160.i256 96.i256;\n}\nobject @Contract { section runtime { entry %entry; } }\n");
-        let compile = |runs: Option<RunsTarget>| {
-            let parsed = sonatina_parser::parse_module(&src).unwrap();
-            let mut backend = osaka_backend().with_late_cleanup_profile(LateCleanupProfile::Speed);
+        let compile = |source: &str, runs: Option<RunsTarget>, record: bool| {
+            let parsed = sonatina_parser::parse_module(source).unwrap();
+            let mut backend = osaka_backend()
+                .with_late_cleanup_profile(LateCleanupProfile::Speed)
+                .with_lowering_record(record);
             if let Some(target) = runs {
                 backend = backend.with_cost_policy(EvmCostPolicy::for_target(target));
             }
-            let art = crate::object::compile_object(
-                &parsed.module,
-                &backend,
-                "Contract",
-                &Default::default(),
-            )
-            .unwrap();
+            let opts = crate::object::CompileOptions {
+                emit_lowering: record,
+                ..Default::default()
+            };
+            let art =
+                crate::object::compile_object(&parsed.module, &backend, "Contract", &opts).unwrap();
             art.sections
-                .iter()
+                .into_iter()
                 .find(|(n, _)| n.0 == "runtime")
                 .unwrap()
                 .1
-                .bytes
-                .clone()
         };
-        let full = compile(Some(RunsTarget::MaxRuntime));
+        let full = compile(&src, Some(RunsTarget::MaxRuntime), false).bytes;
         // Small ladders cannot justify setup at the default speed price.
-        assert_eq!(compile(None), full);
-        let compact = compile(Some(RunsTarget::Finite(200)));
+        assert_eq!(compile(&src, None, false).bytes, full);
+        let compact = compile(&src, Some(RunsTarget::Finite(1000)), false).bytes;
+        let runs = Some(RunsTarget::Finite(200));
+        let outlined = compile(&src, runs, false).bytes;
+        // An early revert leaves room for a direct table in the entry.
+        let wrapper = src.replace(
+            "func public %entry() {",
+            r#"func public %entry() {
+block0:
+    v0.i256 = evm_call_value;
+    v1.i1 = eq v0 0.i256;
+    br v1 block2 block1;
+block1:
+    evm_revert 0.i256 0.i256;
+block2:
+    call %chains;
+    evm_stop;
+}
+func private %chains() {"#,
+        );
+        let direct = compile(&wrapper, runs, false).bytes;
+        use crate::object::lowering::CodeLabel;
+        // Each ladder has 15 steps. Relative dispatch moves the second
+        // ladder to the first. Direct dispatch moves both into the entry.
+        for (source, bytes, owner, count) in [
+            (&src, &outlined, "entry", 15),
+            (&wrapper, &direct, "chains", 30),
+        ] {
+            let artifact = compile(source, runs, true);
+            assert_eq!(&artifact.bytes, bytes);
+            let record = artifact.lowering.unwrap();
+            for (from, to) in &record.redirects {
+                for label in [from, to] {
+                    if let CodeLabel::Block { func, block } = label {
+                        assert!(
+                            record
+                                .funcs
+                                .iter()
+                                .any(|f| &f.name == func
+                                    && f.blocks.iter().any(|b| b.block == *block)),
+                            "unknown block in {label:?}"
+                        );
+                    }
+                }
+            }
+            let redirects = record
+                .redirects
+                .iter()
+                .filter(|(from, to)| {
+                    matches!(from, CodeLabel::Block { func, .. } if func == owner)
+                        && matches!(
+                            (owner, to),
+                            ("chains", CodeLabel::Inst) | ("entry", CodeLabel::Block { .. })
+                        )
+                })
+                .count();
+            assert_eq!(redirects, count, "{:?}", record.redirects);
+        }
         let tables = |bytes: &[u8]| {
             let mut pc = 0;
             let mut count = 0;
@@ -965,7 +1248,7 @@ block0:
         assert_eq!(tables(&full), 2);
         assert_eq!(tables(&compact), 1);
         assert!(compact.len() + 100 <= full.len());
-        // Both dispatches still use PC + ADD + JUMP.
+        // Without outlining, both dispatches still use PC + ADD + JUMP.
         assert_eq!(
             compact
                 .windows(3)
@@ -973,8 +1256,13 @@ block0:
                 .count(),
             2
         );
+        assert_eq!(tables(&outlined), 1);
+        assert!(outlined.len() + 100 <= compact.len());
         for digit in 0..=255 {
-            assert_eq!(execute(&compact, digit), execute(&full, digit));
+            let expected = execute(&full, digit);
+            assert_eq!(execute(&compact, digit), expected);
+            assert_eq!(execute(&outlined, digit), expected);
+            assert_eq!(execute(&direct, digit), expected);
         }
     }
 }

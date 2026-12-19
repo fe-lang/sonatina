@@ -27,6 +27,7 @@ mod private_malloc;
 mod ptr_escape;
 mod ptr_provenance;
 mod retain_literals;
+pub(crate) use retain_literals::DirectTable;
 pub(crate) mod static_arena_alloc;
 #[doc(hidden)]
 pub mod test_util;
