@@ -90,19 +90,19 @@ func private %evm_hef0af3106e109414_call_h2e84dd1b94aea876_call_stor_arg0_root_s
         v16.i256 = ptr_to_int v15 i256;
         evm_return_data_copy v16 0.i256 v14;
         v81.i1 = is_zero v13;
-        br v81 block1 block17;
+        br v81 block1 block15;
 
     block1:
         evm_revert v16 v14;
 
-    block17:
+    block15:
         v53.i1 = lt v14 32.i256;
-        br v53 block18 block19;
+        br v53 block16 block17;
 
-    block18:
+    block16:
         evm_revert 0.i256 0.i256;
 
-    block19:
+    block17:
         v78.i256 = mload v16 i256;
         return v78;
 }

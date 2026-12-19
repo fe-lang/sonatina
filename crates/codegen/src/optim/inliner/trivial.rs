@@ -117,6 +117,7 @@ pub(super) struct SpliceSite {
     pub callee_calls: usize,
     pub reconstruction_insts: usize,
     pub projects_result: bool,
+    pub local_arg: bool,
 }
 
 pub(super) fn only_projects_result(func: &Function, call: InstId) -> bool {
@@ -147,6 +148,44 @@ fn projected_pack_credit(func: &Function, returns: &[ValueId], limit: usize) -> 
     0
 }
 
+/// A small accessor over a single borrowed object can expose its fields
+/// to scalar replacement. Only credit direct, constant field reads. Keep
+/// charging for all stores, arithmetic, indirect accesses and return packing.
+fn field_read_credit(func: &Function, insts: &[InstId], limit: usize) -> usize {
+    let [root] = func.arg_values.as_slice() else {
+        return 0;
+    };
+    // Splicing bypasses the general growth budget. Bound the raw body too.
+    if insts.len() > limit.saturating_mul(2).saturating_add(1) {
+        return 0;
+    }
+    let mut projections = SmallVec::<[InstId; 4]>::new();
+    for &inst in insts {
+        if func.dfg.call_info(inst).is_some() {
+            return 0;
+        }
+        if let Some(load) = func.dfg.downcast::<&data::ObjLoad>(inst)
+            && let Some(projection) = func.dfg.value_inst(*load.object())
+            && let Some(proj) = func.dfg.downcast::<&data::ObjProj>(projection)
+            && let [base, field] = proj.values().as_slice()
+            && base == root
+            && shape::const_u32(&func.dfg, *field).is_some()
+            && let Some(result) = func.dfg.inst_result(inst)
+            && func
+                .ctx()
+                .size_of(func.dfg.value_ty(result))
+                .is_ok_and(|size| size <= 32)
+        {
+            // A shared projection must only earn credit once, even if
+            // several loads or a subsequent store use its address.
+            if !projections.contains(&projection) {
+                projections.push(projection);
+            }
+        }
+    }
+    (2 * projections.len()).min(limit)
+}
+
 pub(super) fn analyze_callee(
     module: &Module,
     callee_ref: FuncRef,
@@ -159,6 +198,7 @@ pub(super) fn analyze_callee(
         callee_calls: callee_call_count,
         reconstruction_insts,
         projects_result,
+        local_arg,
     } = site;
     if !module.ctx.func_linkage(callee_ref).has_definition() {
         stats.skipped_no_body += 1;
@@ -236,6 +276,12 @@ pub(super) fn analyze_callee(
     // Loaded-field reconstruction may already credit the same fields.
     let reconstruction_insts = if projects_result && reconstruction_insts == 0 {
         projected_pack_credit(callee, &ret_values, config.splice_max_insts)
+    } else {
+        reconstruction_insts
+    };
+
+    let reconstruction_insts = if local_arg && callee_call_count > 1 && reconstruction_insts == 0 {
+        field_read_credit(callee, &insts, config.splice_max_insts)
     } else {
         reconstruction_insts
     };
