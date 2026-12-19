@@ -1,0 +1,83 @@
+---
+source: crates/codegen/tests/evm.rs
+expression: "String::from_utf8(out).unwrap()"
+input_file: test_files/evm/scaled_offset_pair.sntn
+---
+evm.config: stack_reach=16 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false opt=2
+
+object: Contract
+  section runtime: 87 bytes
+  total: 87 bytes
+
+functions:
+  mem: global_dyn_base=0x1a0 arena_base=0x1a0 scratch_peak_words=0 stable_chain_peak_words=0
+  entry: ir_blocks=1 ir_insts=25 vcode_ops=61 fixups=0 imm_bytes=23
+    mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
+
+evm:
+  case alternating: calldata_len=128 success reason=Return gas_used=21754 gas_refunded=0 logs=0 output=call len=256 tx_gas=21548 runtime_gas=206
+  case reversed: calldata_len=128 success reason=Return gas_used=21754 gas_refunded=0 logs=0 output=call len=256 tx_gas=21548 runtime_gas=206
+
+
+--------------- DEBUG ---------------
+
+// func public %entry()
+entry:
+  block0:
+    PUSH2 0x151f (5407)  // v7.i256 = evm_byte v3 19106684158513448140113779173033920830158410860812943413127049460778390257664.i256;
+    PUSH1 0xf1 (241)
+    SHL
+    DUP1
+    PUSH0  // v1.i256 = evm_calldata_load v0;
+    CALLDATALOAD
+    PUSH1 0x1 (1)  // v3.i256 = and v1 v2;
+    AND
+    BYTE  // v7.i256 = evm_byte v3 19106684158513448140113779173033920830158410860812943413127049460778390257664.i256;
+    DUP1  // evm_mstore v8 v7;
+    PUSH1 0xa0 (160)
+    MSTORE
+    PUSH1 0x68 (104)  // v10.i256 = sub v9 v7;
+    SUB
+    PUSH1 0xc0 (192)  // evm_mstore v11 v10;
+    MSTORE
+    DUP1  // v16.i256 = evm_byte v14 19106684158513448140113779173033920830158410860812943413127049460778390257664.i256;
+    PUSH1 0x20 (32)  // v13.i256 = evm_calldata_load v12;
+    CALLDATALOAD
+    PUSH1 0x1 (1)  // v14.i256 = and v13 v2;
+    AND
+    BYTE  // v16.i256 = evm_byte v14 19106684158513448140113779173033920830158410860812943413127049460778390257664.i256;
+    DUP1  // evm_mstore v17 v16;
+    PUSH1 0xe0 (224)
+    MSTORE
+    PUSH1 0x68 (104)  // v18.i256 = sub v9 v16;
+    SUB
+    PUSH2 0x100 (256)  // evm_mstore v19 v18;
+    MSTORE
+    DUP1  // v24.i256 = evm_byte v22 19106684158513448140113779173033920830158410860812943413127049460778390257664.i256;
+    PUSH1 0x40 (64)  // v21.i256 = evm_calldata_load 64.i256;
+    CALLDATALOAD
+    PUSH1 0x1 (1)  // v22.i256 = and v21 v2;
+    AND
+    BYTE  // v24.i256 = evm_byte v22 19106684158513448140113779173033920830158410860812943413127049460778390257664.i256;
+    DUP1  // evm_mstore 288.i256 v24;
+    PUSH2 0x120 (288)
+    MSTORE
+    PUSH1 0x68 (104)  // v26.i256 = sub v9 v24;
+    SUB
+    PUSH2 0x140 (320)  // evm_mstore 320.i256 v26;
+    MSTORE
+    PUSH1 0x60 (96)  // v29.i256 = evm_calldata_load 96.i256;
+    CALLDATALOAD
+    PUSH1 0x1 (1)  // v30.i256 = and v29 v2;
+    AND
+    BYTE  // v32.i256 = evm_byte v30 19106684158513448140113779173033920830158410860812943413127049460778390257664.i256;
+    DUP1  // evm_mstore 352.i256 v32;
+    PUSH2 0x160 (352)
+    MSTORE
+    PUSH1 0x68 (104)  // v34.i256 = sub v9 v32;
+    SUB
+    PUSH2 0x180 (384)  // evm_mstore 384.i256 v34;
+    MSTORE
+    PUSH2 0x100 (256)  // evm_return v8 v19;
+    PUSH1 0xa0 (160)
+    RETURN
