@@ -8,7 +8,7 @@ use crate::{
         dead_arg::{DeadArgElimConfig, run_dead_arg_elim},
         dead_ret::{DeadRetElimConfig, run_dead_ret_elim},
         forwarded_ret::{ForwardedRetElimConfig, run_forwarded_ret_elim},
-        pipeline::{Pass, run_function_pass_round},
+        pipeline::{Pass, PassScope, run_function_pass_round},
     },
     transform::{
         aggregate::{
@@ -175,8 +175,7 @@ impl EvmPipelineContext<'_> {
             self.work.module(),
             passes,
             &mut self.func_behavior_dirty,
-            Some(self.funcs.as_slice()),
-            None,
+            PassScope::Functions(&self.funcs),
         );
     }
 

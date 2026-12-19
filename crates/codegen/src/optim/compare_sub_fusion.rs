@@ -280,7 +280,7 @@ pub(crate) fn dominates(func: &Function, dom: &DomTree, inst: InstId, user: Inst
 #[cfg(test)]
 mod tests {
     use crate::{
-        optim::pipeline::{Pass, run_function_pass_round},
+        optim::pipeline::{Pass, PassScope, run_function_pass_round},
         test_support::{dump_func_by_name, parse_test_module},
     };
 
@@ -325,7 +325,12 @@ func private %op(v0.i64, v1.i64, v2.i64) -> i64 {{
 }}
 "#
             ));
-            run_function_pass_round(&module, &[Pass::CompareSubFusion], &mut true, None, None);
+            run_function_pass_round(
+                &module,
+                &[Pass::CompareSubFusion],
+                &mut true,
+                PassScope::Module,
+            );
             dump_func_by_name(&module, "dispatch").contains("usubo")
         };
         // A private dispatch tail-calls through one table, where the
@@ -374,7 +379,12 @@ func public %no_overflow(v0.i64, v1.i64) -> i1 {
 }
 "#,
         );
-        run_function_pass_round(&module, &[Pass::CompareSubFusion], &mut true, None, None);
+        run_function_pass_round(
+            &module,
+            &[Pass::CompareSubFusion],
+            &mut true,
+            PassScope::Module,
+        );
         let checked_add = dump_func_by_name(&module, "checked_add");
         assert_eq!(checked_add.matches("uaddo").count(), 1, "{checked_add}");
         let (sum, carry) = checked_add

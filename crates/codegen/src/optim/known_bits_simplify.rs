@@ -1,11 +1,12 @@
-use std::cell::Cell;
+use std::cell::{Cell, OnceCell};
 
 use rustc_hash::FxHashMap;
 use sonatina_ir::{
-    ControlFlowGraph, Function, I256, Immediate, InstId, Type, U256, Value, ValueId,
+    BlockId, ControlFlowGraph, Function, I256, Immediate, InstId, Type, U256, Value, ValueId,
     inst::{
         BinaryInstKind, InstClassKind,
         arith::{Sar, Shr},
+        control_flow::Br,
         evm::EvmByte,
         logic::And,
     },
@@ -21,7 +22,9 @@ use crate::{
     domtree::DomTree,
     loop_analysis::LoopTree,
     object::lowering::{StepFacts, StepKind},
-    range_analysis::{RangeAnalysis, RangeEnv, RangeFact, fact_for_value},
+    range_analysis::{
+        NormalizedCond, RangeAnalysis, RangeEnv, RangeFact, fact_for_value, normalize_condition,
+    },
 };
 
 use super::{
@@ -66,6 +69,8 @@ struct LocalExprFacts<'a, 'b> {
     range_env: Option<&'b RangeEnv>,
     /// Whether a query found a range fact.
     ranged: &'b Cell<bool>,
+    guard_block: Option<BlockId>,
+    flow: &'b OnceCell<(ControlFlowGraph, DomTree)>,
 }
 
 impl ExprFactProvider for LocalExprFacts<'_, '_> {
@@ -82,11 +87,113 @@ impl ExprFactProvider for LocalExprFacts<'_, '_> {
         self.scalar_facts.known_bits(v)
     }
 
+    fn known_zero_in(&self, func: &Function, value: ValueId, mask: U256) -> bool {
+        if self.known_bits(func, value).all_zero_in(mask) {
+            return true;
+        }
+        let Some(mut child) = self.guard_block else {
+            return false;
+        };
+        let (cfg, dom) = self.flow.get_or_init(|| control_flow(func));
+        // Use only facts on the unique incoming edge of a dominator.
+        // Never put a path-specific result in the function-wide bits cache.
+        for _ in 0..8 {
+            let Some(parent) = dom.idom_of(child) else {
+                break;
+            };
+            if cfg.pred_edges_as_slice(child).len() == 1
+                && let Some(term) = func.layout.last_inst_of(parent)
+                && let Some(br) = func.dfg.downcast::<&Br>(term)
+                && let Some(zero) = zero_on_edge(func, br, child)
+                && proves_zero(func, zero, value, mask, 4)
+            {
+                return true;
+            }
+            child = parent;
+        }
+        false
+    }
+
     fn range(&self, value: ValueId) -> Option<RangeFact> {
         let fact = self.range_env.and_then(|env| env.get(&value).copied());
         self.ranged.set(self.ranged.get() || fact.is_some());
         fact
     }
+}
+
+fn control_flow(func: &Function) -> (ControlFlowGraph, DomTree) {
+    let mut cfg = ControlFlowGraph::new();
+    cfg.compute(func);
+    let mut dom = DomTree::new();
+    dom.compute(&cfg);
+    (cfg, dom)
+}
+
+fn zero_on_edge(func: &Function, br: &Br, child: BlockId) -> Option<ValueId> {
+    let taken = *br.nz_dest() == child;
+    match normalize_condition(func, &RangeEnv::default(), *br.cond()) {
+        NormalizedCond::ZeroTest { value, invert } if taken != invert => Some(value),
+        NormalizedCond::Compare {
+            kind,
+            lhs,
+            rhs,
+            invert,
+        } if matches!(kind, BinaryInstKind::Eq | BinaryInstKind::Ne)
+            && (taken ^ invert) == (kind == BinaryInstKind::Eq) =>
+        {
+            if func.dfg.value_imm(rhs).is_some_and(Immediate::is_zero) {
+                Some(lhs)
+            } else if func.dfg.value_imm(lhs).is_some_and(Immediate::is_zero) {
+                Some(rhs)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+// A zero OR proves both inputs zero. A zero logical shift proves just
+// the input bits it retained. Bound the walk even on shared expression DAGs.
+fn proves_zero(func: &Function, zero: ValueId, value: ValueId, mask: U256, depth: u8) -> bool {
+    if zero == value {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    let Some(inst) = func.dfg.value_inst(zero) else {
+        return false;
+    };
+    let data = func.dfg.inst(inst);
+    let InstClassKind::Binary(kind) = data.kind() else {
+        return false;
+    };
+    let [lhs, rhs] = data.collect_values()[..] else {
+        return false;
+    };
+    if kind == BinaryInstKind::Or {
+        return proves_zero(func, lhs, value, mask, depth - 1)
+            || proves_zero(func, rhs, value, mask, depth - 1);
+    }
+    if rhs != value {
+        return false;
+    }
+    let Some(shift) = func.dfg.value_imm(lhs) else {
+        return false;
+    };
+    let ty = func.dfg.value_ty(value);
+    let count = shift.as_i256().to_u256();
+    if count >= U256::from(type_bits(ty)) {
+        return false;
+    }
+    let bits = type_mask(ty);
+    let kept = match kind {
+        BinaryInstKind::Shl => bits >> count.as_usize(),
+        BinaryInstKind::Shr => bits << count.as_usize(),
+        _ => return false,
+    };
+    (kept & mask) == mask
 }
 
 impl KnownBitsSimplify {
@@ -98,17 +205,24 @@ impl KnownBitsSimplify {
     }
 
     pub fn run(&mut self, func: &mut Function) -> bool {
-        self.run_with_steps(func, None)
+        self.simplify(func, true, None)
     }
 
-    pub(crate) fn run_with_steps(
+    /// Machine steps certify inverse shifts with value-wide bits. A dominating
+    /// guard proves a property at one use only, so use it before machine lowering.
+    pub(crate) fn run_machine(&mut self, func: &mut Function, steps: Option<&mut StepLog>) -> bool {
+        self.simplify(func, false, steps)
+    }
+
+    fn simplify(
         &mut self,
         func: &mut Function,
+        use_guards: bool,
         mut steps: Option<&mut StepLog>,
     ) -> bool {
         let mut changed = false;
         loop {
-            let (round_changed, deferred) = self.run_round(func, steps.as_deref_mut());
+            let (round_changed, deferred) = self.run_round(func, use_guards, steps.as_deref_mut());
             changed |= round_changed;
             if !deferred {
                 return changed;
@@ -119,24 +233,25 @@ impl KnownBitsSimplify {
     /// One round of rewrites from the same facts. Returns whether it changed
     /// `func`, and whether it left rewrites from demanded bits for a round
     /// with fresh facts.
-    fn run_round(&mut self, func: &mut Function, mut steps: Option<&mut StepLog>) -> (bool, bool) {
+    fn run_round(
+        &mut self,
+        func: &mut Function,
+        use_guards: bool,
+        mut steps: Option<&mut StepLog>,
+    ) -> (bool, bool) {
         self.plans.clear();
         self.demand_plans.clear();
 
         let scalar_facts = ScalarFacts::new(func);
         let mut range_analysis = None;
+        let flow = OnceCell::new();
         if has_integral_and(func) || has_variable_shift(func) {
-            let mut cfg = ControlFlowGraph::new();
-            cfg.compute(func);
-
-            let mut dom = DomTree::new();
-            dom.compute(&cfg);
-
+            let (cfg, dom) = flow.get_or_init(|| control_flow(func));
             let mut lpt = LoopTree::new();
-            lpt.compute(&cfg, &dom);
+            lpt.compute(cfg, dom);
 
             let mut analysis = RangeAnalysis::default();
-            analysis.compute(func, &cfg, &dom, &lpt);
+            analysis.compute(func, cfg, dom, &lpt);
             range_analysis = Some(analysis);
         }
 
@@ -161,6 +276,8 @@ impl KnownBitsSimplify {
                     scalar_facts: &scalar_facts,
                     range_env: range_env.as_ref(),
                     ranged: &ranged,
+                    guard_block: use_guards.then_some(block),
+                    flow: &flow,
                 };
                 if let Some(plan) = signed_pow2_division(func, &scalar_facts, inst) {
                     divisions.push(plan);

@@ -1048,7 +1048,12 @@ impl Pipeline {
                         pass_count = passes.len()
                     )
                     .entered();
-                    run_function_pass_round(module, passes, &mut func_behavior_dirty, None, None);
+                    run_function_pass_round(
+                        module,
+                        passes,
+                        &mut func_behavior_dirty,
+                        PassScope::Module,
+                    );
                 }
                 Step::DeadArgElim => {
                     let _span = debug_span!("sonatina.optim.pipeline.dead_arg_elim").entered();
@@ -1111,14 +1116,18 @@ impl Default for Pipeline {
     }
 }
 
-/// Runs `passes` over `funcs`, or every function of `module`, reporting
-/// their steps on `funcs` to `recorder` if one records.
+/// The machine round must use the same rewrites with and without a recorder.
+pub(crate) enum PassScope<'a> {
+    Module,
+    Functions(&'a [FuncRef]),
+    Machine(&'a [FuncRef], Option<&'a mut StepRecorder>),
+}
+
 pub(crate) fn run_function_pass_round(
     module: &Module,
     passes: &[Pass],
     func_behavior_dirty: &mut bool,
-    funcs: Option<&[FuncRef]>,
-    mut recorder: Option<&mut StepRecorder>,
+    mut scope: PassScope<'_>,
 ) {
     let mut round_facts = RoundFacts::default();
     for &pass in passes {
@@ -1127,13 +1136,7 @@ pub(crate) fn run_function_pass_round(
             func_behavior::analyze_module(module);
             *func_behavior_dirty = false;
         }
-        let result = run_module_pass(
-            pass,
-            module,
-            funcs,
-            &mut round_facts,
-            recorder.as_deref_mut(),
-        );
+        let result = run_module_pass(pass, module, &mut scope, &mut round_facts);
         if result.changed && result.invalidates_func_behavior {
             *func_behavior_dirty = true;
         }
@@ -1174,9 +1177,8 @@ impl PassResult {
 fn run_module_pass(
     pass: Pass,
     module: &Module,
-    funcs: Option<&[FuncRef]>,
+    scope: &mut PassScope<'_>,
     round_facts: &mut RoundFacts,
-    recorder: Option<&mut StepRecorder>,
 ) -> PassResult {
     let _span = debug_span!("sonatina.optim.pipeline.pass_round", pass = pass.as_str()).entered();
     if pass.needs_object_facts() {
@@ -1199,13 +1201,17 @@ fn run_module_pass(
         FxHashSet::default()
     };
     let changed = AtomicBool::new(false);
+    let machine = matches!(scope, PassScope::Machine(..));
     let run_on = |func_ref: FuncRef, func: &mut Function, log: Option<&mut StepLog>| {
         let _span = debug_span!(
             "sonatina.optim.pipeline.function",
             func_ref = func_ref.as_u32()
         )
         .entered();
-        let mut ctx = PassContext::default();
+        let mut ctx = PassContext {
+            machine,
+            ..Default::default()
+        };
         if run_pass(
             pass,
             Some(func_ref),
@@ -1224,8 +1230,8 @@ fn run_module_pass(
             changed.store(true, Ordering::Relaxed);
         }
     };
-    match (funcs, recorder) {
-        (Some(funcs), Some(recorder)) => {
+    match scope {
+        PassScope::Machine(funcs, Some(recorder)) => {
             let logs = recorder.begin_pass(module, pass.into());
             let logs = sonatina_ir::parallel::map_owned(
                 &module.func_store,
@@ -1239,17 +1245,16 @@ fn run_module_pass(
             );
             recorder.end_pass(logs);
         }
-        (Some(funcs), None) => {
+        PassScope::Functions(funcs) | PassScope::Machine(funcs, None) => {
             sonatina_ir::parallel::for_each(&module.func_store, funcs, |&func_ref| {
                 module
                     .func_store
                     .modify(func_ref, |func| run_on(func_ref, func, None));
             })
         }
-        (None, None) => module
+        PassScope::Module => module
             .func_store
             .par_for_each(|func_ref, func| run_on(func_ref, func, None)),
-        (None, Some(_)) => unreachable!("steps are recorded of the listed functions"),
     }
     PassResult::new(pass, changed.load(Ordering::Relaxed))
 }
@@ -1261,6 +1266,7 @@ fn run_module_pass(
 /// allocation.
 #[derive(Default)]
 struct PassContext {
+    machine: bool,
     cfg: ControlFlowGraph,
     domtree: DomTree,
     lpt: LoopTree,
@@ -1356,7 +1362,11 @@ fn run_pass(
         }
         Pass::KnownBitsSimplify => {
             let _span = trace_span!("sonatina.optim.pipeline.pass.known_bits_simplify").entered();
-            KnownBitsSimplify::new().run_with_steps(func, log)
+            if ctx.machine {
+                KnownBitsSimplify::new().run_machine(func, log)
+            } else {
+                KnownBitsSimplify::new().run(func)
+            }
         }
         Pass::CheckedArithElim => {
             let _span = trace_span!("sonatina.optim.pipeline.pass.checked_arith_elim").entered();
@@ -1772,8 +1782,7 @@ block0:
                 &module,
                 &[Pass::AggregateCombine],
                 &mut behavior_dirty,
-                Some(&[helper]),
-                None,
+                PassScope::Functions(&[helper]),
             );
             if change_call {
                 module.func_store.modify(helper, |func| {
@@ -1792,8 +1801,7 @@ block0:
                 &module,
                 &[Pass::AggregateScalarize],
                 &mut behavior_dirty,
-                Some(&[observer]),
-                None,
+                PassScope::Functions(&[observer]),
             );
             assert!(verify_module(&module, &config).is_ok());
             module.func_store.view(observer, |func| {
@@ -3884,8 +3892,7 @@ block2:
             &module,
             &[Pass::Sccp, Pass::CfgCleanup],
             &mut func_behavior_dirty,
-            Some(&[selected]),
-            None,
+            PassScope::Functions(&[selected]),
         );
 
         module.func_store.view(selected, |func| {

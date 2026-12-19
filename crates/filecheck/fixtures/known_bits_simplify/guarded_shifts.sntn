@@ -1,0 +1,188 @@
+target = "evm-ethereum-osaka"
+
+# sameln: func public %guarded_prefix(v0.i256, v1.i256) -> i256 {
+# check: return v0;
+func public %guarded_prefix(v0.i256, v1.i256) -> i256 {
+    block0:
+        v2.i256 = shl 32.i256 v0;
+        v3.i256 = or v1 v2;
+        v4.i1 = is_zero v3;
+        br v4 block1 block2;
+
+    block1:
+        v5.i256 = shr 224.i256 v0;
+        v6.i256 = shl 224.i256 v5;
+        return v6;
+
+    block2:
+        return 0.i256;
+}
+
+# sameln: func public %one_unknown_bit(v0.i256, v1.i256) -> i256 {
+# check: return v6;
+func public %one_unknown_bit(v0.i256, v1.i256) -> i256 {
+    block0:
+        v2.i256 = shl 33.i256 v0;
+        v3.i256 = or v1 v2;
+        v4.i1 = is_zero v3;
+        br v4 block1 block2;
+
+    block1:
+        v5.i256 = shr 224.i256 v0;
+        v6.i256 = shl 224.i256 v5;
+        return v6;
+
+    block2:
+        return 0.i256;
+}
+
+# sameln: func public %both_edges(v0.i256) -> i256 {
+# check: return v0;
+# check: return v6;
+func public %both_edges(v0.i256) -> i256 {
+    block0:
+        v1.i256 = shl 64.i256 v0;
+        v2.i1 = eq 0.i256 v1;
+        br v2 block1 block2;
+
+    block1:
+        v3.i256 = shr 192.i256 v0;
+        v4.i256 = shl 192.i256 v3;
+        return v4;
+
+    block2:
+        v5.i256 = shr 192.i256 v0;
+        v6.i256 = shl 192.i256 v5;
+        return v6;
+}
+
+# sameln: func public %high_bits_on_false_edge(v0.i64, v1.i1) -> i64 {
+# check: return v0;
+func public %high_bits_on_false_edge(v0.i64, v1.i1) -> i64 {
+    block0:
+        v2.i64 = shr 8.i64 v0;
+        v3.i1 = ne v2 0.i64;
+        br v3 block3 block1;
+
+    block1:
+        br v1 block2 block3;
+
+    block2:
+        v4.i64 = shl 56.i64 v0;
+        v5.i64 = shr 56.i64 v4;
+        return v5;
+
+    block3:
+        return 0.i64;
+}
+
+# sameln: func public %bypass(v0.i256) -> i256 {
+# check: return v4;
+func public %bypass(v0.i256) -> i256 {
+    block0:
+        v1.i256 = shl 32.i256 v0;
+        v2.i1 = is_zero v1;
+        br v2 block2 block1;
+
+    block1:
+        jump block2;
+
+    block2:
+        v3.i256 = shr 224.i256 v0;
+        v4.i256 = shl 224.i256 v3;
+        return v4;
+}
+
+# sameln: func public %parallel_edges(v0.i256) -> i256 {
+# check: return v4;
+func public %parallel_edges(v0.i256) -> i256 {
+    block0:
+        v1.i256 = shl 32.i256 v0;
+        v2.i1 = is_zero v1;
+        br v2 block1 block1;
+
+    block1:
+        v3.i256 = shr 224.i256 v0;
+        v4.i256 = shl 224.i256 v3;
+        return v4;
+}
+
+# sameln: func public %discarded_all_bits(v0.i256) -> i256 {
+# check: return v4;
+func public %discarded_all_bits(v0.i256) -> i256 {
+    block0:
+        v1.i256 = shl 256.i256 v0;
+        v2.i1 = is_zero v1;
+        br v2 block1 block2;
+
+    block1:
+        v3.i256 = shr 224.i256 v0;
+        v4.i256 = shl 224.i256 v3;
+        return v4;
+
+    block2:
+        return 0.i256;
+}
+
+#! A later guard cannot justify rewriting the definition above it.
+# sameln: func public %before_guard(v0.i256) -> i256 {
+# check: return v2;
+func public %before_guard(v0.i256) -> i256 {
+    block0:
+        v1.i256 = shr 224.i256 v0;
+        v2.i256 = shl 224.i256 v1;
+        v3.i256 = shl 32.i256 v0;
+        v4.i1 = is_zero v3;
+        br v4 block1 block2;
+
+    block1:
+        return v2;
+
+    block2:
+        return 0.i256;
+}
+
+#! Only the outer shift has to be dominated by the guard.
+# sameln: func public %split_pair(v0.i256) -> i256 {
+# check: return v0;
+func public %split_pair(v0.i256) -> i256 {
+    block0:
+        v1.i256 = shr 224.i256 v0;
+        v2.i256 = shl 32.i256 v0;
+        v3.i1 = is_zero v2;
+        br v3 block1 block2;
+
+    block1:
+        v4.i256 = shl 224.i256 v1;
+        return v4;
+
+    block2:
+        return v1;
+}
+
+#! A guard on the initial value says nothing about a later iteration.
+# sameln: func public %loop_carried_word(v0.i256, v1.i256) -> i256 {
+# check: return v6;
+func public %loop_carried_word(v0.i256, v1.i256) -> i256 {
+    block0:
+        v2.i256 = shl 32.i256 v0;
+        v3.i1 = is_zero v2;
+        br v3 block1 block4;
+
+    block1:
+        v4.i256 = phi (v0 block0) (v7 block2);
+        v5.i256 = shr 224.i256 v4;
+        v6.i256 = shl 224.i256 v5;
+        v8.i1 = lt v4 v1;
+        br v8 block2 block3;
+
+    block2:
+        v7.i256 = add v4 1.i256;
+        jump block1;
+
+    block3:
+        return v6;
+
+    block4:
+        return 0.i256;
+}

@@ -232,8 +232,55 @@ mod tests {
     use crate::{
         isa::evm::LateCleanupProfile,
         object::lowering::StepKind,
-        optim::pipeline::{Pass, run_function_pass_round},
+        optim::pipeline::{Pass, PassScope, run_function_pass_round},
     };
+
+    #[test]
+    fn guarded_shift_folding_is_independent_of_machine_recording() {
+        use sonatina_ir::ir_writer::FuncWriter;
+
+        let run = |machine: bool, record: bool| {
+            let parsed = parse_module(
+                r#"
+target = "evm-ethereum-osaka"
+
+func public %guarded(v0.i256) -> i256 {
+    block0:
+        v1.i256 = shl 32.i256 v0;
+        v2.i1 = is_zero v1;
+        br v2 block1 block2;
+    block1:
+        v3.i256 = shr 224.i256 v0;
+        v4.i256 = shl 224.i256 v3;
+        return v4;
+    block2:
+        return 0.i256;
+}
+"#,
+            )
+            .unwrap();
+            let module = &parsed.module;
+            let funcs = module.funcs();
+            let mut recorder = record.then(|| StepRecorder::new(module, &funcs));
+            let scope = if machine {
+                PassScope::Machine(&funcs, recorder.as_mut())
+            } else {
+                PassScope::Functions(&funcs)
+            };
+            run_function_pass_round(module, &[Pass::KnownBitsSimplify], &mut true, scope);
+            if let Some(recorder) = recorder {
+                let steps = recorder.finish(LateCleanupProfile::Speed);
+                assert!(steps.passes[0].steps.is_empty());
+            }
+            module
+                .func_store
+                .view(funcs[0], |f| FuncWriter::new(funcs[0], f).dump_string())
+        };
+        assert!(run(false, false).contains("return v0;"));
+        let machine = run(true, false);
+        assert!(machine.contains("return v4;"));
+        assert_eq!(machine, run(true, true));
+    }
 
     /// SCCP returns right after its first cleanup for `%g`, which has no
     /// body, and then `Pass::Sccp` cleans up: `%f`'s prune, and its cleanup
@@ -266,8 +313,7 @@ func public %f(v0.i256) -> i256 {
             &parsed.module,
             &[Pass::Sccp],
             &mut true,
-            Some(&funcs),
-            Some(&mut recorder),
+            PassScope::Machine(&funcs, Some(&mut recorder)),
         );
         let steps = recorder.finish(LateCleanupProfile::Speed);
         let kinds: Vec<_> = steps.passes[0].steps.iter().map(|step| step.kind).collect();
