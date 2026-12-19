@@ -73,7 +73,9 @@ impl InterprocCtx<'_> {
             let param = *callee_fn.arg_values.get(arg_idx)?;
             let callee_uses =
                 PrivateMallocUseAnalysis::from_arg(callee_fn, &self.module.ctx, isa, param);
-            callee_uses.analyze_bounded_uses_impl(AllocExtent::Bytes(u32::MAX), false, Some(self))
+            callee_uses
+                .analyze_bounded_uses_impl(AllocExtent::Bytes(u32::MAX), false, Some(self))
+                .map(|bounds| bounds.access_end)
         });
         self.visiting.remove(&(callee, arg_idx));
         let cycle_in_subtree = self.hit_cycle;
@@ -83,6 +85,12 @@ impl InterprocCtx<'_> {
         }
         result
     }
+}
+
+#[derive(Default)]
+struct AccessBounds {
+    access_end: u32,
+    read_end: u32,
 }
 
 pub(crate) struct PrivateMallocUseAnalysis<'a> {
@@ -157,13 +165,14 @@ impl<'a> PrivateMallocUseAnalysis<'a> {
     /// allowing derived pointers to be passed as arguments to private callees
     /// in `funcs` when every callee access stays within the remaining bytes of
     /// the allocation and does not observe or escape the pointer.
+    /// Returns an exclusive upper bound on bytes the allocation may expose.
     pub(crate) fn analyze_bounded_private_address_uses_interprocedural(
         &self,
         module: &Module,
         funcs: &FxHashSet<FuncRef>,
         alloc_size: ValueId,
         cache: &mut PrivateArgExtentCache,
-    ) -> Option<()> {
+    ) -> Option<u32> {
         let mut interproc = InterprocCtx {
             module,
             funcs,
@@ -172,7 +181,7 @@ impl<'a> PrivateMallocUseAnalysis<'a> {
             hit_cycle: false,
         };
         self.analyze_bounded_uses_impl(AllocExtent::Value(alloc_size), false, Some(&mut interproc))
-            .map(|_| ())
+            .map(|bounds| bounds.read_end)
     }
 
     fn analyze_bounded_uses_impl(
@@ -180,8 +189,8 @@ impl<'a> PrivateMallocUseAnalysis<'a> {
         alloc_size: AllocExtent,
         exact_heap_base: bool,
         mut interproc: Option<&mut InterprocCtx<'_>>,
-    ) -> Option<u32> {
-        let mut max_end = 0u32;
+    ) -> Option<AccessBounds> {
+        let mut bounds = AccessBounds::default();
         for block in self.function.layout.iter_block() {
             for inst in self.function.layout.iter_inst(block) {
                 if !self.is_origin_inst(inst) && self.inst_uses_derived_value(inst) {
@@ -191,12 +200,17 @@ impl<'a> PrivateMallocUseAnalysis<'a> {
                         exact_heap_base,
                         interproc.as_deref_mut(),
                     )?;
-                    max_end = max_end.max(end);
+                    bounds.access_end = bounds.access_end.max(end);
+                    // Only ordinary stores are discounted. Copies and calls
+                    // conservatively count their entire access extent as read.
+                    if !matches!(self.resolve(inst), EvmInstKind::Mstore(_)) {
+                        bounds.read_end = bounds.read_end.max(end);
+                    }
                 }
             }
         }
 
-        Some(max_end)
+        Some(bounds)
     }
 
     fn compute_derived_values(&mut self) {
@@ -565,7 +579,9 @@ impl<'a> PrivateMallocUseAnalysis<'a> {
         // A dynamic or symbolic extent is bounded when it is exactly the
         // allocation's extent and the access starts at its base. Cyclic or
         // mixed-origin pointer phis cannot establish this exact base.
-        (alloc_size.matches_value(len) && self.derived_const_offset(addr) == Some(0)).then_some(0)
+        // A symbolic full-buffer access leaves no provably unread suffix.
+        (alloc_size.matches_value(len) && self.derived_const_offset(addr) == Some(0))
+            .then_some(u32::MAX)
     }
 
     fn derived_offset_range(&self, value: ValueId) -> Option<(u32, u32)> {
@@ -1081,7 +1097,7 @@ impl<'a> PrivateMallocUseAnalysis<'a> {
         Some((a_lo - b_hi, a_hi - b_lo))
     }
 
-    fn derived_const_offset(&self, value: ValueId) -> Option<i64> {
+    pub(super) fn derived_const_offset(&self, value: ValueId) -> Option<i64> {
         let mut cache = FxHashMap::default();
         self.derived_const_offset_impl(value, &mut FxHashSet::default(), &mut cache)
             .0
