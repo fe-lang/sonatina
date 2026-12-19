@@ -62,6 +62,9 @@ impl SimplifiedInst {
 pub(crate) trait ExprFactProvider {
     fn known_imm(&self, v: ValueId) -> Option<Immediate>;
     fn known_bits(&self, func: &Function, v: ValueId) -> KnownBits;
+    fn known_zero_in(&self, func: &Function, value: ValueId, mask: U256) -> bool {
+        self.known_bits(func, value).all_zero_in(mask)
+    }
     fn range(&self, _v: ValueId) -> Option<RangeFact> {
         None
     }
@@ -1347,7 +1350,7 @@ fn undo_inverse_shift(
         BinaryInstKind::Shr => type_mask(ty) & !(type_mask(ty) >> count),
         _ => low_mask(count as u16),
     };
-    facts.known_bits(func, x).all_zero_in(dropped).then_some(x)
+    facts.known_zero_in(func, x, dropped).then_some(x)
 }
 
 pub(crate) fn simplify_cast(
