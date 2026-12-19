@@ -1,0 +1,54 @@
+---
+source: crates/codegen/tests/evm.rs
+expression: opt_ir_snapshot
+input_file: test_files/evm/switch_suffix_order.sntn
+---
+target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
+
+func public %entry() {
+    block0:
+        v0.i256 = evm_calldata_load 0.i256;
+        v1.i256 = and v0 7.i256;
+        br_table v1 block6 (0.i256 block5) (1.i256 block1) (2.i256 block2) (3.i256 block3) (4.i256 block4);
+
+    block1:
+        evm_mstore8 28.i256 2.i8;
+        evm_mstore8 29.i256 3.i8;
+        evm_mstore8 30.i256 4.i8;
+        evm_mstore8 31.i256 5.i8;
+        jump block6;
+
+    block2:
+        evm_mstore8 29.i256 3.i8;
+        evm_mstore8 30.i256 4.i8;
+        evm_mstore8 31.i256 5.i8;
+        jump block6;
+
+    block3:
+        evm_mstore8 30.i256 4.i8;
+        evm_mstore8 31.i256 5.i8;
+        jump block6;
+
+    block4:
+        evm_mstore8 31.i256 5.i8;
+        jump block6;
+
+    block5:
+        evm_mstore8 27.i256 1.i8;
+        evm_mstore8 28.i256 2.i8;
+        evm_mstore8 29.i256 3.i8;
+        evm_mstore8 30.i256 4.i8;
+        evm_mstore8 31.i256 5.i8;
+        jump block6;
+
+    block6:
+        evm_return 0.i256 32.i256;
+}
+
+
+object @Contract {
+    section runtime {
+        entry %entry;
+    }
+}
