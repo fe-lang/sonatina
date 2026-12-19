@@ -457,13 +457,27 @@ impl Inliner {
                         scalarizable_returns = closed_returns;
                     };
 
+                    let splice_site = trivial::SpliceSite {
+                        callee_calls,
+                        reconstruction_insts,
+                        // Constant indices alone let the pack fold. Since splicing
+                        // bypasses the growth budget, limit the extra allowance to
+                        // calls where a known argument may also simplify the fields.
+                        projects_result: callee_calls > 1
+                            && !recursive_callsite
+                            && result_used
+                            && !known_args.is_empty()
+                            && self.config.enable_single_block_splice
+                            && module.func_store.view(caller_ref, |caller| {
+                                trivial::only_projects_result(caller, site.call_inst)
+                            }),
+                    };
                     let trivial_plan = if let Some(callee) = snapshot_callee {
                         trivial::analyze_callee(
                             module,
                             site.callee,
                             callee,
-                            callee_calls,
-                            reconstruction_insts,
+                            splice_site,
                             &self.config,
                             &mut stats,
                         )
@@ -473,8 +487,7 @@ impl Inliner {
                                 module,
                                 site.callee,
                                 callee,
-                                callee_calls,
-                                reconstruction_insts,
+                                splice_site,
                                 &self.config,
                                 &mut stats,
                             )
@@ -990,8 +1003,11 @@ func public %caller(v0.i256) {{
                     &module,
                     site.callee,
                     callee,
-                    counts[&site.callee],
-                    0,
+                    trivial::SpliceSite {
+                        callee_calls: counts[&site.callee],
+                        reconstruction_insts: 0,
+                        projects_result: false,
+                    },
                     &InlinerConfig::default(),
                     &mut stats,
                 )

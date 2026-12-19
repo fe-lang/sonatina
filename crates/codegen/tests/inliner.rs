@@ -4106,3 +4106,104 @@ fn agg_make_splices_like_its_insert_chain() {
         }
     }
 }
+
+#[test]
+fn projected_constructor_splice_charges_for_field_computations() {
+    let source = r#"
+target = "evm-ethereum-london"
+
+type @path = { i256, i256, i256 };
+
+func private %path(v0.i256, v1.i256) -> @path {
+    block0:
+        v2.i256 = shl v1 1.i256;
+        v3.i256 = sub v2 1.i256;
+        v4.i256 = and v0 v3;
+        v5.@path = agg.make @path v4 v1 0.i256;
+        return v5;
+}
+
+func public %caller(v0.i256, v1.i256) -> i256 {
+    block0:
+        v2.@path = call %path v0 10.i256;
+        v3.i256 = extract_value v2 0.i256;
+        v4.@path = call %path v1 5.i256;
+        v5.i256 = extract_value v4 0.i256;
+        v6.i256 = add v3 v5;
+        return v6;
+}
+"#;
+    let run = |source: &str, cap| {
+        let mut parsed = sonatina_parser::parse_module(source).unwrap();
+        let mut inliner = Inliner::new(InlinerConfig {
+            splice_max_insts: cap,
+            ..Default::default()
+        });
+        let stats = inliner.run(&mut parsed.module);
+        let report = verify_module(
+            &parsed.module,
+            &VerifierConfig::for_level(VerificationLevel::Full),
+        );
+        assert!(!report.has_errors(), "{report}");
+        if stats.calls_spliced != 0 {
+            let mut pipeline = Pipeline::new();
+            pipeline.add_step(Step::FuncPasses(vec![Pass::Sccp]));
+            pipeline.run(&mut parsed.module);
+            assert_module_verified(&parsed.module);
+            let caller = find_func(&parsed.module, "caller");
+            parsed.module.func_store.view(caller, |func| {
+                let text = FuncWriter::new(caller, func).dump_string();
+                assert!(!text.contains("agg.make"), "{text}");
+                assert!(!text.contains("extract_value"), "{text}");
+            });
+        }
+        stats.calls_spliced
+    };
+
+    assert_eq!(run(source, 4), 2);
+    assert_eq!(run(source, 3), 0);
+    let dynamic = source
+        .replace("v0 10.i256", "v0 v1")
+        .replace("v1 5.i256", "v1 v0");
+    assert_eq!(run(&dynamic, 4), 0);
+    let escapes = source.replace(
+        "func private %path",
+        "declare external %consume(@path) -> i256;\nfunc private %path",
+    );
+    let mixed = escapes.replace(
+        "return v6;",
+        "v7.i256 = call %consume v2;\n        v8.i256 = call %consume v4;\n        return v6;",
+    );
+    assert_eq!(run(&mixed, 4), 0);
+    let escapes = escapes
+        .replace("extract_value v2 0.i256", "call %consume v2")
+        .replace("extract_value v4 0.i256", "call %consume v4");
+    assert_eq!(run(&escapes, 4), 0);
+
+    let array = source
+        .replace("type @path = { i256, i256, i256 };", "")
+        .replace("@path", "[i256; 3]");
+    assert_eq!(run(&array, 4), 2);
+    let indexed = array
+        .replace("extract_value v2 0.i256", "extract_value v2 v0")
+        .replace("extract_value v4 0.i256", "extract_value v4 v1");
+    assert_eq!(run(&indexed, 4), 0);
+
+    // Allow one more instruction so the second use alone rules out the credit.
+    let shared = source.replace(
+        "return v5;",
+        "v6.i256 = extract_value v5 0.i256;\n        return v5;",
+    );
+    assert_ne!(shared, source);
+    assert_eq!(run(&shared, 5), 0);
+    let wide = source
+        .replace("{ i256, i256, i256 }", "{ i256, i256, i256, i256, i256 }")
+        .replace("v4 v1 0.i256;", "v4 v1 0.i256 1.i256 2.i256;");
+    assert_eq!(run(&wide, 4), 0);
+    let projections = source.replace(
+        "return v6;",
+        "v7.i256 = extract_value v2 1.i256;\n        v8.i256 = add v6 v7;\n        return v8;",
+    );
+    assert_ne!(projections, source);
+    assert_eq!(run(&projections, 4), 2);
+}
