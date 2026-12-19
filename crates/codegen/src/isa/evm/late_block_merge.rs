@@ -101,7 +101,7 @@ pub(super) fn run_late_block_merge_for_runs(
 
     let mut merger = LateBlockMerge::new(vcode, block_order);
     let mut changed = merger.run_exact_block_dedup(vcode, block_order, entry_block);
-    changed |= merger.run_fallthrough_suffix_merge(vcode, block_order, profile);
+    changed |= merger.run_fallthrough_suffix_merge(vcode, block_order, entry_block, profile);
     match runs_target {
         None => {
             if profile == LateCleanupProfile::Size {
@@ -139,6 +139,109 @@ fn split_unconditional_block_jump<'a>(
         return None;
     };
     Some((&insts[..insts.len() - 2], target))
+}
+
+// For n arms with roughly uniform frequency, sharing adds (n - 1) / 2
+// JUMPDESTs per call and saves an 11-gas jump on n - 1 arms. Limiting n
+// to 16 keeps average gas down, though a long arm can cost more.
+const MAX_SPEED_CHAIN_LEN: usize = 16;
+
+fn suffix_cut(
+    vcode: &VCode<OpCode>,
+    labels: &FxHashSet<VCodeInst>,
+    longer: &[VCodeInst],
+    shorter: &[VCodeInst],
+) -> Option<usize> {
+    if shorter.is_empty() || longer.len() <= shorter.len() {
+        return None;
+    }
+    let cut = longer.len() - shorter.len();
+    if !may_fall_through(vcode.insts[longer[cut - 1]]) {
+        return None;
+    }
+    for (&a, &b) in longer[cut..].iter().zip(shorter) {
+        if labels.contains(&a)
+            || labels.contains(&b)
+            || matches!(vcode.insts[a], OpCode::JUMPDEST)
+            || inst_key(vcode, a)? != inst_key(vcode, b)?
+        {
+            return None;
+        }
+    }
+    Some(cut)
+}
+
+// Match a contiguous run of explicit jumps to the same join, followed by
+// one arm falling through to it. Block labels travel with their bodies.
+// Reject an incoming fallthrough, which would instead follow the new order.
+fn order_suffix_chain(
+    vcode: &mut VCode<OpCode>,
+    order: &mut [BlockId],
+    end: usize,
+    entry: BlockId,
+    labels: &FxHashSet<VCodeInst>,
+) -> bool {
+    let insts = |idx: usize| vcode.blocks[order[idx]].as_slice(&vcode.insts_pool);
+    let last = insts(end);
+    if last
+        .last()
+        .is_none_or(|&i| !may_fall_through(vcode.insts[i]))
+    {
+        return false;
+    }
+    let join = order[end + 1];
+    let mut arms = SmallVec::<[(BlockId, usize); MAX_SPEED_CHAIN_LEN]>::new();
+    arms.push((order[end], last.len()));
+    let mut start = end;
+    while start > 0 {
+        let Some((body, target)) = split_unconditional_block_jump(vcode, insts(start - 1), labels)
+        else {
+            break;
+        };
+        if target != join {
+            break;
+        }
+        if arms.len() == MAX_SPEED_CHAIN_LEN {
+            return false;
+        }
+        start -= 1;
+        arms.push((order[start], body.len()));
+    }
+    // Arms were collected backwards. An ascending list of lengths here
+    // means the existing forward merge can already handle the layout.
+    if arms.len() < 2
+        || start == 0
+        || order[start..=end].contains(&entry)
+        || insts(start - 1)
+            .last()
+            .is_none_or(|&i| may_fall_through(vcode.insts[i]))
+        || arms.is_sorted_by_key(|&(_, len)| len)
+    {
+        return false;
+    }
+    arms.sort_unstable_by_key(|&(_, len)| std::cmp::Reverse(len));
+    let body =
+        |(block, len): (BlockId, usize)| &vcode.blocks[block].as_slice(&vcode.insts_pool)[..len];
+    if arms.iter().any(|&arm| {
+        body(arm).iter().any(|&i| {
+            labels.contains(&i) || matches!(vcode.insts[i], OpCode::PC | OpCode::JUMPDEST)
+        })
+    }) || !arms
+        .windows(2)
+        .all(|w| suffix_cut(vcode, labels, body(w[0]), body(w[1])).is_some())
+    {
+        return false;
+    }
+    // Every longer arm keeps its unique prefix. The shortest keeps its
+    // whole body. No arm needs its old jump to the join.
+    for (i, &(block, len)) in arms.iter().enumerate() {
+        let keep = len - arms.get(i + 1).map_or(0, |&(_, n)| n);
+        let old = block_insts(vcode, block);
+        clear_removed_inst_metadata(vcode, &old[keep..]);
+        replace_block_insts(vcode, block, &old[..keep]);
+        order[start + i] = block;
+    }
+    true
 }
 
 fn clear_removed_inst_metadata(vcode: &mut VCode<OpCode>, removed: &[VCodeInst]) {
@@ -835,14 +938,9 @@ impl LateBlockMerge {
         &mut self,
         vcode: &mut VCode<OpCode>,
         block_order: &mut [BlockId],
+        entry_block: BlockId,
         profile: LateCleanupProfile,
     ) -> bool {
-        // In Speed mode, cap consecutive fallthrough chains at 16 blocks (and
-        // require the final block in the chain to fall through to the join) so
-        // every merged block eliminates its 11-gas `PUSH; JUMP` and average
-        // fallthrough JUMPDEST cost (<= 7.5 gas) stays strictly below 11 gas.
-        const MAX_SPEED_CHAIN_LEN: usize = 16;
-
         let mut changed = false;
         let label_targets = referenced_insn_label_targets(vcode);
 
@@ -862,6 +960,12 @@ impl LateBlockMerge {
                 clear_removed_inst_metadata(vcode, removed);
                 changed = true;
             }
+        }
+
+        // The last arm already falls through. If all arms form one suffix
+        // chain, layout need not depend on the original order of the cases.
+        for end in 2..block_order.len().saturating_sub(1) {
+            changed |= order_suffix_chain(vcode, block_order, end, entry_block, &label_targets);
         }
 
         // Pass 2: analyze suffix-match opportunities between adjacent blocks.
@@ -900,34 +1004,12 @@ impl LateBlockMerge {
                 continue;
             };
 
-            if target_a != target_b || b_body.is_empty() || a_body.len() <= b_body.len() {
-                matches.push(None);
-                continue;
-            }
-
-            let cut = a_body.len() - b_body.len();
-            if !may_fall_through(vcode.insts[a_body[cut - 1]])
-                || a_insts[cut..]
-                    .iter()
-                    .any(|inst| label_targets.contains(inst))
-                || b_body.iter().any(|inst| label_targets.contains(inst))
-            {
-                matches.push(None);
-                continue;
-            }
-
-            let suffix_eq = a_body[cut..].iter().zip(b_body.iter()).all(|(&ai, &bi)| {
-                if (vcode.insts[ai] as u8) == (OpCode::JUMPDEST as u8)
-                    || (vcode.insts[bi] as u8) == (OpCode::JUMPDEST as u8)
-                {
-                    return false;
-                }
-                match (inst_key(vcode, ai), inst_key(vcode, bi)) {
-                    (Some(ka), Some(kb)) => ka == kb,
-                    _ => false,
-                }
-            });
-            matches.push(suffix_eq.then_some(SuffixMatch {
+            let cut = if target_a == target_b {
+                suffix_cut(vcode, &label_targets, a_body, b_body)
+            } else {
+                None
+            };
+            matches.push(cut.map(|cut| SuffixMatch {
                 cut,
                 target: target_a,
                 next_falls_through_to_target,
@@ -1823,6 +1905,160 @@ mod tests {
                 fixup: FixupKey::None,
             })
         );
+    }
+
+    fn suffix_arms(lengths: &[u32], dispatch: OpCode) -> (VCode<OpCode>, Vec<BlockId>) {
+        let mut code = VCode::default();
+        let join = BlockId(lengths.len() as u32 + 1);
+        let mut order = vec![BlockId(0)];
+        code.add_inst_to_block(dispatch, None, order[0]);
+        for &len in lengths {
+            let arm = BlockId(len);
+            order.push(arm);
+            for byte in (1..=len).rev() {
+                push_imm(&mut code, arm, &[byte as u8]);
+                code.add_inst_to_block(OpCode::POP, None, arm);
+            }
+            if len != *lengths.last().unwrap() {
+                push_block(&mut code, arm, join);
+                code.add_inst_to_block(OpCode::JUMP, None, arm);
+            }
+        }
+        order.push(join);
+        code.add_inst_to_block(OpCode::STOP, None, join);
+        (code, order)
+    }
+
+    #[test]
+    fn fallthrough_suffix_merge_is_independent_of_case_order() {
+        for lengths in [
+            [1, 2, 3],
+            [1, 3, 2],
+            [2, 1, 3],
+            [2, 3, 1],
+            [3, 1, 2],
+            [3, 2, 1],
+        ] {
+            let (mut code, mut order) = suffix_arms(&lengths, OpCode::JUMP);
+            assert!(run_late_block_merge(
+                &mut code,
+                &mut order,
+                BlockId(0),
+                LateCleanupProfile::Speed
+            ));
+            assert_eq!(order, [0, 3, 2, 1, 4].map(BlockId));
+            for n in 1..=3 {
+                let insts = block_insts(&code, BlockId(n));
+                assert_eq!(insts.len(), 2);
+                assert_eq!(
+                    code.inst_imm_bytes.get(insts[0]).unwrap().1.as_slice(),
+                    &[n as u8]
+                );
+                assert!(matches!(code.insts[insts[1]], OpCode::POP));
+            }
+            assert_eq!(code.fixups.values().count(), 0);
+            assert_eq!(code.inst_imm_bytes.values().count(), 3);
+        }
+    }
+
+    #[test]
+    fn suffix_order_preserves_incoming_fallthrough_entry_and_chain_limit() {
+        for (dispatch, entry, len) in [
+            (OpCode::JUMPI, BlockId(0), 3),
+            (OpCode::JUMP, BlockId(2), 3),
+            (OpCode::JUMP, BlockId(0), MAX_SPEED_CHAIN_LEN + 1),
+        ] {
+            let lengths: Vec<_> = (1..=len as u32).collect();
+            let (mut code, mut order) = suffix_arms(&lengths, dispatch);
+            let original = order.clone();
+            assert!(!run_late_block_merge(
+                &mut code,
+                &mut order,
+                entry,
+                LateCleanupProfile::Speed
+            ));
+            assert_eq!(order, original);
+        }
+    }
+
+    #[test]
+    fn suffix_order_rejects_an_empty_predecessor() {
+        let (mut code, mut order) = suffix_arms(&[1, 2, 3], OpCode::JUMP);
+        replace_block_insts(&mut code, BlockId(0), &[]);
+        let original = order.clone();
+        assert!(!order_suffix_chain(
+            &mut code,
+            &mut order,
+            3,
+            BlockId(0),
+            &FxHashSet::default()
+        ));
+        assert_eq!(order, original);
+    }
+
+    #[test]
+    fn size_suffix_order_preserves_a_separate_jump_to_the_join() {
+        let (mut code, mut order) = suffix_arms(&[1, 2, 3], OpCode::PUSH0);
+        let entry = BlockId(0);
+        let join = BlockId(4);
+        push_block(&mut code, entry, join);
+        code.add_inst_to_block(OpCode::JUMPI, None, entry);
+        push_block(&mut code, entry, BlockId(2));
+        code.add_inst_to_block(OpCode::JUMP, None, entry);
+
+        assert!(run_late_block_merge(
+            &mut code,
+            &mut order,
+            entry,
+            LateCleanupProfile::Size
+        ));
+        assert_eq!(order, [0, 3, 2, 1, 4].map(BlockId));
+        assert_eq!(block_label_targets(&code, entry), [join, BlockId(2)]);
+        assert_eq!(code.fixups.values().count(), 2);
+    }
+
+    #[test]
+    fn suffix_order_preserves_instruction_labels_and_rejects_tied_lengths() {
+        for label in [false, true] {
+            let (mut code, mut order) = suffix_arms(&[1, 2, 3], OpCode::JUMP);
+            let arm = block_insts(&code, BlockId(3));
+            if label {
+                push_insn(&mut code, BlockId(4), arm[0]);
+            } else {
+                // Remove one step, leaving a second two-step arm at the join.
+                replace_block_insts(&mut code, BlockId(3), &arm[2..]);
+            }
+            let original = order.clone();
+            let labels = referenced_insn_label_targets(&code);
+            assert!(!order_suffix_chain(
+                &mut code,
+                &mut order,
+                3,
+                BlockId(0),
+                &labels
+            ));
+            assert_eq!(order, original);
+        }
+    }
+
+    #[test]
+    fn suffix_order_requires_equal_immediates_and_no_local_pc() {
+        for pc in [true, false] {
+            let (mut code, mut order) = suffix_arms(&[1, 2, 3], OpCode::JUMP);
+            let arm = block_insts(&code, BlockId(3));
+            if pc {
+                code.insts[arm[0]] = OpCode::PC;
+                code.inst_imm_bytes.remove(arm[0]);
+            } else {
+                code.inst_imm_bytes.insert((arm[4], smallvec![99]));
+            }
+            assert!(!run_late_block_merge(
+                &mut code,
+                &mut order,
+                BlockId(0),
+                LateCleanupProfile::Speed
+            ));
+        }
     }
 
     #[test]

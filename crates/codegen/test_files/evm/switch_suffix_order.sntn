@@ -1,0 +1,69 @@
+#! evm.config: { opt: 2, vcode: true, bytecode_hex: false, stackify_trace: false, evm_trace: false }
+#! evm.case: key_0
+#!   calldata: u256(0)
+#!   expect: return u256(4328719365)
+#! evm.case: key_1
+#!   calldata: u256(1)
+#!   expect: return u256(33752069)
+#! evm.case: key_2
+#!   calldata: u256(2)
+#!   expect: return u256(197637)
+#! evm.case: key_3
+#!   calldata: u256(3)
+#!   expect: return u256(1029)
+#! evm.case: key_4
+#!   calldata: u256(4)
+#!   expect: return u256(5)
+#! evm.case: key_5
+#!   calldata: u256(5)
+#!   expect: return u256(0)
+#! evm.case: key_6
+#!   calldata: u256(6)
+#!   expect: return u256(0)
+#! evm.case: key_7
+#!   calldata: u256(7)
+#!   expect: return u256(0)
+
+target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x40
+
+# Each key writes a suffix of 01 02 03 04 05. The longest arm comes last.
+func public %entry() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = and v0 7.i256;
+    br_table v1 block6 (0.i256 block5) (1.i256 block1) (2.i256 block2) (3.i256 block3) (4.i256 block4);
+block1:
+    evm_mstore8 28.i256 2.i8;
+    evm_mstore8 29.i256 3.i8;
+    evm_mstore8 30.i256 4.i8;
+    evm_mstore8 31.i256 5.i8;
+    jump block6;
+block2:
+    evm_mstore8 29.i256 3.i8;
+    evm_mstore8 30.i256 4.i8;
+    evm_mstore8 31.i256 5.i8;
+    jump block6;
+block3:
+    evm_mstore8 30.i256 4.i8;
+    evm_mstore8 31.i256 5.i8;
+    jump block6;
+block4:
+    evm_mstore8 31.i256 5.i8;
+    jump block6;
+block5:
+    evm_mstore8 27.i256 1.i8;
+    evm_mstore8 28.i256 2.i8;
+    evm_mstore8 29.i256 3.i8;
+    evm_mstore8 30.i256 4.i8;
+    evm_mstore8 31.i256 5.i8;
+    jump block6;
+block6:
+    evm_return 0.i256 32.i256;
+}
+
+object @Contract {
+    section runtime {
+        entry %entry;
+    }
+}
