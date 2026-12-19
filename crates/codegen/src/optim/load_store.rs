@@ -1,10 +1,11 @@
 use cranelift_entity::SecondaryMap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sonatina_ir::{
-    AccessKind, AccessLoc, AddressSpaceId, ControlFlowGraph, Function, InstDowncast, InstEffects,
-    InstId, MemoryAccess, Type, ValueId,
+    AccessKind, AccessLoc, AddressSpaceId, ControlFlowGraph, Function, I256, InstDowncast,
+    InstEffects, InstId, MemoryAccess, Type, ValueId,
     bitset::BitSet,
     inst::{
+        arith::{Shl, Shr},
         control_flow,
         data::{Alloca, Memzero, Mload, Mstore},
         evm::{
@@ -17,6 +18,7 @@ use sonatina_ir::{
 
 use super::dead_malloc::eliminate_dead_mallocs;
 use crate::transform::aggregate::{MemoryReach, ObjectEffectSummaryMap, RawObjectAccesses};
+use sonatina_triple::Architecture;
 
 mod absolute;
 use absolute::{AbsoluteLocations, absolute_interval};
@@ -859,8 +861,9 @@ fn transfer_backward(
     facts: &BackwardFacts,
     rewrite: bool,
 ) -> bool {
-    // The fixed point does not mutate IR, and backward rewriting only removes
-    // stores. Neither can delete the values or allocation roots in live keys.
+    // Rewriting only replaces store operands or removes stores. Neither
+    // operation can delete values or allocation roots in live keys.
+    let mut changed = false;
     let effects = memory_effects(func, inst, facts.objects);
 
     // A call that may end the execution observes every storage write before
@@ -923,6 +926,19 @@ fn transfer_backward(
                         return remove_store(func, inst, analysis, rewrite);
                     }
 
+                    if rewrite
+                        && let TrackedLocKey::Linear(key) = &key
+                        && let Some((replacement, tail)) = masked_store_tail(func, inst, key)
+                        && (next_store_covers(func, inst, &tail, analysis)
+                            || (!has_whole_space_live
+                                && (!live_at_exit || exit_live_covers(live, &tail, analysis))
+                                && !range_is_read(live, &tail, analysis)))
+                    {
+                        func.dfg
+                            .replace_inst_preserving_results(inst, Box::new(replacement));
+                        changed = true;
+                    }
+
                     kill_must_alias_live(&mut live.exact_live, &key, analysis);
                     if let TrackedLocKey::Linear(key) = &key {
                         discharge_live_ranges(&mut live.range_live, &key.range(), analysis);
@@ -946,14 +962,7 @@ fn transfer_backward(
                             Some(&range.base),
                             &facts.alloca_visibility,
                         )
-                        && !live
-                            .exact_live
-                            .candidates(Some(range.space), interval)
-                            .any(|key| analysis.range_may_alias_key(&range, key))
-                        && !live
-                            .range_live
-                            .iter()
-                            .any(|other| analysis.ranges_may_alias(other, &range));
+                        && !range_is_read(live, &range, analysis);
 
                     if dead && store_is_removable(func, inst) {
                         return remove_store(func, inst, analysis, rewrite);
@@ -980,7 +989,92 @@ fn transfer_backward(
             .insert(func.ctx().address_spaces().default_space());
     }
 
+    changed
+}
+
+/// A later unknown read makes the whole address space live, even through
+/// a write. Check the next effect locally before giving up on that case.
+/// Each scan stops at the next store or other effect, so scans are disjoint.
+fn next_store_covers(
+    func: &Function,
+    mut inst: InstId,
+    tail: &LinearRangeKey,
+    analysis: &mut MemoryAccessAnalysis,
+) -> bool {
+    while let Some(next) = func.layout.next_inst_of(inst) {
+        if func.dfg.downcast::<&Mstore>(next).is_some() {
+            return func.dfg.effects(next).accesses.iter().any(|a| {
+                if a.kind != AccessKind::Write || !a.must_happen {
+                    return false;
+                }
+                let Some(TrackedLocKey::Linear(write)) = analysis.trackable_exact_loc(func, a)
+                else {
+                    return false;
+                };
+                analysis.write_coverage(tail, &write.range()) == RangeCoverage::FullyCovered
+            });
+        }
+        if !func.dfg.can_speculate(next) {
+            break;
+        }
+        inst = next;
+    }
     false
+}
+
+fn range_is_read(
+    live: &LiveState,
+    range: &LinearRangeKey,
+    analysis: &MemoryAccessAnalysis,
+) -> bool {
+    live.exact_live
+        .candidates(Some(range.space), range.absolute_interval())
+        .any(|key| analysis.range_may_alias_key(range, key))
+        || live
+            .range_live
+            .iter()
+            .any(|other| analysis.ranges_may_alias(other, range))
+}
+
+/// An EVM word is big endian. Removing a pair of equal logical shifts
+/// changes only the trailing bytes, leaving the store and memory expansion
+/// intact. The caller must prove those bytes dead on every successor.
+fn masked_store_tail(
+    func: &Function,
+    inst: InstId,
+    key: &LinearLocKey,
+) -> Option<(Mstore, LinearRangeKey)> {
+    if key.bytes != 32
+        || key.ty != Type::I256
+        || func.ctx().triple.architecture != Architecture::Evm
+    {
+        return None;
+    }
+    let store = func.dfg.downcast::<&Mstore>(inst)?;
+    let outer = func
+        .dfg
+        .downcast::<&Shl>(func.dfg.value_inst(*store.value())?)?;
+    // Reusing the unmasked word should eliminate the mask. Otherwise both
+    // words could stay live across the store.
+    if func.dfg.users_num(*store.value()) != 1 || store.addr() == store.value() {
+        return None;
+    }
+    let inner = func
+        .dfg
+        .downcast::<&Shr>(func.dfg.value_inst(*outer.value())?)?;
+    let shift = func.dfg.value_imm(*outer.bits())?.as_i256();
+    if shift != func.dfg.value_imm(*inner.bits())?.as_i256()
+        || shift <= I256::zero()
+        || shift >= I256::from(256)
+    {
+        return None;
+    }
+    // Include a partially masked byte in the proof too.
+    let mut tail = key.range();
+    tail.bytes = (shift.trunc_to_i64() + 7) / 8;
+    tail.offset = tail.offset.checked_add(32 - tail.bytes)?;
+    let new = Mstore::new_unchecked(func.inst_set(), *store.addr(), *inner.value(), Type::I256);
+    Some((new, tail))
 }
 
 /// Whether `key` lies in an allocation the function makes itself, which no
