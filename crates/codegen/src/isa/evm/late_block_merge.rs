@@ -1982,6 +1982,42 @@ mod tests {
     }
 
     #[test]
+    fn suffix_order_rejects_an_empty_predecessor() {
+        let (mut code, mut order) = suffix_arms(&[1, 2, 3], OpCode::JUMP);
+        replace_block_insts(&mut code, BlockId(0), &[]);
+        let original = order.clone();
+        assert!(!order_suffix_chain(
+            &mut code,
+            &mut order,
+            3,
+            BlockId(0),
+            &FxHashSet::default()
+        ));
+        assert_eq!(order, original);
+    }
+
+    #[test]
+    fn size_suffix_order_preserves_a_separate_jump_to_the_join() {
+        let (mut code, mut order) = suffix_arms(&[1, 2, 3], OpCode::PUSH0);
+        let entry = BlockId(0);
+        let join = BlockId(4);
+        push_block(&mut code, entry, join);
+        code.add_inst_to_block(OpCode::JUMPI, None, entry);
+        push_block(&mut code, entry, BlockId(2));
+        code.add_inst_to_block(OpCode::JUMP, None, entry);
+
+        assert!(run_late_block_merge(
+            &mut code,
+            &mut order,
+            entry,
+            LateCleanupProfile::Size
+        ));
+        assert_eq!(order, [0, 3, 2, 1, 4].map(BlockId));
+        assert_eq!(block_label_targets(&code, entry), [join, BlockId(2)]);
+        assert_eq!(code.fixups.values().count(), 2);
+    }
+
+    #[test]
     fn suffix_order_preserves_instruction_labels_and_rejects_tied_lengths() {
         for label in [false, true] {
             let (mut code, mut order) = suffix_arms(&[1, 2, 3], OpCode::JUMP);
