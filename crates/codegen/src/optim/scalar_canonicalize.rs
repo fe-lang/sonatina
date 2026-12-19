@@ -241,6 +241,78 @@ impl Default for ScalarCanonicalize {
     }
 }
 
+/// Reuse a nearby offset when an index has just two uses:
+/// `y = b + x; a - x` becomes `y = b + x; (a + b) - y`.
+/// This leaves the scale with one user, so known-bits simplification can
+/// turn repeated binary selections into a single cached EVM BYTE table.
+fn reuse_scaled_offset(
+    func: &Function,
+    inst: InstId,
+    lhs: ValueId,
+    rhs: ValueId,
+) -> Option<InstSpec> {
+    if func.ctx().triple.architecture != Architecture::Evm || func.dfg.value_ty(lhs) != Type::I256 {
+        return None;
+    }
+    let a = func.dfg.value_imm(lhs)?.as_i256().to_u256();
+    if a.is_zero() || a > U256::from(u8::MAX) || func.dfg.users_num(rhs) != 2 {
+        return None;
+    }
+    let scale = func.dfg.inst(func.dfg.value_inst(rhs)?);
+    let [x, y] = scale.collect_values()[..] else {
+        return None;
+    };
+    match scale.kind() {
+        InstClassKind::Binary(BinaryInstKind::Mul)
+            if func.dfg.value_imm(x).is_some() || func.dfg.value_imm(y).is_some() => {}
+        InstClassKind::Binary(BinaryInstKind::Shl) if func.dfg.value_imm(x).is_some() => {}
+        _ => return None,
+    }
+    let &add = func.dfg.users(rhs).find(|&&id| id != inst)?;
+    if func.dfg.inst(add).kind() != InstClassKind::Binary(BinaryInstKind::Add) {
+        return None;
+    }
+    // Equality folding can bypass a single-use add in this same round.
+    // In either case reuse would keep an otherwise dead addition alive.
+    let offset = func.dfg.inst_result(add)?;
+    match func.dfg.users_set(offset)? {
+        [] => return None,
+        [user]
+            if matches!(
+                func.dfg.inst(*user).kind(),
+                InstClassKind::Binary(BinaryInstKind::Eq | BinaryInstKind::Ne)
+            ) =>
+        {
+            return None;
+        }
+        _ => {}
+    }
+    let [l, r] = func.dfg.inst(add).collect_values()[..] else {
+        return None;
+    };
+    let b = func
+        .dfg
+        .value_imm(if l == rhs { r } else { l })?
+        .as_i256()
+        .to_u256();
+    // Preserve PUSH1 and avoid extending live ranges across distant uses.
+    if b.is_zero() || b > U256::from(u8::MAX) - a {
+        return None;
+    }
+    let mut cursor = inst;
+    for _ in 0..8 {
+        cursor = func.layout.prev_inst_of(cursor)?;
+        if cursor == add {
+            return Some(InstSpec::Binary {
+                kind: BinaryInstKind::Sub,
+                lhs: Operand::Imm(Immediate::I256(I256::from(a + b))),
+                rhs: Operand::Value(offset),
+            });
+        }
+    }
+    None
+}
+
 fn canonicalize_binary_inst(
     func: &Function,
     inst: InstId,
@@ -248,6 +320,11 @@ fn canonicalize_binary_inst(
     lhs: ValueId,
     rhs: ValueId,
 ) -> Option<InstSpec> {
+    if kind == BinaryInstKind::Sub
+        && let Some(rewrite) = reuse_scaled_offset(func, inst, lhs, rhs)
+    {
+        return Some(rewrite);
+    }
     if let Some(rewrite) = cancel_common_operand(func, inst, kind, lhs, rhs) {
         return Some(rewrite);
     }
@@ -1751,6 +1828,124 @@ block0:
         module.func_store.view(func_ref, |func| {
             FuncWriter::new(func_ref, func).dump_string()
         })
+    }
+
+    #[test]
+    fn scaled_offsets_reuse_an_earlier_add_without_widening_the_push() {
+        for (scale, add, a, expected) in [
+            ("mul v0 20.i256", "v1 42.i256", 62, "sub 104.i256 v2"),
+            ("shl 4.i256 v0", "40.i256 v1", 215, "sub 255.i256 v2"),
+            ("mul v0 20.i256", "41.i256 v1", 215, "sub 215.i256 v1"),
+            ("mul v0 16.i256", "42.i256 v1", 62, "sub 104.i256 v2"),
+            ("mul v0 20.i256", "0.i256 v1", 62, "sub 62.i256 v1"),
+            ("mul v0 20.i256", "-1.i256 v1", 62, "sub 62.i256 v1"),
+            ("mul v0 20.i256", "v1 v1", 62, "sub 62.i256 v1"),
+            ("mul v0 v0", "42.i256 v1", 62, "sub 62.i256 v1"),
+            ("shl v0 4.i256", "42.i256 v1", 62, "sub 62.i256 v1"),
+            ("mul v0 20.i256", "42.i256 v1", -1, "sub -1.i256 v1"),
+            ("mul v0 20.i256", "42.i256 v1", 255, "sub 255.i256 v1"),
+            ("mul v0 20.i256", "42.i256 v1", 256, "sub 256.i256 v1"),
+            ("shl v0 v0", "42.i256 v1", 62, "sub 62.i256 v1"),
+            ("mul v0 20.i256", "42.i256 v1", 0, "sub 0.i256 v1"),
+        ] {
+            let source = format!(
+                r#"
+target = "evm-ethereum-osaka"
+func public %f(v0.i256) -> i256 {{
+block0:
+    v1.i256 = {scale};
+    v2.i256 = add {add};
+    mstore v2 v0 i256;
+    v3.i256 = sub {a}.i256 v1;
+    return v3;
+}}"#
+            );
+            let (module, f) = parse_test_module(&source);
+            module.func_store.modify(f, |func| {
+                let mut pass = ScalarCanonicalize::new();
+                pass.run(func);
+                assert!(!pass.run(func));
+            });
+            let dumped = dump_func(&module, f);
+            assert!(dumped.contains(expected), "{dumped}");
+        }
+    }
+
+    #[test]
+    fn scaled_offsets_require_a_live_add_within_eight_instructions() {
+        for (gap, later, reuse) in [
+            (0, "", false),
+            (0, "mstore v2 v0 i256;", true),
+            (7, "", true),
+            (8, "", false),
+        ] {
+            let stores = "    mstore v2 v0 i256;\n".repeat(gap);
+            let source = format!(
+                r#"
+target = "evm-ethereum-osaka"
+func public %f(v0.i256) -> i256 {{
+block0:
+    v1.i256 = mul v0 20.i256;
+    v2.i256 = add v1 42.i256;
+{stores}    v3.i256 = sub 62.i256 v1;
+    {later}
+    return v3;
+}}"#
+            );
+            let (module, f) = parse_test_module(&source);
+            module.func_store.modify(f, |func| {
+                assert_eq!(ScalarCanonicalize::new().run(func), reuse);
+            });
+        }
+    }
+
+    #[test]
+    fn scaled_offsets_do_not_keep_an_add_alive_after_comparison_folding() {
+        let (module, f) = parse_test_module(
+            r#"
+target = "evm-ethereum-osaka"
+func public %f(v0.i256) -> i256 {
+block0:
+    v1.i256 = mul v0 20.i256;
+    v2.i256 = add v1 42.i256;
+    v3.i1 = eq v2 100.i256;
+    v4.i256 = sub 62.i256 v1;
+    v5.i256 = zext v3 i256;
+    mstore 0.i256 v5 i256;
+    return v4;
+}"#,
+        );
+        module.func_store.modify(f, |func| {
+            ScalarCanonicalize::new().run(func);
+        });
+        let dumped = dump_func(&module, f);
+        assert!(!dumped.contains(" = add "), "{dumped}");
+        assert!(dumped.contains("sub 62.i256 v1"), "{dumped}");
+    }
+
+    #[test]
+    fn scaled_offsets_require_two_uses_and_a_nearby_dominating_add() {
+        for body in [
+            "v3.i256 = sub 62.i256 v1;\n v2.i256 = add v1 42.i256;",
+            "v2.i256 = add v1 42.i256;\n mstore v0 v1 i256;\n v3.i256 = sub 62.i256 v1;",
+            "v2.i256 = add v1 42.i256;\n jump block1;\nblock1:\n v3.i256 = sub 62.i256 v1;",
+        ] {
+            let source = format!(
+                r#"
+target = "evm-ethereum-osaka"
+func public %f(v0.i256) -> i256 {{
+block0:
+    v1.i256 = mul v0 20.i256;
+    {body}
+    mstore v2 v0 i256;
+    return v3;
+}}"#
+            );
+            let (module, f) = parse_test_module(&source);
+            module.func_store.modify(f, |func| {
+                assert!(!ScalarCanonicalize::new().run(func));
+            });
+        }
     }
 
     #[test]
