@@ -245,9 +245,26 @@ fn prune_redundant_opcode_sequences_impl(
         }
 
         let mut kept: Vec<VCodeInst> = Vec::with_capacity(insts.len());
-        let mut changed = false;
+        let mut remaining = insts.len();
         let mut i = 0usize;
-        while i < insts.len() {
+        loop {
+            // Every rewrite strictly shortens the block. Revisit the changed
+            // suffix and the windows that can now reach it, even at block end.
+            // Reuse the consumed input slots instead of shifting the tail or
+            // repeatedly scanning a long, unchanged prefix.
+            let len = kept.len() + (insts.len() - i);
+            if len < remaining {
+                const LOOKAHEAD: usize = MAX_STACK_PEEPHOLE_WINDOW + 2;
+                const CHANGED_SUFFIX: usize = MAX_SWAP2_HOIST_WINDOW + 2;
+                let rewind = kept.len().min(LOOKAHEAD + CHANGED_SUFFIX);
+                insts[i - rewind..i].copy_from_slice(&kept[kept.len() - rewind..]);
+                i -= rewind;
+                kept.truncate(kept.len() - rewind);
+                remaining = len;
+            }
+            if i == insts.len() {
+                break;
+            }
             // DUP2 SWAP1 maps [a,b,..] to [a,b,b,..]. If the third
             // word survives untouched until POP, keep the original pair.
             if matches!(vcode.insts[insts[i]], OpCode::DUP2)
@@ -261,13 +278,13 @@ fn prune_redundant_opcode_sequences_impl(
                 // the remaining window still goes through the other rules.
                 insts[i + 2..=i + 2 + len].rotate_right(1);
                 i += 3;
-                changed = true;
                 continue;
             }
             if i + 1 < insts.len() {
                 let push = insts[i];
                 let eq = insts[i + 1];
                 if !label_targets.contains(&push)
+                    && vcode.fixups.get(push).is_none()
                     && push_immediate_u256(vcode, push) == Some(U256::zero())
                     && is_plain_inst(vcode, &label_targets, eq)
                     && (vcode.insts[eq] as u8) == (OpCode::EQ as u8)
@@ -277,7 +294,6 @@ fn prune_redundant_opcode_sequences_impl(
                     }
                     vcode.insts[eq] = OpCode::ISZERO;
                     kept.push(eq);
-                    changed = true;
                     i += 2;
                     continue;
                 }
@@ -299,7 +315,6 @@ fn prune_redundant_opcode_sequences_impl(
                 {
                     kept.push(push);
                     kept.push(jumpi);
-                    changed = true;
                     i += 4;
                     continue;
                 }
@@ -313,10 +328,10 @@ fn prune_redundant_opcode_sequences_impl(
                     && is_plain_inst(vcode, &label_targets, and)
                     && is_bool_producer_opcode(vcode.insts[inst])
                     && (vcode.insts[and] as u8) == (OpCode::AND as u8)
+                    && !label_targets.contains(&push)
                     && push_immediate_u256(vcode, push) == Some(U256::one())
                 {
                     kept.push(inst);
-                    changed = true;
                     i += 3;
                     continue;
                 }
@@ -346,7 +361,6 @@ fn prune_redundant_opcode_sequences_impl(
                             if run % 2 == 1 {
                                 kept.push(insts[i + 1]);
                             }
-                            changed = true;
                             i = j;
                             continue;
                         }
@@ -375,7 +389,6 @@ fn prune_redundant_opcode_sequences_impl(
                     kept.push(addr_push);
                     kept.push(mload);
                     kept.push(sub);
-                    changed = true;
                     i += 5;
                     continue;
                 }
@@ -394,7 +407,6 @@ fn prune_redundant_opcode_sequences_impl(
             if run_end >= i + 2 {
                 for end in (i + 2..=run_end).rev() {
                     if is_noop_stack_peephole_sequence(vcode, &label_targets, &insts[i..end]) {
-                        changed = true;
                         removed = true;
                         i = end;
                         break;
@@ -415,7 +427,6 @@ fn prune_redundant_opcode_sequences_impl(
                 if is_plain_inst(vcode, &label_targets, last)
                     && (vcode.insts[last] as u8) == (OpCode::DUP1 as u8)
                 {
-                    changed = true;
                     i += 1;
                     continue;
                 }
@@ -428,7 +439,6 @@ fn prune_redundant_opcode_sequences_impl(
                         hoist,
                         allow_abs16_hoist,
                     ) {
-                        changed = true;
                         i += 1;
                         continue;
                     }
@@ -448,7 +458,6 @@ fn prune_redundant_opcode_sequences_impl(
                     prepare_hoist(vcode, &label_targets, &prefix[..prefix.len() - width], 2)
             {
                 kept[start..].rotate_right(width + 1);
-                changed = true;
                 i += 1;
                 continue;
             }
@@ -472,7 +481,6 @@ fn prune_redundant_opcode_sequences_impl(
                 let end = kept.len();
                 kept.swap(end - 2, end - 1);
                 kept[start..].rotate_right(2);
-                changed = true;
                 i += 1;
                 continue;
             }
@@ -481,7 +489,7 @@ fn prune_redundant_opcode_sequences_impl(
             i += 1;
         }
 
-        if changed {
+        if kept.len() != insts.len() {
             let mut list: EntityList<VCodeInst> = Default::default();
             for inst in kept {
                 list.push(inst, &mut vcode.insts_pool);
@@ -1258,6 +1266,55 @@ mod tests {
             .block_insns(block)
             .map(|inst| vcode.insts[inst] as u8)
             .collect()
+    }
+
+    #[test]
+    fn prune_revisits_a_rewritten_suffix_at_block_end() {
+        for prefix in [0, 100] {
+            let mut code = VCode::<OpCode>::default();
+            let block = BlockId(0);
+            for _ in 0..prefix {
+                code.add_inst_to_block(OpCode::NOT, None, block);
+            }
+            // Each PUSH0 EQ becomes ISZERO. Three ISZEROs reduce to one.
+            for _ in 0..9 {
+                code.add_inst_to_block(OpCode::PUSH0, None, block);
+                code.add_inst_to_block(OpCode::EQ, None, block);
+            }
+            prune_redundant_opcode_sequences(&mut code, &[block]);
+            let once: Vec<_> = code.block_insns(block).collect();
+            assert_eq!(once.len(), prefix + 1);
+            assert!(matches!(code.insts[once[prefix]], OpCode::ISZERO));
+            prune_redundant_opcode_sequences(&mut code, &[block]);
+            assert_eq!(once, code.block_insns(block).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn revisiting_does_not_fold_symbolic_zero_or_remove_a_label_target() {
+        let mut code = VCode::default();
+        let b = BlockId(0);
+        let push = code.add_inst_to_block(OpCode::PUSH0, None, b);
+        code.add_inst_to_block(OpCode::EQ, None, b);
+        code.add_inst_to_block(OpCode::PUSH0, None, b);
+        code.add_inst_to_block(OpCode::EQ, None, b);
+        let target = code.add_inst_to_block(OpCode::PUSH1, None, b);
+        code.inst_imm_bytes.insert((target, vec![1].into()));
+        code.add_inst_to_block(OpCode::AND, None, b);
+        let label = code.labels.push(Label::Insn(target));
+        code.fixups.insert((push, VCodeFixup::Label(label)));
+        prune_redundant_opcode_sequences(&mut code, &[b]);
+        assert_eq!(
+            block_ops(&code, b),
+            [
+                OpCode::PUSH0,
+                OpCode::EQ,
+                OpCode::ISZERO,
+                OpCode::PUSH1,
+                OpCode::AND
+            ]
+            .map(|op| op as u8)
+        );
     }
 
     #[test]
