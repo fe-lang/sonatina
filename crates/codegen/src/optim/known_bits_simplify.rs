@@ -304,7 +304,17 @@ impl KnownBitsSimplify {
                 let [lhs, rhs] = args.as_slice() else {
                     return None;
                 };
-                let shared = simplify_binary_with_facts(func, kind, *lhs, *rhs, facts);
+                // A shift can discard every unknown bit of a nonconstant input.
+                // Require an exact result across the full width, independent of its users.
+                let shared = if matches!(kind, BinaryInstKind::Shr | BinaryInstKind::Shl)
+                    && let Some(imm) = facts
+                        .known_bits(func, *result)
+                        .exact_imm(func.dfg.value_ty(*result))
+                {
+                    SimplifiedResult::Const(imm)
+                } else {
+                    simplify_binary_with_facts(func, kind, *lhs, *rhs, facts)
+                };
                 if !shared.is_no_change() {
                     shared
                 } else {
@@ -778,6 +788,41 @@ mod tests {
             Vendor::Ethereum,
             OperatingSystem::Evm(EvmVersion::Osaka),
         )
+    }
+
+    #[test]
+    fn folds_shift_only_if_all_surviving_bits_are_known() {
+        // Retain exactly the fixed bits, then leave one unknown bit in play.
+        for (ty, mask, bits, op, count, expected) in [
+            ("i256", 1023, 3072, "shr", 10, Some(3)),
+            ("i256", 1023, 3072, "shr", 9, None),
+            ("i32", 0xffff0000u32, 3, "shl", 16, Some(196608)),
+            ("i32", 0xffff0000, 3, "shl", 15, None),
+        ] {
+            let parsed = sonatina_parser::parse_module(&format!(
+                r#"
+target = "evm-ethereum-osaka"
+func public %f(v0.{ty}) -> {ty} {{
+block0:
+    v1.{ty} = and v0 {mask}.{ty};
+    v2.{ty} = or v1 {bits}.{ty};
+    v3.{ty} = {op} {count}.{ty} v2;
+    return v3;
+}}
+"#
+            ))
+            .unwrap();
+            let f = parsed.debug.func_order[0];
+            parsed.module.func_store.modify(f, |func| {
+                KnownBitsSimplify::new().run(func);
+                let ir = FuncWriter::new(f, func).dump_string();
+                if let Some(value) = expected {
+                    assert!(ir.contains(&format!("return {value}.{ty}")), "{ir}");
+                } else {
+                    assert!(ir.contains(&format!("= {op} ")), "{ir}");
+                }
+            });
+        }
     }
 
     #[test]
