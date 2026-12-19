@@ -69,7 +69,7 @@ struct LocalExprFacts<'a, 'b> {
     range_env: Option<&'b RangeEnv>,
     /// Whether a query found a range fact.
     ranged: &'b Cell<bool>,
-    block: BlockId,
+    guard_block: Option<BlockId>,
     flow: &'b OnceCell<(ControlFlowGraph, DomTree)>,
 }
 
@@ -91,10 +91,12 @@ impl ExprFactProvider for LocalExprFacts<'_, '_> {
         if self.known_bits(func, value).all_zero_in(mask) {
             return true;
         }
+        let Some(mut child) = self.guard_block else {
+            return false;
+        };
         let (cfg, dom) = self.flow.get_or_init(|| control_flow(func));
         // Use only facts on the unique incoming edge of a dominator.
         // Never put a path-specific result in the function-wide bits cache.
-        let mut child = self.block;
         for _ in 0..8 {
             let Some(parent) = dom.idom_of(child) else {
                 break;
@@ -203,17 +205,24 @@ impl KnownBitsSimplify {
     }
 
     pub fn run(&mut self, func: &mut Function) -> bool {
-        self.run_with_steps(func, None)
+        self.simplify(func, true, None)
     }
 
-    pub(crate) fn run_with_steps(
+    /// Machine steps certify inverse shifts with value-wide bits. A dominating
+    /// guard proves a property at one use only, so use it before machine lowering.
+    pub(crate) fn run_machine(&mut self, func: &mut Function, steps: Option<&mut StepLog>) -> bool {
+        self.simplify(func, false, steps)
+    }
+
+    fn simplify(
         &mut self,
         func: &mut Function,
+        use_guards: bool,
         mut steps: Option<&mut StepLog>,
     ) -> bool {
         let mut changed = false;
         loop {
-            let (round_changed, deferred) = self.run_round(func, steps.as_deref_mut());
+            let (round_changed, deferred) = self.run_round(func, use_guards, steps.as_deref_mut());
             changed |= round_changed;
             if !deferred {
                 return changed;
@@ -224,7 +233,12 @@ impl KnownBitsSimplify {
     /// One round of rewrites from the same facts. Returns whether it changed
     /// `func`, and whether it left rewrites from demanded bits for a round
     /// with fresh facts.
-    fn run_round(&mut self, func: &mut Function, mut steps: Option<&mut StepLog>) -> (bool, bool) {
+    fn run_round(
+        &mut self,
+        func: &mut Function,
+        use_guards: bool,
+        mut steps: Option<&mut StepLog>,
+    ) -> (bool, bool) {
         self.plans.clear();
         self.demand_plans.clear();
 
@@ -262,7 +276,7 @@ impl KnownBitsSimplify {
                     scalar_facts: &scalar_facts,
                     range_env: range_env.as_ref(),
                     ranged: &ranged,
-                    block,
+                    guard_block: use_guards.then_some(block),
                     flow: &flow,
                 };
                 if let Some(plan) = signed_pow2_division(func, &scalar_facts, inst) {

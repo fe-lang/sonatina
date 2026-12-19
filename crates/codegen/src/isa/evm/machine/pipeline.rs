@@ -5,7 +5,7 @@ use crate::{
     object::lowering::{MachinePassKind, StepKind},
     optim::{
         const_args::specialize_const_args,
-        pipeline::{Pass, run_function_pass_round},
+        pipeline::{Pass, PassScope, run_function_pass_round},
         steps::StepRecorder,
         switch_formation::SwitchFormation,
     },
@@ -84,8 +84,7 @@ pub(crate) fn run_machine_opt_pipeline_with_policy(
         module,
         MACHINE_PASSES,
         &mut func_behavior_dirty,
-        Some(funcs),
-        recorder.as_deref_mut(),
+        PassScope::Machine(funcs, recorder.as_deref_mut()),
     );
     match (switch_strategy, cost_policy) {
         (SwitchLoweringStrategy::Auto, Some(policy)) if !policy.is_min_size() => {
