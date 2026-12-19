@@ -496,6 +496,18 @@ impl EvmBackend {
         prepared: &EvmPreparedSection,
         lowered: &mut Vec<(super::FuncRef, LoweredFunction<OpCode>)>,
     ) -> Result<Vec<SectionCodeUnit<OpCode>>, String> {
+        // Public callers may relocate the result or change function order.
+        self.post_lower_section_for_link(prepared, lowered, None)
+    }
+
+    // Only the linker can guarantee a zero-based section and check the
+    // resulting direct table against the final layout.
+    pub(crate) fn post_lower_section_for_link(
+        &self,
+        prepared: &EvmPreparedSection,
+        lowered: &mut Vec<(super::FuncRef, LoweredFunction<OpCode>)>,
+        direct: Option<&mut super::DirectTable>,
+    ) -> Result<Vec<SectionCodeUnit<OpCode>>, String> {
         if self.late_cleanup_profile == LateCleanupProfile::Off {
             return Ok(Vec::new());
         }
@@ -520,7 +532,7 @@ impl EvmBackend {
                 );
             }
         }
-        super::retain_literals::run(self, prepared, lowered, &section_units);
+        super::retain_literals::run(self, prepared, lowered, &section_units, direct);
         Ok(section_units)
     }
 
