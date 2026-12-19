@@ -48,8 +48,7 @@ pub enum LateCleanupProfile {
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum SwitchLoweringStrategy {
-    /// Use packed jump tables and comparison trees for speed optimization, and
-    /// linear chains otherwise.
+    /// Consider packed jump tables for speed and size, and comparison trees for speed.
     #[default]
     Auto,
     /// Retain linear equality chains for all switches.
@@ -222,40 +221,41 @@ impl EvmBackend {
             })
     }
 
-    /// Clone this backend configured for an intermediate speed-preserving
-    /// recovery retry (`Balanced` immediates, `Speed` late cleanup, cleared
-    /// cost policy, and disabled internal runtime size limit).
-    pub(crate) fn for_speed_recovery(&self) -> Self {
+    fn retry_backend(&self) -> Self {
         Self {
             isa: Evm::new(self.isa.triple()),
-            stackify_reach_depth: self.stackify_reach_depth,
-            stackify_search_profile: self.stackify_search_profile,
-            arena_cost_model: self.arena_cost_model,
-            late_cleanup_profile: LateCleanupProfile::Speed,
-            switch_lowering_strategy: self.switch_lowering_strategy,
-            immediate_materialization_mode: ImmediateMaterializationMode::Balanced,
-            cost_policy: None,
-            max_runtime_bytes: None,
-            capture_stackify_trace: self.capture_stackify_trace,
-            record_lowering: self.record_lowering,
+            ..*self
         }
     }
 
-    /// Clone this backend configured for Tier 1 backend-only size recovery
-    /// (`runs = 0`, full size cleanup, linear switches, size immediates).
+    pub(crate) fn without_jump_tables(&self) -> Self {
+        self.retry_backend()
+            .with_switch_lowering_strategy(SwitchLoweringStrategy::Linear)
+    }
+
+    /// Retry with balanced immediates at the implicit speed price.
+    pub(crate) fn for_speed_recovery(&self) -> Self {
+        Self {
+            late_cleanup_profile: LateCleanupProfile::Speed,
+            immediate_materialization_mode: ImmediateMaterializationMode::Balanced,
+            cost_policy: None,
+            max_runtime_bytes: None,
+            ..self.retry_backend()
+        }
+    }
+
+    /// Tier 1 size recovery keeps packed dispatch available under Auto.
     pub(crate) fn for_size_recovery(&self) -> Self {
         Self {
-            isa: Evm::new(self.isa.triple()),
-            stackify_reach_depth: self.stackify_reach_depth,
-            stackify_search_profile: self.stackify_search_profile,
-            arena_cost_model: self.arena_cost_model,
             late_cleanup_profile: LateCleanupProfile::Size,
-            switch_lowering_strategy: SwitchLoweringStrategy::Linear,
+            switch_lowering_strategy: match self.switch_lowering_strategy {
+                SwitchLoweringStrategy::Auto => SwitchLoweringStrategy::Auto,
+                _ => SwitchLoweringStrategy::Linear,
+            },
             immediate_materialization_mode: ImmediateMaterializationMode::Size,
             cost_policy: Some(EvmCostPolicy::min_size().with_max_runtime_bytes(None)),
             max_runtime_bytes: None,
-            capture_stackify_trace: self.capture_stackify_trace,
-            record_lowering: self.record_lowering,
+            ..self.retry_backend()
         }
     }
 
@@ -648,6 +648,18 @@ mod tests {
     #[test]
     fn default_push_width_policy_is_minimal_relax() {
         assert_eq!(PushWidthPolicy::default(), PushWidthPolicy::MinimalRelax);
+    }
+
+    #[test]
+    fn size_recovery_only_allows_packed_dispatch_for_auto() {
+        use SwitchLoweringStrategy::{Auto, Linear, Tree};
+        for (requested, expected) in [(Auto, Auto), (Linear, Linear), (Tree, Linear)] {
+            let retry = EvmBackend::new(osaka_isa())
+                .with_switch_lowering_strategy(requested)
+                .for_size_recovery();
+            assert!(retry.is_size_recovery());
+            assert_eq!(retry.switch_lowering_strategy, expected);
+        }
     }
 
     #[test]

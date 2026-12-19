@@ -3,7 +3,7 @@ use crate::{
         EvmBackend, EvmPreparedSection, PushWidthPolicy, opcode::OpCode, record_section_lowering,
     },
     machinst::{
-        assemble::{CodeUnitOwner, ObjectLayout},
+        assemble::{CodeUnitOwner, LayoutError, ObjectLayout},
         lower::LoweredFunction,
         vcode::{SymFixup, SymFixupKind, VCodeFixup, VCodeInst},
     },
@@ -32,6 +32,7 @@ use super::{
 
 #[derive(Debug)]
 pub(crate) enum LinkSectionError {
+    Layout(LayoutError),
     Backend { func: FuncRef, error: String },
     BackendFixup { owner: CodeUnitOwner, error: String },
     Link(String),
@@ -341,7 +342,7 @@ pub(crate) fn link_section(
 
             layout
                 .validate_jump_tables()
-                .map_err(|error| LinkSectionError::Link(error.to_string()))?;
+                .map_err(LinkSectionError::Layout)?;
 
             for &(inst, expected) in &direct.targets {
                 let entry = layout
