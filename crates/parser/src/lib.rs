@@ -778,6 +778,7 @@ fn module_ctx_from_triple(triple: TargetTriple) -> ModuleCtx {
             let isa = ir::isa::wasm32::Wasm32::new(triple);
             ModuleCtx::new(&isa)
         }
+        Architecture::Shader => ModuleCtx::new(&ir::isa::shader::Shader::new(triple)),
     }
 }
 
@@ -799,6 +800,24 @@ func public %f(v0.i32) -> i32 {
         )
         .expect("a wasm32 module should parse");
         assert_eq!(parsed.module.ctx.type_layout.pointer_repl(), ir::Type::I32);
+    }
+
+    #[test]
+    fn shader_target_selects_the_private_arena() {
+        let parsed = parse_module(
+            r#"
+target = "shader-unknown-unknown"
+func public %f(v0.i32) -> i32 {
+    block0:
+        return v0;
+}
+"#,
+        )
+        .expect("a shader module should parse");
+        assert_eq!(parsed.module.ctx.type_layout.pointer_repl(), ir::Type::I32);
+        let spaces = parsed.module.ctx.address_spaces();
+        assert_eq!(spaces.desc(spaces.default_space()).name, "private_arena");
+        assert!(TargetTriple::parse("shader-unknown-native").is_err());
     }
 
     #[test]
