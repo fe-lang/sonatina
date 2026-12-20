@@ -3,7 +3,7 @@ use crate::{
         EvmBackend, EvmPreparedSection, PushWidthPolicy, opcode::OpCode, record_section_lowering,
     },
     machinst::{
-        assemble::{CodeUnitOwner, ObjectLayout},
+        assemble::{CodeUnitOwner, LayoutError, ObjectLayout},
         lower::LoweredFunction,
         vcode::{SymFixup, SymFixupKind, VCodeFixup, VCodeInst},
     },
@@ -34,6 +34,7 @@ use super::{
 pub(crate) enum LinkSectionError {
     Backend { func: FuncRef, error: String },
     BackendFixup { owner: CodeUnitOwner, error: String },
+    JumpTableOverflow { offset: u32, message: String },
     Link(String),
 }
 
@@ -333,9 +334,15 @@ pub(crate) fn link_section(
                 {}
             }
 
-            layout
-                .validate_jump_tables()
-                .map_err(|error| LinkSectionError::Link(error.to_string()))?;
+            layout.validate_jump_tables().map_err(|error| match error {
+                LayoutError::JumpTableOffsetOverflow { offset } => {
+                    LinkSectionError::JumpTableOverflow {
+                        offset,
+                        message: error.to_string(),
+                    }
+                }
+                other => LinkSectionError::Link(other.to_string()),
+            })?;
 
             let bytes = {
                 let _span = debug_span!(
