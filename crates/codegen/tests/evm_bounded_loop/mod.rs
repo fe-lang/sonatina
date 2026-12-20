@@ -4,7 +4,7 @@ use sonatina_codegen::{
     isa::evm::RunsTarget,
     loop_analysis::LoopTree,
 };
-use sonatina_ir::{ControlFlowGraph, U256, inst::control_flow::BranchKind};
+use sonatina_ir::{ControlFlowGraph, LoopUnrollHint, U256, inst::control_flow::BranchKind};
 
 use super::{
     EvmHarness, ExecutionResult, Output, execution_gas_used, initial_tx_gas_for_call, parse_sona,
@@ -39,7 +39,33 @@ fn compile_runtime(
     runs: Option<RunsTarget>,
     record_lowering: bool,
 ) -> (Vec<u8>, usize, usize) {
-    let mut compiler = EvmCompile::new(parse_sona(source).module)
+    compile_with_hint(source, level, runs, record_lowering, LoopUnrollHint::Auto)
+}
+
+fn compile_with_hint(
+    source: &str,
+    level: OptLevel,
+    runs: Option<RunsTarget>,
+    record_lowering: bool,
+    hint: LoopUnrollHint,
+) -> (Vec<u8>, usize, usize) {
+    let module = parse_sona(source).module;
+    if hint != LoopUnrollHint::Auto {
+        for f in module.funcs() {
+            module.func_store.modify(f, |func| {
+                let mut cfg = ControlFlowGraph::new();
+                let mut dom = DomTree::new();
+                let mut lpt = LoopTree::new();
+                cfg.compute(func);
+                dom.compute(&cfg);
+                lpt.compute(&cfg, &dom);
+                for lp in lpt.loops() {
+                    func.set_loop_unroll_hint(lpt.loop_header(lp), hint);
+                }
+            });
+        }
+    }
+    let mut compiler = EvmCompile::new(module)
         .with_opt_level(level)
         .with_optimize_runs(runs)
         .with_lowering_record(record_lowering);
@@ -555,4 +581,156 @@ object @Contract {
         "256-value domain with end=4 (1.56% taken) must not unroll at runs=1000"
     );
     assert_eq!(opt_tables, 0);
+}
+
+/// Both loops start at runtime. The second seed is the first loop's live-out,
+/// including when either or both loops take the zero-trip edge.
+const HINTED_LOOPS: &str = r#"
+target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 256
+
+func public %entry() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = evm_calldata_load 32.i256;
+    v2.i256 = and v0 15.i256;
+    v3.i256 = and v1 15.i256;
+    jump block1;
+block1:
+    v4.i256 = phi (v2 block0) (v9 block2);
+    v5.i256 = phi (v0 block0) (v8 block2);
+    v6.i1 = lt v4 15.i256;
+    br v6 block2 block3;
+block2:
+    v7.i8 = trunc v4 i8;
+    evm_mstore8 191.i256 v7;
+    mstore 192.i256 v5 i256;
+    v8.i256 = evm_keccak256 160.i256 64.i256;
+    v9.i256 = add v4 1.i256;
+    jump block1;
+block3:
+    jump block4;
+block4:
+    v10.i256 = phi (v3 block3) (v15 block5);
+    v11.i256 = phi (v5 block3) (v14 block5);
+    v12.i1 = lt v10 14.i256;
+    br v12 block5 block6;
+block5:
+    v13.i8 = trunc v10 i8;
+    evm_mstore8 191.i256 v13;
+    mstore 192.i256 v11 i256;
+    v14.i256 = evm_keccak256 160.i256 64.i256;
+    v15.i256 = add v10 1.i256;
+    jump block4;
+block6:
+    mstore 224.i256 v11 i256;
+    evm_return 160.i256 96.i256;
+}
+
+object @Contract {
+  section runtime {
+    entry %entry;
+  }
+}
+"#;
+
+#[test]
+fn hinted_ladders_dispatch_every_start_and_preserve_skipped_steps() {
+    for level in [OptLevel::O2, OptLevel::Os] {
+        let (rolled, loops, tables) = compile_runtime(HINTED_LOOPS, level, None, false);
+        assert_eq!((loops, tables), (2, 0));
+        let (bytes, loops, tables) =
+            compile_with_hint(HINTED_LOOPS, level, None, false, LoopUnrollHint::Always);
+        assert_eq!((loops, tables), (0, 2), "{level:?}");
+        assert!(has_rel8_jump_table(&bytes));
+        let mut reference = EvmHarness::from_runtime(&rolled);
+        let mut actual = EvmHarness::from_runtime(&bytes);
+        let mut total = 0;
+        let mut baseline = 0;
+        for a in 0u64..16 {
+            for b in 0u64..16 {
+                let data = calldata_2words(U256::from(256 + a), U256::from(b));
+                let (expected, rg) = call_and_measure(&mut reference, &data);
+                let (result, gas) = call_and_measure(&mut actual, &data);
+                assert_eq!(expected, result, "{level:?} {a} {b}");
+                total += gas;
+                baseline += rg;
+            }
+        }
+        assert!(total < baseline);
+    }
+}
+
+#[test]
+fn hinted_ladders_respect_profile_and_dispatch_limits() {
+    use LoopUnrollHint::{Always, Never};
+    for (level, runs, hint) in [
+        (OptLevel::O0, None, Always),
+        (OptLevel::O2, None, Never),
+        (OptLevel::Os, None, Never),
+        (OptLevel::O2, Some(RunsTarget::Finite(0)), Always),
+    ] {
+        let (_, loops, tables) = compile_with_hint(HINTED_LOOPS, level, runs, false, hint);
+        assert_eq!((loops, tables), (2, 0), "{level:?} {runs:?} {hint:?}");
+    }
+
+    // Too few keys, a domain wider than a packed table, or code that
+    // must execute only on the taken edge.
+    for (source, expected) in [
+        (
+            HINTED_LOOPS
+                .replace("lt v4 15.", "lt v4 6.")
+                .replace("lt v10 14.", "lt v10 6."),
+            2,
+        ),
+        (
+            HINTED_LOOPS
+                .replace("and v0 15.", "and v0 31.")
+                .replace("and v1 15.", "and v1 31."),
+            2,
+        ),
+        (wots_like_source(15, Some(252)), 1),
+    ] {
+        for level in [OptLevel::O2, OptLevel::Os] {
+            let (rolled, _, _) = compile_runtime(&source, level, None, false);
+            let (bytes, loops, tables) = compile_with_hint(&source, level, None, false, Always);
+            assert_eq!((loops, tables), (expected, 0), "{level:?} {source}");
+            assert_eq!(
+                bytes, rolled,
+                "declined ladder changed the code for {level:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn size_keeps_a_valid_ladder_beside_an_oversized_loop() {
+    // Each extra keccak feeds the next, so the body stays over budget.
+    // Exercise both orders to catch dropping a previous success on rollback.
+    for input in [5, 11] {
+        let mut chain = String::new();
+        let mut prev = input;
+        for out in 20..48 {
+            chain.push_str(&format!(
+                "mstore 192.i256 v{prev} i256;\nv{out}.i256 = evm_keccak256 160.i256 64.i256;\n"
+            ));
+            prev = out;
+        }
+        chain.push_str(&format!("mstore 192.i256 v{prev} i256;"));
+        // Keep the first exit distinct from the next loop header. Otherwise
+        // rotating the first loop can require rotating its successor first.
+        let source = HINTED_LOOPS
+            .replace(
+                "block3:\n    jump",
+                "block3:\n    mstore 160.i256 v5 i256;\n    jump",
+            )
+            .replace(&format!("mstore 192.i256 v{input} i256;"), &chain);
+        let (_, loops, tables) =
+            compile_with_hint(&source, OptLevel::Os, None, false, LoopUnrollHint::Always);
+        assert_eq!(
+            (loops, tables),
+            (1, 1),
+            "oversized loop starts with v{input}"
+        );
+    }
 }
