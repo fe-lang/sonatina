@@ -411,6 +411,14 @@ fn low_bit_mask(bits: usize) -> U256 {
     }
 }
 
+// Before legalization some producers, such as object loads, have no
+// machine instruction. Treat those as unknown in both range queries.
+fn machine_producer(func: &Function, inst: InstId) -> Option<EvmMachineInstKind<'_>> {
+    let is = EvmMachine::new(func.ctx().triple).inst_set();
+    let inst = func.dfg.inst(inst);
+    is.contains_inst(inst).then(|| is.resolve_inst(inst))
+}
+
 fn known_u256_possible_ones(func: &Function, value: ValueId, depth: u8) -> U256 {
     let Some(width) = type_bit_width(func.dfg.value_ty(value)) else {
         return U256::MAX;
@@ -425,8 +433,10 @@ fn known_u256_possible_ones(func: &Function, value: ValueId, depth: u8) -> U256 
     let Some(inst) = func.dfg.value_inst(value) else {
         return ty_mask;
     };
-    let is = EvmMachine::new(func.ctx().triple).inst_set();
-    match is.resolve_inst(func.dfg.inst(inst)) {
+    let Some(producer) = machine_producer(func, inst) else {
+        return ty_mask;
+    };
+    match producer {
         EvmMachineInstKind::And(and) => {
             known_u256_possible_ones(func, *and.lhs(), depth - 1)
                 & known_u256_possible_ones(func, *and.rhs(), depth - 1)
@@ -529,8 +539,7 @@ fn known_u64_arith_upper_bound(func: &Function, value: ValueId, depth: u8) -> Op
         return None;
     }
     let inst = func.dfg.value_inst(value)?;
-    let is = EvmMachine::new(func.ctx().triple).inst_set();
-    match is.resolve_inst(func.dfg.inst(inst)) {
+    match machine_producer(func, inst)? {
         EvmMachineInstKind::Shr(shr) => {
             let bits = func.dfg.value_imm(*shr.bits())?.as_i256().to_u256();
             if bits >= U256::from(256u16) {

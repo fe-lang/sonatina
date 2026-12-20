@@ -86,6 +86,30 @@ impl LoopRotate {
     }
 }
 
+/// Rotate one candidate so the bounded planner can check the resulting guard.
+pub(super) fn rotate_single_body(
+    func: &mut Function,
+    dom: &DomTree,
+    lpt: &LoopTree,
+    header: BlockId,
+) -> Option<BlockId> {
+    let mut editor = CfgEditor::new(func);
+    let plan = plan(&editor, dom, lpt, header)?;
+    if plan.body != plan.latch || plan.split_latch.is_some() {
+        return None;
+    }
+    rotate(&mut editor, &plan);
+    // A fresh preheader may introduce a one-input phi for the start.
+    let entry = editor
+        .cfg()
+        .preds_of(plan.body)
+        .copied()
+        .find(|&b| b != plan.body)
+        .expect("rotation gives the body a preheader");
+    crate::cfg_edit::simplify_trivial_phis_in_block(editor.func_mut(), entry);
+    Some(plan.body)
+}
+
 /// A loop that can be rotated, and where its header's values are used.
 struct Plan {
     header: BlockId,

@@ -116,8 +116,10 @@ pub enum Pass {
     /// sequence (native pipelines only).
     LoopUnroll,
     /// Unroll the loops with a constant trip count that unrolling makes no
-    /// larger (size pipelines only).
+    /// larger, leaving runtime-start loops to the runs policy if present.
     LoopUnrollSmall,
+    /// Also lower explicitly requested bounded EVM loops to fallthrough ladders.
+    LoopUnrollEvm,
     /// Loop strength reduction for affine memory addresses.
     LoopStrengthReduce,
     /// Sink pure instructions into the blocks that use their results.
@@ -263,6 +265,11 @@ impl Pass {
             },
             Pass::LoopUnroll => PassInfo {
                 name: "loop_unroll",
+                needs_func_behavior: false,
+                invalidates_func_behavior: true,
+            },
+            Pass::LoopUnrollEvm => PassInfo {
+                name: "loop_unroll_evm",
                 needs_func_behavior: false,
                 invalidates_func_behavior: true,
             },
@@ -569,6 +576,8 @@ const POST_FINAL_POLICY_UNROLL_PASSES: &[Pass] = &[
 enum Loops {
     /// Unroll the loops that unrolling makes no larger, without rotating.
     UnrollSmall,
+    /// Native size builds use only the target-independent unroller.
+    NativeSize,
     /// Rotate, then unroll only when the estimated IR size does not grow.
     RotateAndUnrollSmall,
     /// Rotate, then unroll the one-block loops that run a few times.
@@ -702,10 +711,14 @@ impl Pipeline {
             passes
                 .iter()
                 .filter_map(|&pass| match pass {
-                    Pass::LoopRotate => (loops != Loops::UnrollSmall).then_some(pass),
+                    Pass::LoopRotate => {
+                        matches!(loops, Loops::RotateAndUnrollSmall | Loops::Unroll).then_some(pass)
+                    }
                     Pass::LoopUnroll => match loops {
-                        Loops::UnrollSmall => Some(Pass::LoopUnrollSmall),
-                        Loops::RotateAndUnrollSmall => Some(Pass::LoopUnrollSmall),
+                        Loops::UnrollSmall | Loops::RotateAndUnrollSmall => {
+                            Some(Pass::LoopUnrollEvm)
+                        }
+                        Loops::NativeSize => Some(Pass::LoopUnrollSmall),
                         Loops::Unroll => Some(pass),
                     },
                     _ => Some(pass),
@@ -753,8 +766,9 @@ impl Pipeline {
     /// Size-oriented optimization pipeline preset.
     ///
     /// It uses the same aggressive pass schedule as [`Pipeline::speed`], but
-    /// keeps inlining biased toward avoiding code size growth and skips loop
-    /// rotation. Both EVM presets limit unrolling by estimated IR size.
+    /// keeps inlining biased toward avoiding code size growth and skips
+    /// general loop rotation. Both EVM presets also honor explicit unroll
+    /// hints for short runtime-start loops with a compact jump table.
     pub fn size() -> Self {
         Self::optimized(size_inliner_config(), Loops::UnrollSmall, true)
     }
@@ -763,7 +777,8 @@ impl Pipeline {
     ///
     /// Uses the same pass schedule as [`Pipeline::size`], but widens the
     /// inliner budget for runtime speed and rotates loops before conservatively
-    /// unrolling those whose estimated IR size does not grow.
+    /// unrolling those whose estimated IR size does not grow. Explicit hints
+    /// can also select the bounded jump-table expansion used by size builds.
     pub fn speed() -> Self {
         Self::optimized(speed_inliner_config(), Loops::RotateAndUnrollSmall, true)
     }
@@ -906,7 +921,7 @@ impl Pipeline {
         let mut pipeline = match level {
             OptLevel::O0 => return Self::none(),
             OptLevel::O1 => Self::optimized(native_inliner_config(), Loops::Unroll, false),
-            OptLevel::Os => Self::size(),
+            OptLevel::Os => Self::optimized(size_inliner_config(), Loops::NativeSize, true),
             OptLevel::O2 => Self::optimized(native_inliner_config(), Loops::Unroll, true),
         };
         pipeline.add_step(Step::FuncPasses(vec![
@@ -1566,6 +1581,11 @@ fn run_pass(
         Pass::LoopUnroll => {
             let _span = trace_span!("sonatina.optim.pipeline.pass.loop_unroll").entered();
             LoopUnroll::default().run(func)
+        }
+        Pass::LoopUnrollEvm => {
+            let _span = trace_span!("sonatina.optim.pipeline.pass.loop_unroll_evm").entered();
+            let changed = LoopUnroll::small().run(func);
+            super::loop_unroll::run_hinted_ladders(func) || changed
         }
         Pass::LoopUnrollSmall => {
             let _span = trace_span!("sonatina.optim.pipeline.pass.loop_unroll_small").entered();
@@ -3340,7 +3360,7 @@ func private %entry(v0.i32, v1.i32) -> i32 {
         );
         let rotated: Vec<_> = o2
             .iter()
-            .map(|step| step.replace("LoopUnroll, ", "LoopUnrollSmall, "))
+            .map(|step| step.replace("LoopUnroll, ", "LoopUnrollEvm, "))
             .collect();
         assert_eq!(rotated, steps(&Pipeline::speed()));
         assert!(o2.starts_with(&o1));
@@ -3349,7 +3369,11 @@ func private %entry(v0.i32, v1.i32) -> i32 {
         assert_eq!((inline_rounds(&o1), inline_rounds(&o2)), (2, 4));
         assert_eq!(o1.last().map(String::as_str), Some("DeadFuncElim"));
         assert!(Pipeline::native(OptLevel::O0).steps.is_empty());
-        assert_eq!(os, steps(&Pipeline::size()));
+        let evm_size: Vec<_> = os
+            .iter()
+            .map(|step| step.replace("LoopUnrollSmall, ", "LoopUnrollEvm, "))
+            .collect();
+        assert_eq!(evm_size, steps(&Pipeline::size()));
     }
 
     #[test]

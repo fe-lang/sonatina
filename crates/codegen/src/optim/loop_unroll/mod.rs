@@ -72,6 +72,7 @@ use crate::{
     loop_analysis::LoopTree,
 };
 
+pub(super) use bounded::run_hinted_ladders;
 pub use bounded::{
     BoundedCarry, BoundedExitInput, BoundedExitValueKind, BoundedPlan, MAX_BOUNDED_END,
     MIN_BOUNDED_END, plan_bounded, unroll_bounded,

@@ -31,8 +31,9 @@
 //! - `step_k` (`k >= 1`) merges `(seed, dispatch)` and `(prev_out, step_{k-1})`
 //!   via phis, substitutes `iv = k`, folds constants, and jumps to `step_{k+1}`
 //!   (or `exit` for `k == END - 1`).
-//! - The outer guard, taken-only setup, skip edge, and all unrelated exit
-//!   predecessors remain untouched.
+//! - The runs policy preserves the outer guard and any taken-only setup.
+//!   The EVM presets can fold a direct guard into the table default for
+//!   explicitly hinted loops. In both cases the skip edge keeps its inputs.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -46,20 +47,23 @@ use sonatina_ir::{
     },
 };
 
-use super::general::func_emitted_inst_size;
+use super::{MAX_GENERAL_FUNC_INSTS, MAX_UNROLLED_INSTS, general::func_emitted_inst_size};
 use crate::{
     analysis::known_bits::KnownBits,
     cfg_edit::{CfgEditor, clone_inst_before, iter_phis_in_block, simplify_trivial_phis_in_block},
     domtree::DomTree,
+    isa::evm::{DenseJumpTableMode, MAX_DENSE_ENTRIES, known_u64_upper_bound},
     loop_analysis::{Loop, LoopTree},
     optim::{
         inst_size,
+        loop_rotate::rotate_single_body,
         simplify_expr::{
             ExprFactProvider, SimplifiedResult, imm_to_u256, integral_bit_width,
             simplify_inst_with_facts,
         },
     },
 };
+use sonatina_triple::Architecture;
 
 /// Minimum exclusive upper bound `end` for bounded fallthrough ladders.
 pub const MIN_BOUNDED_END: usize = 2;
@@ -936,15 +940,159 @@ pub fn plan_bounded(
     })
 }
 
+/// Only the EVM presets without a runs budget use this path. The policy
+/// pipeline has its own growth accounting and retains its original guard.
+pub(in crate::optim) fn run_hinted_ladders(func: &mut Function) -> bool {
+    if func.ctx().triple.architecture != Architecture::Evm || !func.has_loop_unroll_hints() {
+        return false;
+    }
+    let mut analysis = LoopAnalysis::new(func);
+    // Bound repeated CFG analysis, as in the runs-based unroller.
+    const MAX_LADDERS: usize = 64;
+    let headers: Vec<_> = analysis
+        .loops
+        .loops()
+        .rev()
+        .map(|lp| analysis.loops.loop_header(lp))
+        .filter(|&h| func.loop_unroll_hint(h) == LoopUnrollHint::Always)
+        .take(MAX_LADDERS)
+        .collect();
+    let mut changed = false;
+    let mut candidates = Vec::new();
+    for header in headers {
+        if let Some(plan) = analysis.ladder(func, header) {
+            emit_ladder(func, &plan, true);
+            changed = true;
+            analysis = LoopAnalysis::new(func);
+        } else if analysis.rotation_candidate(func, header).is_some() {
+            candidates.push(header);
+        }
+    }
+
+    // Size builds skip general rotation. Try the candidates together on
+    // one copy. If a rotation survives without a ladder, replay just the
+    // successes once on clean IR. Never commit a speculative rotation alone.
+    if candidates.is_empty() || func.dfg.num_insts() > MAX_GENERAL_FUNC_INSTS {
+        return changed;
+    }
+    for _ in 0..2 {
+        let mut trial = func.clone();
+        let mut unused_rotation = false;
+        candidates.retain(|&header| {
+            let Some(body) = rotate_single_body(&mut trial, &analysis.dom, &analysis.loops, header)
+            else {
+                return false;
+            };
+            analysis = LoopAnalysis::new(&trial);
+            let Some(plan) = analysis.ladder(&trial, body) else {
+                unused_rotation = true;
+                return false;
+            };
+            emit_ladder(&mut trial, &plan, true);
+            analysis = LoopAnalysis::new(&trial);
+            true
+        });
+        if candidates.is_empty() {
+            break;
+        }
+        if !unused_rotation {
+            *func = trial;
+            return true;
+        }
+        analysis = LoopAnalysis::new(func);
+    }
+    changed
+}
+
+struct LoopAnalysis {
+    cfg: ControlFlowGraph,
+    dom: DomTree,
+    loops: LoopTree,
+}
+
+impl LoopAnalysis {
+    fn new(func: &Function) -> Self {
+        let mut cfg = ControlFlowGraph::new();
+        let mut dom = DomTree::new();
+        let mut loops = LoopTree::new();
+        cfg.compute(func);
+        dom.compute(&cfg);
+        loops.compute(&cfg, &dom);
+        Self { cfg, dom, loops }
+    }
+
+    fn ladder(&self, func: &Function, header: BlockId) -> Option<BoundedPlan> {
+        let lp = self.loops.loop_of_block(header)?;
+        if self.loops.loop_header(lp) != header {
+            return None;
+        }
+        let plan = plan_bounded(
+            func,
+            &self.cfg,
+            &self.dom,
+            &self.loops,
+            lp,
+            MAX_UNROLLED_INSTS,
+            MAX_GENERAL_FUNC_INSTS,
+        )?;
+        // find_dominating_guard sets dispatch_needs_split only for an
+        // exact unsigned start < end on the entry branch itself. A proof
+        // from known bits or an earlier branch cannot authorize fusion.
+        if !plan.dispatch_needs_split || !compact_dispatch(func, plan.start, plan.end) {
+            return None;
+        }
+        let term = func.layout.last_inst_of(plan.entry)?;
+        let br = func.dfg.downcast::<&Br>(term)?;
+        (*br.nz_dest() == plan.exit || *br.z_dest() == plan.exit).then_some(plan)
+    }
+
+    fn rotation_candidate(&self, func: &Function, header: BlockId) -> Option<()> {
+        let lp = self.loops.loop_of_block(header)?;
+        let term = func.layout.last_inst_of(header)?;
+        let br = func.dfg.downcast::<&Br>(term)?;
+        let taken = self.loops.is_in_loop(*br.nz_dest(), lp);
+        let (iv, end, _) = extract_unsigned_strict_lt(func, *br.cond(), taken)?;
+        let phi = func.dfg.value_inst(iv)?;
+        if func.layout.inst_block(phi) != header {
+            return None;
+        }
+        let args = func.dfg.cast_phi(phi)?.args();
+        let &(start, _) = args.iter().find(|(_, b)| !self.loops.is_in_loop(*b, lp))?;
+        let &(next, _) = args.iter().find(|(_, b)| self.loops.is_in_loop(*b, lp))?;
+        (args.len() == 2
+            && is_iv_add_one(func, func.dfg.value_inst(next)?, iv)
+            && compact_dispatch(func, start, end))
+        .then_some(())
+    }
+}
+
+// Use the stricter size-mode threshold for both presets. The table needs
+// room for all the steps plus the zero-trip default.
+fn compact_dispatch(func: &Function, start: ValueId, end: usize) -> bool {
+    if func.dfg.value_ty(start) != Type::I256
+        || end >= MAX_DENSE_ENTRIES
+        || func.dfg.value_const_imm(start).is_some()
+    {
+        return false;
+    }
+    let upper = known_u64_upper_bound(func, start, 4);
+    DenseJumpTableMode::Compact.admits_keys(end, upper)
+        && upper.is_some_and(|n| n >= (end - 1) as u64)
+}
+
 /// Applies a verified [`BoundedPlan`], replacing the guarded runtime-start loop
 /// with a `br_table` fallthrough ladder while preserving the outer guard,
 /// taken-only setup, skip edge, and all exit semantics.
 pub fn unroll_bounded(func: &mut Function, plan: &BoundedPlan) {
+    emit_ladder(func, plan, false);
+}
+
+fn emit_ladder(func: &mut Function, plan: &BoundedPlan, fuse_guard: bool) {
     assert!(plan.end >= MIN_BOUNDED_END && plan.end <= MAX_BOUNDED_END);
 
     // 1. Allocate the dispatch block (if splitting a guarded `br` edge) and the
     //    `end` sequential ladder blocks right before `plan.header` in fallthrough order.
-    let dispatch_block = if plan.dispatch_needs_split {
+    let dispatch_block = if plan.dispatch_needs_split && !fuse_guard {
         let db = func.dfg.make_block();
         func.layout.insert_block_before(db, plan.header);
         db
@@ -1083,26 +1231,27 @@ pub fn unroll_bounded(func: &mut Function, plan: &BoundedPlan) {
         }
     }
 
-    // 3. Emit `br_table` dispatch on the proven taken path (`0 <= start < end`):
-    //    explicit keys `0..=(end - 2)` -> `steps[0..end - 1]`, default -> `steps[end - 1]`.
-    let mut table: Vec<(ValueId, BlockId)> = Vec::with_capacity(plan.end - 1);
-    for (k, &step_block) in steps.iter().enumerate().take(plan.end - 1) {
+    // A fused guard keeps the original zero-trip edge and its phi inputs.
+    // Otherwise the dispatch only runs for start < end, so its last step
+    // can occupy the default slot.
+    let (explicit, default) = if fuse_guard {
+        (plan.end, plan.exit)
+    } else {
+        (plan.end - 1, steps[plan.end - 1])
+    };
+    let mut table = Vec::with_capacity(explicit);
+    for (k, &step_block) in steps.iter().enumerate().take(explicit) {
         let key_imm = Immediate::from_i256(I256::from(k as u64), plan.iv_ty);
         let key_val = func.dfg.make_imm_value(key_imm);
         table.push((key_val, step_block));
     }
-    let br_table = BrTable::new_unchecked(
-        func.inst_set(),
-        plan.start,
-        Some(steps[plan.end - 1]),
-        table,
-    );
+    let br_table = BrTable::new_unchecked(func.inst_set(), plan.start, Some(default), table);
 
     let entry_term = func
         .layout
         .last_inst_of(plan.entry)
         .expect("entry block terminated");
-    if plan.dispatch_needs_split {
+    if plan.dispatch_needs_split && !fuse_guard {
         let disp_term = func.dfg.make_inst(br_table);
         func.layout.append_inst(disp_term, dispatch_block);
         let entry_attr = func.inst_attribution(entry_term);

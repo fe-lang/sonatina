@@ -2894,3 +2894,109 @@ object @ContractB {
     assert_eq!(count_loops(&module, local_b), 0);
     assert_eq!(count_loops(&module, shared), 1);
 }
+
+#[test]
+fn ladder_start_can_depend_on_high_level_instructions() {
+    // Zext has no EVM machine opcode. A high-level range query must treat
+    // it as unknown, while retaining the mask on its user.
+    let module = parse(
+        r#"
+target = "evm-ethereum-osaka"
+func public %masked(v0.i8) -> i256 {
+block0:
+    v1.i256 = zext v0 i256;
+    v2.i256 = and v1 15.i256;
+    return v2;
+}
+"#,
+    );
+    module
+        .func_store
+        .view(find_func(&module, "masked"), |func| {
+            let mut values = func
+                .layout
+                .iter_all_insts()
+                .filter_map(|i| func.dfg.inst_result(i));
+            let wide = values.next().unwrap();
+            let masked = values.next().unwrap();
+            assert_eq!(crate::isa::evm::known_u64_upper_bound(func, wide, 4), None);
+            assert_eq!(
+                crate::isa::evm::known_u64_upper_bound(func, masked, 4),
+                Some(15)
+            );
+        });
+}
+
+#[test]
+fn declined_ladders_keep_the_original_header_and_hint() {
+    use sonatina_ir::ir_writer::FuncWriter;
+
+    // A narrow IV is outside the EVM word heuristic. The second loop
+    // qualifies for rotation but exceeds the expansion budget afterwards.
+    for (ty, stores) in [("i8", 1), ("i256", 32)] {
+        let source = format!(
+            r#"
+target = "evm-ethereum-osaka"
+func public %bounded(v0.{ty}) -> {ty} {{
+block0:
+    v1.{ty} = and v0 15.{ty};
+    jump block1;
+block1:
+    v2.{ty} = phi (v1 block0) (v4 block2);
+    v3.i1 = lt v2 15.{ty};
+    br v3 block2 block3;
+block2:
+    {}
+    v4.{ty} = add v2 1.{ty};
+    jump block1;
+block3:
+    return v2;
+}}
+"#,
+            "mstore 0.i256 0.i256 i256;
+"
+            .repeat(stores)
+        );
+        let module = parse(&source);
+        let f = find_func(&module, "bounded");
+        module.func_store.modify(f, |func| {
+            let header = func.layout.iter_block().nth(1).unwrap();
+            func.set_loop_unroll_hint(header, LoopUnrollHint::Always);
+            let before = FuncWriter::new(f, func).dump_string();
+            assert!(!run_hinted_ladders(func));
+            assert_eq!(before, FuncWriter::new(f, func).dump_string());
+            assert_eq!(func.loop_unroll_hint(header), LoopUnrollHint::Always);
+        });
+    }
+}
+
+#[test]
+fn hinted_ladder_keeps_a_stricter_entry_guard() {
+    let module = parse(
+        r#"
+target = "evm-ethereum-osaka"
+func public %guarded(v0.i256) -> i256 {
+block0:
+    v1.i256 = and v0 15.i256;
+    v2.i1 = lt v1 14.i256;
+    br v2 block1 block2;
+block1:
+    v3.i256 = phi (v1 block0) (v4 block1);
+    mstore 0.i256 v3 i256;
+    v4.i256 = add v3 1.i256;
+    v5.i1 = lt v4 15.i256;
+    br v5 block1 block2;
+block2:
+    v6.i256 = phi (v1 block0) (v4 block1);
+    return v6;
+}
+"#,
+    );
+    module
+        .func_store
+        .modify(find_func(&module, "guarded"), |func| {
+            let header = func.layout.iter_block().nth(1).unwrap();
+            func.set_loop_unroll_hint(header, LoopUnrollHint::Always);
+            assert!(!run_hinted_ladders(func));
+        });
+}
