@@ -76,6 +76,7 @@ pub struct EvmBackend {
     pub(crate) arena_cost_model: ArenaCostModel,
     pub(crate) late_cleanup_profile: LateCleanupProfile,
     pub(crate) switch_lowering_strategy: SwitchLoweringStrategy,
+    pub(crate) allow_dense_jump_tables: bool,
     pub(crate) immediate_materialization_mode: ImmediateMaterializationMode,
     pub(crate) cost_policy: Option<EvmCostPolicy>,
     pub(crate) max_runtime_bytes: Option<usize>,
@@ -100,6 +101,7 @@ impl EvmBackend {
             arena_cost_model: ArenaCostModel::default(),
             late_cleanup_profile: LateCleanupProfile::Off,
             switch_lowering_strategy: SwitchLoweringStrategy::Auto,
+            allow_dense_jump_tables: true,
             immediate_materialization_mode: ImmediateMaterializationMode::Balanced,
             cost_policy: None,
             max_runtime_bytes: None,
@@ -189,16 +191,39 @@ impl EvmBackend {
             .map(|policy| policy.effective_runs_for_hints(module.func_hints(func)))
     }
 
+    pub(crate) fn allows_dense_jump_tables(&self) -> bool {
+        self.allow_dense_jump_tables
+    }
+
+    pub(crate) fn dense_jump_table_mode_for_runs(
+        &self,
+        effective_runs: Option<RunsTarget>,
+    ) -> super::DenseJumpTableMode {
+        if !self.allow_dense_jump_tables {
+            return super::DenseJumpTableMode::Disabled;
+        }
+        super::DenseJumpTableMode::for_policy(
+            self.switch_lowering_strategy,
+            self.late_cleanup_profile,
+            effective_runs,
+        )
+    }
+
     pub(crate) fn dense_jump_table_mode_for_func(
         &self,
         module: &ModuleCtx,
         func: super::FuncRef,
     ) -> super::DenseJumpTableMode {
-        super::DenseJumpTableMode::for_policy(
-            self.switch_lowering_strategy,
-            self.late_cleanup_profile,
-            self.effective_runs_for_func(module, func),
-        )
+        self.dense_jump_table_mode_for_runs(self.effective_runs_for_func(module, func))
+    }
+
+    /// Clone this backend with dense `PUSH32` jump tables disabled while
+    /// preserving switch strategy, cost policy, and runs target.
+    pub(crate) fn without_dense_jump_tables(&self) -> Self {
+        Self {
+            allow_dense_jump_tables: false,
+            ..self.retry_backend()
+        }
     }
 
     pub(crate) fn is_size_recovery(&self) -> bool {
@@ -226,11 +251,6 @@ impl EvmBackend {
             isa: Evm::new(self.isa.triple()),
             ..*self
         }
-    }
-
-    pub(crate) fn without_jump_tables(&self) -> Self {
-        self.retry_backend()
-            .with_switch_lowering_strategy(SwitchLoweringStrategy::Linear)
     }
 
     /// Retry with balanced immediates at the implicit speed price.

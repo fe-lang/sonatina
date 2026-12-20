@@ -32,9 +32,9 @@ use super::{
 
 #[derive(Debug)]
 pub(crate) enum LinkSectionError {
-    Layout(LayoutError),
     Backend { func: FuncRef, error: String },
     BackendFixup { owner: CodeUnitOwner, error: String },
+    JumpTableOverflow { offset: u32, message: String },
     Link(String),
 }
 
@@ -340,9 +340,15 @@ pub(crate) fn link_section(
                 {}
             }
 
-            layout
-                .validate_jump_tables()
-                .map_err(LinkSectionError::Layout)?;
+            layout.validate_jump_tables().map_err(|error| match error {
+                LayoutError::JumpTableOffsetOverflow { offset } => {
+                    LinkSectionError::JumpTableOverflow {
+                        offset,
+                        message: error.to_string(),
+                    }
+                }
+                other => LinkSectionError::Link(other.to_string()),
+            })?;
 
             for &(inst, expected) in &direct.targets {
                 let entry = layout

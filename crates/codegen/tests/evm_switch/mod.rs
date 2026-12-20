@@ -1556,3 +1556,212 @@ object @Contract {
         }
     }
 }
+
+#[test]
+fn dense_jump_tables_above_64k_fallback_and_execute() {
+    let build_source = |case_count: usize, pad_blocks: bool| {
+        let mut s = String::from("target = \"evm-ethereum-osaka\"\n");
+
+        if pad_blocks {
+            // Emit ~75 KiB of distinct non-deduplicable SSTORE instructions so
+            // `%switch_fn` (visited after `%pad` in call-graph order) lands past PC 0x10000.
+            s.push_str("func private %pad() {\nblock0:\n");
+            for i in 0..2_000u32 {
+                let key = 0x10_0000u32 + i;
+                let hi = 0x1122_3344_5566_7788u64 + u64::from(i);
+                writeln!(
+                    s,
+                    "evm_sstore 0x{key:x}.i256 0x{hi:016x}0123456789abcdef0123456789abcdef0123456789abcdef.i256;"
+                )
+                .unwrap();
+            }
+            s.push_str("return;\n}\n");
+        }
+
+        s.push_str("func private %switch_fn(v0.i256) -> i256 {\nblock0:\n");
+        write!(s, "br_table v0 block{}", case_count + 1).unwrap();
+        for k in 0..case_count {
+            write!(s, " ({k}.i256 block{})", k + 1).unwrap();
+        }
+        s.push_str(";\n");
+        // Make block1 exceed 255 bytes with distinct SSTOREs so Rel8 compression
+        // cannot apply and Abs16 is required whenever dense jump tables are enabled.
+        s.push_str("block1:\n");
+        for j in 0..40u32 {
+            let slot = 0x5000u32 + j;
+            let val = 0x9988_7766_5544_3322u64 + u64::from(j);
+            writeln!(s, "evm_sstore 0x{slot:x}.i256 0x{val:x}.i256;").unwrap();
+        }
+        s.push_str("return 100.i256;\n");
+        for k in 1..case_count {
+            writeln!(s, "block{}:\nreturn {}.i256;", k + 1, (k + 1) * 100).unwrap();
+        }
+        writeln!(s, "block{}:\nreturn 9999.i256;\n}}", case_count + 1).unwrap();
+
+        if pad_blocks {
+            s.push_str(
+                "func public %entry() {\nblock0:\n\
+                 v0.i256 = evm_calldata_load 0.i256;\n\
+                 v1.i1 = eq v0 0xffff.i256;\n\
+                 br v1 block1 block2;\n\
+                 block1:\ncall %pad;\nmstore 0.i256 1.i256 i256;\nevm_return 0.i256 32.i256;\n\
+                 block2:\nv2.i256 = call %switch_fn v0;\nmstore 0.i256 v2 i256;\nevm_return 0.i256 32.i256;\n}\n\
+                 object @Contract { section runtime { entry %entry; } }\n",
+            );
+        } else {
+            s.push_str(
+                "func public %entry() {\nblock0:\n\
+                 v0.i256 = evm_calldata_load 0.i256;\n\
+                 v2.i256 = call %switch_fn v0;\n\
+                 mstore 0.i256 v2 i256;\n\
+                 evm_return 0.i256 32.i256;\n}\n\
+                 object @Contract { section runtime { entry %entry; } }\n",
+            );
+        }
+        s
+    };
+
+    let make_backend = |four_target: bool| {
+        let mut backend = EvmBackend::new(Evm::new(
+            parse_sona("target = \"evm-ethereum-osaka\"")
+                .module
+                .ctx
+                .triple,
+        ))
+        .with_late_cleanup_profile(LateCleanupProfile::Speed)
+        .with_switch_lowering_strategy(SwitchLoweringStrategy::Auto);
+        if four_target {
+            backend = backend.with_cost_policy(EvmCostPolicy::for_target(RunsTarget::MaxRuntime));
+        }
+        backend
+    };
+
+    for (case_count, four_target) in [(5, false), (4, true)] {
+        let backend = make_backend(four_target);
+        let opts = CompileOptions {
+            emit_symtab: true,
+            ..CompileOptions::default()
+        };
+
+        // Bound the scrutinee so Standard (5 cases, mask 7 -> ub 7 < 16) and
+        // StandardWithFourTarget (4 cases, mask 3 -> ub 3) qualify for dense jump tables.
+        let src_unpadded = build_source(case_count, false).replace(
+            "br_table v0",
+            if four_target {
+                "v99.i256 = and v0 3.i256;\nbr_table v99"
+            } else {
+                "v99.i256 = and v0 7.i256;\nbr_table v99"
+            },
+        );
+        let src_padded = build_source(case_count, true).replace(
+            "br_table v0",
+            if four_target {
+                "v99.i256 = and v0 3.i256;\nbr_table v99"
+            } else {
+                "v99.i256 = and v0 7.i256;\nbr_table v99"
+            },
+        );
+
+        let verify_cases = |bytes: &[u8]| {
+            let mut harness = EvmHarness::from_runtime(bytes);
+            for k in 0..case_count {
+                check_call(
+                    &mut harness,
+                    &U256::from(k as u64).to_big_endian(),
+                    U256::from(((k + 1) * 100) as u64),
+                );
+            }
+            if !four_target {
+                for oob in [5u64, 7] {
+                    check_call(
+                        &mut harness,
+                        &U256::from(oob).to_big_endian(),
+                        U256::from(9999u64),
+                    );
+                }
+            }
+        };
+
+        // 1. Unpadded (<= 64 KiB): emits Abs16 dense jump table directly and executes.
+        let mut unpadded_compiler = EvmCompile::new(parse_sona(&src_unpadded).module)
+            .with_opt_level(OptLevel::O2)
+            .with_cost_policy(backend.cost_policy());
+        let unpadded_mod = unpadded_compiler.optimize();
+        let unpadded_art = compile_all_objects(unpadded_mod, &backend, &opts)
+            .expect("unpadded switch should compile");
+        let unpadded_rt = &unpadded_art[0]
+            .sections
+            .iter()
+            .find(|(n, _)| n.0 == "runtime")
+            .unwrap()
+            .1;
+        assert!(
+            unpadded_rt.bytes.len() <= 0x1_0000,
+            "unpadded runtime unexpectedly > 64 KiB ({})",
+            unpadded_rt.bytes.len()
+        );
+        assert!(
+            has_abs16_jump_table(&unpadded_rt.bytes),
+            "expected Abs16 jump table for case_count={case_count} when <= 64 KiB"
+        );
+        verify_cases(&unpadded_rt.bytes);
+
+        // 2. Padded (> 64 KiB): Abs16 overflows, retries without dense jump tables, and executes.
+        let mut padded_compiler = EvmCompile::new(parse_sona(&src_padded).module)
+            .with_opt_level(OptLevel::O2)
+            .with_cost_policy(backend.cost_policy());
+        let padded_mod = padded_compiler.optimize();
+        let switch_fn = padded_mod
+            .funcs()
+            .into_iter()
+            .find(|&f| padded_mod.ctx.func_sig(f, |s| s.name() == "switch_fn"))
+            .unwrap();
+        let padded_art = compile_all_objects(padded_mod, &backend, &opts)
+            .expect("padded >64KiB section with dense jump table must fall back and link cleanly");
+        let padded_rt = &padded_art[0]
+            .sections
+            .iter()
+            .find(|(n, _)| n.0 == "runtime")
+            .unwrap()
+            .1;
+        assert!(
+            padded_rt.bytes.len() > 0x1_0000,
+            "expected > 64 KiB padded runtime, got {} bytes",
+            padded_rt.bytes.len()
+        );
+        let has_func_past_64k = padded_rt.symtab.iter().any(|(id, def)| {
+            matches!(id, sonatina_codegen::object::SymbolId::Func(_)) && def.offset > 0xFFFF
+        });
+        assert!(
+            has_func_past_64k,
+            "expected a function symbol placed past 0xFFFF in symtab: {:?}",
+            padded_rt.symtab
+        );
+        assert!(
+            !has_any_jump_table(&padded_rt.bytes),
+            "fallback section must not contain dense jump tables"
+        );
+        if !four_target {
+            let def = &padded_rt.symtab[&sonatina_codegen::object::SymbolId::Func(switch_fn)];
+            let fn_bytes = &padded_rt.bytes[def.offset as usize..(def.offset + def.size) as usize];
+            let mut has_comparison_tree_op = false;
+            let mut pc = 0usize;
+            while pc < fn_bytes.len() {
+                let op = fn_bytes[pc];
+                if (0x10..=0x13).contains(&op) {
+                    has_comparison_tree_op = true;
+                    break;
+                }
+                pc += 1 + match op {
+                    0x60..=0x7f => usize::from(op - 0x5f),
+                    _ => 0,
+                };
+            }
+            assert!(
+                has_comparison_tree_op,
+                "expected 5-case Speed fallback to emit comparison-tree dispatch (LT/GT/SLT/SGT) in %switch_fn"
+            );
+        }
+        verify_cases(&padded_rt.bytes);
+    }
+}

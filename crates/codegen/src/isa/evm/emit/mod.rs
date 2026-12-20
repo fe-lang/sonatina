@@ -65,11 +65,8 @@ impl<'a> EvmMachineFunctionLowering<'a> {
     }
 
     fn jump_table_mode(&self) -> DenseJumpTableMode {
-        DenseJumpTableMode::for_policy(
-            self.backend.switch_lowering_strategy,
-            self.backend.late_cleanup_profile,
-            self.runs_target,
-        )
+        self.backend
+            .dense_jump_table_mode_for_runs(self.runs_target)
     }
 
     fn frame_layout(&self) -> Option<DynamicFrameLayout> {
