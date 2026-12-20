@@ -1,0 +1,141 @@
+---
+source: crates/codegen/tests/object_load_store.rs
+input_file: test_files/object_load_store/loop_complete_overwrite_eliminates_whole_init.sntn
+---
+target = "evm-ethereum-osaka"
+
+global private const [i32; 64] $zero_64 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+func public %rotated_const_init(v0.i32, v1.i32) -> i32 {
+    block0:
+        v2.objref<[i32; 64]> = obj.alloc [i32; 64];
+        jump block1;
+
+    block1:
+        v5.i32 = phi (v0 block0) (v7 block1);
+        v6.i64 = phi (0.i64 block0) (v9 block1);
+        v7.i32 = add v5 1.i32;
+        v8.objref<i32> = obj.index v2 v6;
+        obj.store v8 v7;
+        v9.i64 = add v6 1.i64;
+        v10.i1 = lt v9 64.i64;
+        br v10 block1 block2;
+
+    block2:
+        v11.i32 = and v1 63.i32;
+        v12.i64 = zext v11 i64;
+        v13.objref<i32> = obj.index v2 v12;
+        v14.i32 = obj.load v13;
+        return v14;
+}
+
+func public %pretest_zext_init(v0.[i32; 4], v1.i32) -> i32 {
+    block0:
+        v2.objref<[i32; 4]> = obj.alloc [i32; 4];
+        jump block1;
+
+    block1:
+        v3.i8 = phi (0.i8 block0) (v7 block2);
+        v4.i1 = lt v3 4.i8;
+        br v4 block2 block3;
+
+    block2:
+        v5.i64 = zext v3 i64;
+        v6.objref<i32> = obj.index v2 v5;
+        obj.store v6 v1;
+        v7.i8 = add v3 1.i8;
+        jump block1;
+
+    block3:
+        v8.objref<i32> = obj.index v2 2.i64;
+        v9.i32 = obj.load v8;
+        return v9;
+}
+
+func public %signed_inclusive_bottom_init(v0.[i32; 4], v1.i32) -> i32 {
+    block0:
+        v2.objref<[i32; 4]> = obj.alloc [i32; 4];
+        jump block1;
+
+    block1:
+        v3.i64 = phi (0.i64 block0) (v5 block1);
+        v4.objref<i32> = obj.index v2 v3;
+        obj.store v4 v1;
+        v5.i64 = add v3 1.i64;
+        v6.i1 = sle v5 3.i64;
+        br v6 block1 block2;
+
+    block2:
+        v7.objref<i32> = obj.index v2 1.i64;
+        v8.i32 = obj.load v7;
+        return v8;
+}
+
+func public %ne_exit_bottom_init(v0.[i32; 4], v1.i32) -> i32 {
+    block0:
+        v2.objref<[i32; 4]> = obj.alloc [i32; 4];
+        jump block1;
+
+    block1:
+        v3.i64 = phi (0.i64 block0) (v5 block1);
+        v4.objref<i32> = obj.index v2 v3;
+        obj.store v4 v1;
+        v5.i64 = add v3 1.i64;
+        v6.i1 = ne v5 4.i64;
+        br v6 block1 block2;
+
+    block2:
+        v7.objref<i32> = obj.index v2 0.i64;
+        v8.i32 = obj.load v7;
+        return v8;
+}
+
+func public %diamond_dag_dominating_store(v0.[i32; 4], v1.i32, v2.i1) -> i32 {
+    block0:
+        v3.objref<[i32; 4]> = obj.alloc [i32; 4];
+        jump block1;
+
+    block1:
+        v4.i64 = phi (0.i64 block0) (v9 block4);
+        br v2 block2 block3;
+
+    block2:
+        v5.i32 = add v1 1.i32;
+        jump block4;
+
+    block3:
+        v6.i32 = add v1 2.i32;
+        jump block4;
+
+    block4:
+        v7.i32 = phi (v5 block2) (v6 block3);
+        v8.objref<i32> = obj.index v3 v4;
+        obj.store v8 v7;
+        v9.i64 = add v4 1.i64;
+        v10.i1 = lt v9 4.i64;
+        br v10 block1 block5;
+
+    block5:
+        v11.objref<i32> = obj.index v3 3.i64;
+        v12.i32 = obj.load v11;
+        return v12;
+}
+
+func public %sub_neg_one_ge_inverted_init(v0.[i32; 4], v1.i32) -> i32 {
+    block0:
+        v2.objref<[i32; 4]> = obj.alloc [i32; 4];
+        jump block1;
+
+    block1:
+        v3.i64 = phi (0.i64 block0) (v5 block1);
+        v4.objref<i32> = obj.index v2 v3;
+        obj.store v4 v1;
+        v5.i64 = sub v3 -1.i64;
+        v6.i1 = ge v5 4.i64;
+        br v6 block2 block1;
+
+    block2:
+        v7.objref<i32> = obj.index v2 2.i64;
+        v8.i32 = obj.load v7;
+        return v8;
+}
