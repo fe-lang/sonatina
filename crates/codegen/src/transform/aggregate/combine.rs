@@ -1165,18 +1165,16 @@ fn transfer_enum_object_facts(
     let effects = &aliases.effects[&inst];
     let tag = func.dfg.downcast::<&data::EnumSetTag>(inst);
     let write = func.dfg.downcast::<&data::EnumWriteVariant>(inst);
-    let field_store = func
-        .dfg
-        .downcast::<&data::ObjStore>(inst)
-        .and_then(|store| {
-            let (object, variant, field) = enum_field_of_value(func, *store.object())?;
-            Some((
-                aliases.exact_enum(func, object)?,
-                variant,
-                field,
-                *store.value(),
-            ))
-        });
+    let store = func.dfg.downcast::<&data::ObjStore>(inst);
+    let field_store = store.and_then(|store| {
+        let (object, variant, field) = enum_field_of_value(func, *store.object())?;
+        Some((
+            aliases.exact_enum(func, object)?,
+            variant,
+            field,
+            *store.value(),
+        ))
+    });
     let target = tag
         .and_then(|tag| aliases.exact_enum(func, *tag.object()))
         .or_else(|| write.and_then(|write| aliases.exact_enum(func, *write.object())))
@@ -1208,6 +1206,16 @@ fn transfer_enum_object_facts(
     });
     if let Some((object, facts)) = preserved {
         state.facts.insert(object, facts);
+    }
+    // A whole-object store of a constructed enum supplies the same tag and
+    // payload facts as enum.write_variant. Record them after invalidation so
+    // a replacement cannot inherit fields from the previous value.
+    if let Some(store) = store
+        && let Some(def) = func.dfg.value_inst(*store.value())
+        && let Some(make) = func.dfg.downcast::<&data::EnumMake>(def)
+        && let Some(object) = aliases.exact_enum(func, *store.object())
+    {
+        update_enum_write_variant_fact(&mut state.facts, object, *make.variant(), make.values());
     }
     if let Some(assertion) = func.dfg.downcast::<&data::EnumAssertVariantRef>(inst)
         && let Some(object) = aliases.exact_enum(func, *assertion.object())
@@ -1791,6 +1799,168 @@ block0:
             dumped.contains("return 1.enumtag(@OptionI256);"),
             "tag read should fold to the written variant:\n{dumped}"
         );
+    }
+
+    #[test]
+    fn combine_tracks_stored_enum_payload_across_a_loop() {
+        let module = parse_test_module(
+            r#"
+target = "evm-ethereum-osaka"
+
+type @Digits = enum {
+    #Pair(i256, i256),
+    #Single(i256),
+};
+
+func private %f(v0.i256, v1.i256, v2.i1) -> i256 {
+block0:
+    v3.objref<@Digits> = obj.alloc @Digits;
+    v4.@Digits = enum.make @Digits #Pair (v0, v1);
+    obj.store v3 v4;
+    jump block1;
+
+block1:
+    br v2 block1 block2;
+
+block2:
+    v5.objref<@Digits> = enum.assert_variant_ref v3 #Pair;
+    v6.objref<i256> = enum.proj v5 #Pair 1.i8;
+    v7.i256 = obj.load v6;
+    return v7;
+}
+"#,
+        );
+        let func_ref = lookup_func(&module, "f");
+        module.func_store.modify(func_ref, |func| {
+            AggregateCombine::default().run(func);
+        });
+        let dumped = dump_func(&module, func_ref);
+        assert!(dumped.contains("return v1;"), "{dumped}");
+        assert!(!dumped.contains("obj.load"), "{dumped}");
+    }
+
+    #[test]
+    fn combine_meets_whole_enum_stores_by_field() {
+        let module = parse_test_module(
+            r#"
+target = "evm-ethereum-osaka"
+
+type @Pair = enum {
+    #Both(i256, i256),
+};
+
+func private %f(v0.i256, v1.i256, v2.i1) -> i256 {
+block0:
+    v3.objref<@Pair> = obj.alloc @Pair;
+    v4.@Pair = enum.make @Pair #Both (v0, v1);
+    obj.store v3 v4;
+    br v2 block1 block2;
+
+block1:
+    v5.@Pair = enum.make @Pair #Both (v0, 42.i256);
+    obj.store v3 v5;
+    jump block2;
+
+block2:
+    v6.objref<@Pair> = enum.assert_variant_ref v3 #Both;
+    v7.objref<i256> = enum.proj v6 #Both 0.i8;
+    v8.i256 = obj.load v7;
+    v9.objref<i256> = enum.proj v6 #Both 1.i8;
+    v10.i256 = obj.load v9;
+    v11.i256 = add v8 v10;
+    return v11;
+}
+"#,
+        );
+        let func_ref = lookup_func(&module, "f");
+        module.func_store.modify(func_ref, |func| {
+            AggregateCombine::default().run(func);
+        });
+        let dumped = dump_func(&module, func_ref);
+        assert!(dumped.contains("add v0 "), "{dumped}");
+        assert_eq!(dumped.matches("obj.load").count(), 1, "{dumped}");
+    }
+
+    #[test]
+    fn combine_replaces_nested_enum_without_losing_sibling() {
+        let module = parse_test_module(
+            r#"
+target = "evm-ethereum-osaka"
+
+type @Inner = enum {
+    #A(i256),
+    #B(i256),
+};
+
+type @Outer = enum {
+    #Wrap(@Inner, i256),
+};
+
+func private %f(v0.i256, v1.i256) -> i256 {
+block0:
+    v2.objref<@Outer> = obj.alloc @Outer;
+    v3.@Inner = enum.make @Inner #A (1.i256);
+    v4.@Outer = enum.make @Outer #Wrap (v3, v0);
+    obj.store v2 v4;
+    v5.objref<@Outer> = enum.assert_variant_ref v2 #Wrap;
+    v6.objref<@Inner> = enum.proj v5 #Wrap 0.i8;
+    v7.@Inner = enum.make @Inner #B (v1);
+    obj.store v6 v7;
+    v8.objref<@Inner> = enum.assert_variant_ref v6 #B;
+    v9.objref<i256> = enum.proj v8 #B 0.i8;
+    v10.i256 = obj.load v9;
+    v11.objref<i256> = enum.proj v5 #Wrap 1.i8;
+    v12.i256 = obj.load v11;
+    v13.i256 = add v10 v12;
+    return v13;
+}
+"#,
+        );
+        let func_ref = lookup_func(&module, "f");
+        module.func_store.modify(func_ref, |func| {
+            AggregateCombine::default().run(func);
+        });
+        let dumped = dump_func(&module, func_ref);
+        assert!(dumped.contains("add v1 v0;"), "{dumped}");
+    }
+
+    #[test]
+    fn combine_forgets_stored_payload_after_opaque_overwrite() {
+        // Both the field and its enclosing object overlap the known payload.
+        for overwrite in ["obj.store v4 v1;", "obj.store v3 v2;"] {
+            let module = parse_test_module(
+                &r#"
+target = "evm-ethereum-osaka"
+
+type @OptionI256 = enum {
+    #None,
+    #Some(i256),
+};
+type @Wrapper = { @OptionI256 };
+
+func private %f(v0.i256, v1.@OptionI256, v2.@Wrapper) -> i256 {
+block0:
+    v3.objref<@Wrapper> = obj.alloc @Wrapper;
+    v4.objref<@OptionI256> = obj.proj v3 0.i8;
+    v5.@OptionI256 = enum.make @OptionI256 #Some (v0);
+    obj.store v4 v5;
+    OVERWRITE
+    v6.objref<@OptionI256> = enum.assert_variant_ref v4 #Some;
+    v7.objref<i256> = enum.proj v6 #Some 0.i8;
+    v8.i256 = obj.load v7;
+    return v8;
+}
+"#
+                .replace("OVERWRITE", overwrite),
+            );
+            let func_ref = lookup_func(&module, "f");
+            module.func_store.modify(func_ref, |func| {
+                AggregateCombine::default().run(func);
+            });
+            let dumped = dump_func(&module, func_ref);
+            assert!(dumped.contains("obj.load"), "{overwrite}\n{dumped}");
+            assert!(!dumped.contains("return v0;"), "{overwrite}\n{dumped}");
+        }
     }
 
     #[test]
