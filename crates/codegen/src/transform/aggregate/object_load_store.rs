@@ -4,11 +4,22 @@ use cranelift_entity::SecondaryMap;
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
 use sonatina_ir::{
-    BlockId, ControlFlowGraph, Function, InstId, Type, ValueId,
+    BlockId, ControlFlowGraph, Function, Immediate, InstId, Type, U256, ValueId,
     func_cursor::{CursorLocation, FuncCursor, InstInserter},
-    inst::{control_flow, data},
+    inst::{BinaryInstKind, cast, control_flow, data},
     module::{FuncRef, ModuleCtx},
     types::CompoundType,
+};
+
+use crate::{
+    analysis::{
+        induction::{BasicInductionVar, detect_basic_ivs_for_loop},
+        known_bits::{type_bits, type_mask},
+    },
+    cfg_scc,
+    domtree::DomTree,
+    loop_analysis::{Loop, LoopTree},
+    range_analysis::{NormalizedCond, RangeEnv, imm_to_unsigned, normalize_condition},
 };
 
 use super::{
@@ -21,7 +32,7 @@ use super::{
     },
     object_tracking::{
         ObjectSlice, TrackedObject, enum_tag_object_slice, enum_variant_field_object_slice,
-        same_base_slice_covers, whole_root_slice_for_value,
+        objref_element_ty, same_base_slice_covers, whole_root_slice_for_value,
     },
     provenance::{MayProvenance, MayRootSet, RootValue},
     reconstruct::AggregateValueReconstructor,
@@ -663,6 +674,14 @@ impl ObjectLoadStore {
         // Removing a dead store edits no other instruction, so each
         // instruction's effects hold for the whole backward pass.
         let mut inst_effects = FxHashMap::<InstId, ObjectInstEffects>::default();
+        let loop_entry_kills = collect_complete_loop_overwrites(
+            func,
+            &cfg,
+            tracked,
+            accesses,
+            &mut inst_effects,
+            object_effects,
+        );
 
         let mut dataflow_changed = true;
         while dataflow_changed {
@@ -676,7 +695,15 @@ impl ObjectLoadStore {
                     cfg.succs_of(block)
                         .copied()
                         .filter(|succ| reachable[*succ])
-                        .map(|succ| in_states[succ].clone()),
+                        .map(|succ| {
+                            let mut succ_in = in_states[succ].clone();
+                            if let Some(killed_roots) = loop_entry_kills.get(&(block, succ)) {
+                                for &root in killed_roots {
+                                    succ_in.remove(&root);
+                                }
+                            }
+                            succ_in
+                        }),
                 );
                 if ends_with_return(func, block) {
                     for (&root, &total_leaves) in live_out_roots {
@@ -979,6 +1006,353 @@ fn ends_with_return(func: &Function, block: BlockId) -> bool {
     func.layout
         .last_inst_of(block)
         .is_some_and(|inst| func.dfg.downcast::<&control_flow::Return>(inst).is_some())
+}
+
+/// Identifies `(preheader, header)` loop-entry edges on which every iteration
+/// of a counted loop unconditionally overwrites a fresh, non-escaping,
+/// single-instance whole-array object, whose loop body is an acyclic DAG
+/// containing no `may_transfer_control()` instructions and no reads, captures,
+/// or unreadable effects overlapping the root.
+fn collect_complete_loop_overwrites(
+    func: &Function,
+    cfg: &ControlFlowGraph,
+    tracked: &SecondaryMap<ValueId, Option<TrackedObject>>,
+    accesses: &ObjectAccessFacts,
+    inst_effects: &mut FxHashMap<InstId, ObjectInstEffects>,
+    object_effects: Option<&ObjectEffectSummaryMap>,
+) -> FxHashMap<(BlockId, BlockId), SmallVec<[ValueId; 2]>> {
+    let mut kills: FxHashMap<(BlockId, BlockId), SmallVec<[ValueId; 2]>> = FxHashMap::default();
+    let has_obj_index = func
+        .layout
+        .iter_all_insts()
+        .any(|inst| func.dfg.downcast::<&data::ObjIndex>(inst).is_some());
+    if !has_obj_index || !cfg_scc::has_cycle(cfg) {
+        return kills;
+    }
+
+    let mut domtree = DomTree::new();
+    domtree.compute(cfg);
+    let mut lpt = LoopTree::new();
+    lpt.compute(cfg, &domtree);
+
+    for lp in lpt.loops() {
+        if !lpt.children(lp).is_empty() {
+            continue;
+        }
+        let loop_blocks: Vec<BlockId> = lpt.iter_blocks_post_order(cfg, lp).collect();
+        if loop_blocks.is_empty() || loop_blocks.iter().any(|&b| !domtree.is_reachable(b)) {
+            continue;
+        }
+
+        let bivs = detect_basic_ivs_for_loop(func, lp, cfg, &lpt);
+        if bivs.is_empty() {
+            continue;
+        }
+        let header = lpt.loop_header(lp);
+        let preheader = bivs[0].preheader;
+        let latch = bivs[0].latch;
+        if !domtree.is_reachable(preheader)
+            || !domtree.is_reachable(header)
+            || !domtree.is_reachable(latch)
+        {
+            continue;
+        }
+        if !is_loop_body_acyclic(cfg, &loop_blocks, &lpt, lp, latch, header) {
+            continue;
+        }
+
+        let mut exit_info: Option<(BlockId, &control_flow::Br, bool, BlockId)> = None;
+        let mut malformed = false;
+        for &block in &loop_blocks {
+            if cfg.succs_of(block).next().is_none() {
+                malformed = true;
+                break;
+            }
+            for inst in func.layout.iter_inst(block) {
+                if func.dfg.effect_summary(inst).may_transfer_control() {
+                    malformed = true;
+                    break;
+                }
+            }
+            if malformed {
+                break;
+            }
+
+            let out_succ_count = cfg
+                .succs_of(block)
+                .copied()
+                .filter(|&succ| !lpt.is_in_loop(succ, lp))
+                .count();
+            if out_succ_count == 0 {
+                continue;
+            }
+            if exit_info.is_some() || out_succ_count != 1 {
+                malformed = true;
+                break;
+            }
+            let Some(term) = func.layout.last_inst_of(block) else {
+                malformed = true;
+                break;
+            };
+            let Some(br) = func.dfg.downcast::<&control_flow::Br>(term) else {
+                malformed = true;
+                break;
+            };
+            if br.nz_dest() == br.z_dest() {
+                malformed = true;
+                break;
+            }
+            let nz_in = lpt.is_in_loop(*br.nz_dest(), lp);
+            let z_in = lpt.is_in_loop(*br.z_dest(), lp);
+            if nz_in == z_in {
+                malformed = true;
+                break;
+            }
+            let stay_target = if nz_in { *br.nz_dest() } else { *br.z_dest() };
+            exit_info = Some((block, br, nz_in, stay_target));
+        }
+        if malformed {
+            continue;
+        }
+        let Some((exit_block, br, stay_on_true, stay_target)) = exit_info else {
+            continue;
+        };
+
+        let (is_pretest, body_entry) = if exit_block == latch && stay_target == header {
+            (false, header)
+        } else if exit_block == header && domtree.dominates(stay_target, latch) {
+            (true, stay_target)
+        } else {
+            continue;
+        };
+
+        let mut candidate_roots: SmallVec<[(ValueId, ObjectSlice); 2]> = SmallVec::new();
+        for &block in &loop_blocks {
+            if !domtree.dominates(body_entry, block) || !domtree.dominates(block, latch) {
+                continue;
+            }
+            for inst in func.layout.iter_inst(block) {
+                let Some(store) = func.dfg.downcast::<&data::ObjStore>(inst) else {
+                    continue;
+                };
+                let dest = *store.object();
+                let Some(dest_inst) = func.dfg.value_inst(dest) else {
+                    continue;
+                };
+                let Some(obj_index) = func.dfg.downcast::<&data::ObjIndex>(dest_inst) else {
+                    continue;
+                };
+                let root = *obj_index.object();
+                let idx_val = *obj_index.index();
+                let Some(alloc_inst) = func.dfg.value_inst(root) else {
+                    continue;
+                };
+                if func.dfg.downcast::<&data::ObjAlloc>(alloc_inst).is_none()
+                    || lpt.is_in_loop(func.layout.inst_block(alloc_inst), lp)
+                {
+                    continue;
+                }
+                let root_val = RootValue::new(root);
+                if accesses.observed_after_return(root_val) || !accesses.single_instance(root_val) {
+                    continue;
+                }
+                let Some(root_slice) = whole_root_slice_for_value(tracked, root) else {
+                    continue;
+                };
+                if root_slice.total_leaves == 0 {
+                    continue;
+                }
+                let Some(CompoundType::Array { elem, len }) =
+                    objref_element_ty(func.ctx(), func.dfg.value_ty(root))
+                        .and_then(|ty| ty.resolve_compound(func.ctx()))
+                else {
+                    continue;
+                };
+                if len == 0
+                    || objref_element_ty(func.ctx(), func.dfg.value_ty(dest)) != Some(elem)
+                    || func.dfg.value_ty(*store.value()) != elem
+                {
+                    continue;
+                }
+
+                let iv_matches = bivs.iter().any(|biv| {
+                    if !func
+                        .dfg
+                        .value_const_imm(biv.init)
+                        .is_some_and(Immediate::is_zero)
+                    {
+                        return false;
+                    }
+                    if biv.step.direction() != Some((true, U256::one())) {
+                        return false;
+                    }
+                    if !loop_index_matches_biv(func, idx_val, biv) {
+                        return false;
+                    }
+                    let tested_val = if is_pretest { biv.phi } else { biv.step_value };
+                    exit_branch_matches_exact_extent(
+                        func,
+                        br,
+                        stay_on_true,
+                        tested_val,
+                        func.dfg.value_ty(biv.phi),
+                        len,
+                    )
+                });
+                if !iv_matches {
+                    continue;
+                }
+                if !candidate_roots.iter().any(|&(r, _)| r == root) {
+                    candidate_roots.push((root, root_slice));
+                }
+            }
+        }
+
+        for (root, root_slice) in candidate_roots {
+            let mut has_overlap = false;
+            'check_blocks: for &block in &loop_blocks {
+                for inst in func.layout.iter_inst(block) {
+                    let effects = inst_effects
+                        .entry(inst)
+                        .or_insert_with(|| accesses.effects(func, inst, object_effects));
+                    if effects
+                        .reads
+                        .iter()
+                        .any(|&access| accesses.may_overlap(access, root_slice))
+                        || effects
+                            .captures
+                            .iter()
+                            .flat_map(|(_, srcs)| srcs.iter())
+                            .any(|&access| accesses.may_overlap(access, root_slice))
+                        || effects
+                            .unreadable
+                            .iter()
+                            .any(|&access| accesses.may_overlap(access, root_slice))
+                    {
+                        has_overlap = true;
+                        break 'check_blocks;
+                    }
+                }
+            }
+            if !has_overlap {
+                let entry = kills.entry((preheader, header)).or_default();
+                if !entry.contains(&root) {
+                    entry.push(root);
+                }
+            }
+        }
+    }
+
+    kills
+}
+
+fn is_loop_body_acyclic(
+    cfg: &ControlFlowGraph,
+    loop_blocks: &[BlockId],
+    lpt: &LoopTree,
+    lp: Loop,
+    latch: BlockId,
+    header: BlockId,
+) -> bool {
+    let mut post_order_index: FxHashMap<BlockId, usize> =
+        FxHashMap::with_capacity_and_hasher(loop_blocks.len(), Default::default());
+    for (idx, &block) in loop_blocks.iter().enumerate() {
+        post_order_index.insert(block, idx);
+    }
+    loop_blocks.iter().enumerate().all(|(idx, &block)| {
+        cfg.succs_of(block)
+            .copied()
+            .filter(|&succ| lpt.is_in_loop(succ, lp) && !(block == latch && succ == header))
+            .all(|succ| post_order_index.get(&succ).is_some_and(|&s| s < idx))
+    })
+}
+
+fn loop_index_matches_biv(func: &Function, idx_val: ValueId, biv: &BasicInductionVar) -> bool {
+    idx_val == biv.phi
+        || func
+            .dfg
+            .value_inst(idx_val)
+            .and_then(|inst| func.dfg.downcast::<&cast::Zext>(inst))
+            .is_some_and(|zext| *zext.from() == biv.phi)
+}
+
+fn exit_branch_matches_exact_extent(
+    func: &Function,
+    br: &control_flow::Br,
+    stay_on_true: bool,
+    tested_val: ValueId,
+    iv_ty: Type,
+    len: usize,
+) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let NormalizedCond::Compare {
+        kind,
+        lhs,
+        rhs,
+        invert,
+    } = normalize_condition(func, &RangeEnv::default(), *br.cond())
+    else {
+        return false;
+    };
+    let stay = stay_on_true ^ invert;
+    let (iv_on_left, bound) = if lhs == tested_val && rhs != tested_val {
+        (true, rhs)
+    } else if rhs == tested_val && lhs != tested_val {
+        (false, lhs)
+    } else {
+        return false;
+    };
+    if func.dfg.value_ty(bound) != iv_ty {
+        return false;
+    }
+    let Some(bound_imm) = func.dfg.value_const_imm(bound) else {
+        return false;
+    };
+
+    let (signed, inclusive) = match kind {
+        BinaryInstKind::Ne | BinaryInstKind::Eq => {
+            if (kind == BinaryInstKind::Ne) != stay {
+                return false;
+            }
+            (false, false)
+        }
+        BinaryInstKind::Lt | BinaryInstKind::Le | BinaryInstKind::Slt | BinaryInstKind::Sle => {
+            let strict = matches!(kind, BinaryInstKind::Lt | BinaryInstKind::Slt);
+            let signed = matches!(kind, BinaryInstKind::Slt | BinaryInstKind::Sle);
+            let (upward, strict) = if stay {
+                (iv_on_left, strict)
+            } else {
+                (!iv_on_left, !strict)
+            };
+            if !upward {
+                return false;
+            }
+            (signed, !strict)
+        }
+        _ => return false,
+    };
+
+    if !iv_ty.is_integral() {
+        return false;
+    }
+    let bits = type_bits(iv_ty);
+    let max_unsigned = type_mask(iv_ty);
+    let target = U256::from(len);
+    let expected = if inclusive {
+        target - U256::one()
+    } else {
+        target
+    };
+    if signed {
+        if bits < 2 || target > (max_unsigned >> 1usize) || bound_imm.is_negative() {
+            return false;
+        }
+    } else if target > max_unsigned {
+        return false;
+    }
+    imm_to_unsigned(bound_imm) == expected
 }
 
 #[cfg(test)]
@@ -2328,6 +2702,204 @@ func private %f(v0.i256, v1.i1) -> i256 {
                 dumped.contains("return v0;"),
                 "exit should return the header-stored value:\n{dumped}"
             );
+        });
+    }
+
+    #[test]
+    fn aggregate_native_audit_eliminates_complete_overwrite_init_only() {
+        let ir_template = r#"
+global private const [i32; 64] $const_region_0 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+func public %partial(v0.i32, v1.i32) -> i32 {
+block0:
+    v2.objref<[i32; 64]> = obj.alloc [i32; 64];
+    v6.constref<[i32; 64]> = const.ref $const_region_0;
+    v7.[i32; 64] = const.load v6;
+    obj.store v2 v7;
+    jump block3;
+
+block25:
+    v24.i32 = and v1 63.i32;
+    v25.i64 = zext v24 i64;
+    v33.objref<i32> = obj.index v2 v25;
+    v34.i32 = obj.load v33;
+    return v34;
+
+block3:
+    v71.i32 = phi (v0 block0) (v65 block3);
+    v70.i64 = phi (0.i64 block0) (v63 block3);
+    v64.i32 = mul v71 1664525.i32;
+    v65.i32 = add v64 1013904223.i32;
+    v48.objref<i32> = obj.index v2 v70;
+    obj.store v48 v65;
+    v63.i64 = add v70 1.i64;
+    v73.i1 = lt v63 63.i64;
+    br v73 block3 block25;
+}
+
+func public %returned(v0.i32, v1.i32) -> i32 {
+block0:
+    v25.objref<[i32; 64]> = obj.alloc [i32; 64];
+    v27.constref<[i32; 64]> = const.ref $const_region_0;
+    v28.[i32; 64] = const.load v27;
+    obj.store v25 v28;
+    jump block12;
+
+block12:
+    v45.i32 = phi (v0 block0) (v40 block12);
+    v44.i64 = phi (0.i64 block0) (v43 block12);
+    v38.i32 = mul v45 1664525.i32;
+    v40.i32 = add v38 1013904223.i32;
+    v41.objref<i32> = obj.index v25 v44;
+    obj.store v41 v40;
+    v43.i64 = add v44 1.i64;
+    v47.i1 = lt v43 64.i64;
+    br v47 block12 block9;
+
+block9:
+    v13.i32 = and v1 63.i32;
+    v14.i64 = zext v13 i64;
+    v23.objref<i32> = obj.index v25 v14;
+    v24.i32 = obj.load v23;
+    return v24;
+}
+
+func public %written(v0.i32, v1.i32) -> i32 {
+block0:
+    v2.objref<[i32; 64]> = obj.alloc [i32; 64];
+    v5.constref<[i32; 64]> = const.ref $const_region_0;
+    v6.[i32; 64] = const.load v5;
+    obj.store v2 v6;
+    jump block9;
+
+block9:
+    v42.i32 = phi (v0 block0) (v37 block9);
+    v41.i64 = phi (0.i64 block0) (v40 block9);
+    v35.i32 = mul v42 1664525.i32;
+    v37.i32 = add v35 1013904223.i32;
+    v38.objref<i32> = obj.index v2 v41;
+    obj.store v38 v37;
+    v40.i64 = add v41 1.i64;
+    v44.i1 = lt v40 64.i64;
+    br v44 block9 block6;
+
+block6:
+    v16.i32 = and v1 63.i32;
+    v17.i64 = zext v16 i64;
+    v25.objref<i32> = obj.index v2 v17;
+    v26.i32 = obj.load v25;
+    return v26;
+}
+"#;
+        let module = parse_test_module(&format!(
+            "target = \"x86_64-unknown-native\"\n{ir_template}"
+        ));
+
+        let partial = lookup_func(&module, "partial");
+        let returned = lookup_func(&module, "returned");
+        let written = lookup_func(&module, "written");
+
+        module.func_store.modify(partial, |func| {
+            assert!(!ObjectLoadStore::default().run(func));
+        });
+        module.func_store.modify(returned, |func| {
+            assert!(ObjectLoadStore::default().run(func));
+        });
+        module.func_store.modify(written, |func| {
+            assert!(ObjectLoadStore::default().run(func));
+        });
+
+        let report = verify_module(&module, &VerifierConfig::for_level(VerificationLevel::Full));
+        assert!(report.is_ok(), "{report}");
+
+        module.func_store.view(partial, |func| {
+            let dumped = FuncWriter::new(partial, func).dump_string();
+            assert_eq!(dumped.matches("obj.store").count(), 2, "{dumped}");
+            assert!(dumped.contains("const.load"), "{dumped}");
+        });
+        for func_ref in [returned, written] {
+            module.func_store.view(func_ref, |func| {
+                let dumped = FuncWriter::new(func_ref, func).dump_string();
+                assert_eq!(dumped.matches("obj.store").count(), 1, "{dumped}");
+                assert!(!dumped.contains("const.load"), "{dumped}");
+                assert!(!dumped.contains("const.ref"), "{dumped}");
+            });
+        }
+
+        for triple in ["x86_64-unknown-native", "wasm32-unknown-native"] {
+            let mut pipelined = parse_test_module(&format!("target = \"{triple}\"\n{ir_template}"));
+            crate::optim::Pipeline::speed().run(&mut pipelined);
+            let report = verify_module(
+                &pipelined,
+                &VerifierConfig::for_level(VerificationLevel::Full),
+            );
+            assert!(report.is_ok(), "{triple}: {report}");
+
+            let p_partial = lookup_func(&pipelined, "partial");
+            let p_returned = lookup_func(&pipelined, "returned");
+            let p_written = lookup_func(&pipelined, "written");
+            pipelined.func_store.view(p_partial, |func| {
+                let dumped = FuncWriter::new(p_partial, func).dump_string();
+                assert!(
+                    dumped.contains("$const_region_0"),
+                    "{triple} partial should preserve constant zero-init:\n{dumped}"
+                );
+            });
+            for func_ref in [p_returned, p_written] {
+                pipelined.func_store.view(func_ref, |func| {
+                    let dumped = FuncWriter::new(func_ref, func).dump_string();
+                    assert!(
+                        !dumped.contains("$const_region_0"),
+                        "{triple} complete overwrite should drop constant zero-init:\n{dumped}"
+                    );
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn loop_with_will_return_udiv_helper_eliminates_whole_init() {
+        let module = parse_test_module(
+            r#"
+target = "evm-ethereum-osaka"
+
+func private %div_step(v0.i32, v1.i32) -> i32 {
+    block0:
+        v2.i32 = udiv v0 v1;
+        return v2;
+}
+
+func public %caller(v0.[i32; 4], v1.i32, v2.i32) -> i32 {
+    block0:
+        v3.objref<[i32; 4]> = obj.alloc [i32; 4];
+        obj.store v3 v0;
+        jump block1;
+
+    block1:
+        v4.i64 = phi (0.i64 block0) (v7 block1);
+        v5.i32 = call %div_step v1 v2;
+        v6.objref<i32> = obj.index v3 v4;
+        obj.store v6 v5;
+        v7.i64 = add v4 1.i64;
+        v8.i1 = lt v7 4.i64;
+        br v8 block1 block2;
+
+    block2:
+        v9.objref<i32> = obj.index v3 2.i64;
+        v10.i32 = obj.load v9;
+        return v10;
+}
+"#,
+        );
+        crate::analysis::func_behavior::analyze_module(&module);
+        let caller = lookup_func(&module, "caller");
+        run_with_effects(&module, caller);
+
+        let report = verify_module(&module, &VerifierConfig::for_level(VerificationLevel::Full));
+        assert!(report.is_ok(), "{report}");
+        module.func_store.view(caller, |func| {
+            let dumped = FuncWriter::new(caller, func).dump_string();
+            assert_eq!(dumped.matches("obj.store").count(), 1, "{dumped}");
         });
     }
 }

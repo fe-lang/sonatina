@@ -1,0 +1,371 @@
+target = "evm-ethereum-osaka"
+
+type @pair = { i32, i32 };
+
+declare external %may_trap();
+
+global private const [i32; 64] $zero_64 = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+func public %partial_extent(v0.i32, v1.i32) -> i32 {
+    block0:
+        v2.objref<[i32; 64]> = obj.alloc [i32; 64];
+        v3.constref<[i32; 64]> = const.ref $zero_64;
+        v4.[i32; 64] = const.load v3;
+        obj.store v2 v4;
+        jump block1;
+
+    block1:
+        v5.i32 = phi (v0 block0) (v7 block1);
+        v6.i64 = phi (0.i64 block0) (v9 block1);
+        v7.i32 = add v5 1.i32;
+        v8.objref<i32> = obj.index v2 v6;
+        obj.store v8 v7;
+        v9.i64 = add v6 1.i64;
+        v10.i1 = lt v9 63.i64;
+        br v10 block1 block2;
+
+    block2:
+        v11.i32 = and v1 63.i32;
+        v12.i64 = zext v11 i64;
+        v13.objref<i32> = obj.index v2 v12;
+        v14.i32 = obj.load v13;
+        return v14;
+}
+
+func public %read_before_full_coverage(v0.[i32; 4], v1.i32) -> i32 {
+    block0:
+        v2.objref<[i32; 4]> = obj.alloc [i32; 4];
+        obj.store v2 v0;
+        jump block1;
+
+    block1:
+        v3.i32 = phi (0.i32 block0) (v9 block1);
+        v4.i64 = phi (0.i64 block0) (v10 block1);
+        v5.objref<i32> = obj.index v2 3.i64;
+        v6.i32 = obj.load v5;
+        v7.i32 = add v1 v6;
+        v8.objref<i32> = obj.index v2 v4;
+        obj.store v8 v7;
+        v9.i32 = add v3 v6;
+        v10.i64 = add v4 1.i64;
+        v11.i1 = lt v10 4.i64;
+        br v11 block1 block2;
+
+    block2:
+        return v3;
+}
+
+func private %escaping_return(v0.[i32; 4], v1.i32) -> objref<[i32; 4]> {
+    block0:
+        v2.objref<[i32; 4]> = obj.alloc [i32; 4];
+        obj.store v2 v0;
+        jump block1;
+
+    block1:
+        v3.i64 = phi (0.i64 block0) (v5 block1);
+        v4.objref<i32> = obj.index v2 v3;
+        obj.store v4 v1;
+        v5.i64 = add v3 1.i64;
+        v6.i1 = lt v5 4.i64;
+        br v6 block1 block2;
+
+    block2:
+        return v2;
+}
+
+func private %non_fresh_param(v0.objref<[i32; 4]>, v1.[i32; 4], v2.i32) -> i32 {
+    block0:
+        obj.store v0 v1;
+        jump block1;
+
+    block1:
+        v3.i64 = phi (0.i64 block0) (v5 block1);
+        v4.objref<i32> = obj.index v0 v3;
+        obj.store v4 v2;
+        v5.i64 = add v3 1.i64;
+        v6.i1 = lt v5 4.i64;
+        br v6 block1 block2;
+
+    block2:
+        v7.objref<i32> = obj.index v0 2.i64;
+        v8.i32 = obj.load v7;
+        return v8;
+}
+
+func public %conditional_store(v0.[i32; 4], v1.i32, v2.i1) -> i32 {
+    block0:
+        v3.objref<[i32; 4]> = obj.alloc [i32; 4];
+        obj.store v3 v0;
+        jump block1;
+
+    block1:
+        v4.i64 = phi (0.i64 block0) (v6 block3);
+        br v2 block2 block3;
+
+    block2:
+        v5.objref<i32> = obj.index v3 v4;
+        obj.store v5 v1;
+        jump block3;
+
+    block3:
+        v6.i64 = add v4 1.i64;
+        v7.i1 = lt v6 4.i64;
+        br v7 block1 block4;
+
+    block4:
+        v8.objref<i32> = obj.index v3 1.i64;
+        v9.i32 = obj.load v8;
+        return v9;
+}
+
+func public %early_exit_loop(v0.[i32; 4], v1.i32, v2.i1) -> i32 {
+    block0:
+        v3.objref<[i32; 4]> = obj.alloc [i32; 4];
+        obj.store v3 v0;
+        jump block1;
+
+    block1:
+        v4.i64 = phi (0.i64 block0) (v6 block2);
+        br v2 block4 block2;
+
+    block2:
+        v5.objref<i32> = obj.index v3 v4;
+        obj.store v5 v1;
+        v6.i64 = add v4 1.i64;
+        v7.i1 = lt v6 4.i64;
+        br v7 block1 block4;
+
+    block4:
+        v8.objref<i32> = obj.index v3 1.i64;
+        v9.i32 = obj.load v8;
+        return v9;
+}
+
+func public %stride_two(v0.[i32; 4], v1.i32) -> i32 {
+    block0:
+        v2.objref<[i32; 4]> = obj.alloc [i32; 4];
+        obj.store v2 v0;
+        jump block1;
+
+    block1:
+        v3.i64 = phi (0.i64 block0) (v5 block1);
+        v4.objref<i32> = obj.index v2 v3;
+        obj.store v4 v1;
+        v5.i64 = add v3 2.i64;
+        v6.i1 = lt v5 4.i64;
+        br v6 block1 block2;
+
+    block2:
+        v7.objref<i32> = obj.index v2 1.i64;
+        v8.i32 = obj.load v7;
+        return v8;
+}
+
+func public %nonzero_start(v0.[i32; 4], v1.i32) -> i32 {
+    block0:
+        v2.objref<[i32; 4]> = obj.alloc [i32; 4];
+        obj.store v2 v0;
+        jump block1;
+
+    block1:
+        v3.i64 = phi (1.i64 block0) (v5 block1);
+        v4.objref<i32> = obj.index v2 v3;
+        obj.store v4 v1;
+        v5.i64 = add v3 1.i64;
+        v6.i1 = lt v5 4.i64;
+        br v6 block1 block2;
+
+    block2:
+        v7.objref<i32> = obj.index v2 0.i64;
+        v8.i32 = obj.load v7;
+        return v8;
+}
+
+func public %iv_unsigned_overflow(v0.[i32; 256], v1.i32) -> i32 {
+    block0:
+        v2.objref<[i32; 256]> = obj.alloc [i32; 256];
+        obj.store v2 v0;
+        jump block1;
+
+    block1:
+        v3.i8 = phi (0.i8 block0) (v6 block1);
+        v4.i64 = zext v3 i64;
+        v5.objref<i32> = obj.index v2 v4;
+        obj.store v5 v1;
+        v6.i8 = add v3 1.i8;
+        v7.i1 = le v6 255.i8;
+        br v7 block1 block2;
+
+    block2:
+        v8.objref<i32> = obj.index v2 255.i64;
+        v9.i32 = obj.load v8;
+        return v9;
+}
+
+func public %iv_signed_overflow(v0.[i32; 128], v1.i32) -> i32 {
+    block0:
+        v2.objref<[i32; 128]> = obj.alloc [i32; 128];
+        obj.store v2 v0;
+        jump block1;
+
+    block1:
+        v3.i8 = phi (0.i8 block0) (v6 block1);
+        v4.i64 = zext v3 i64;
+        v5.objref<i32> = obj.index v2 v4;
+        obj.store v5 v1;
+        v6.i8 = add v3 1.i8;
+        v7.i1 = slt v6 128.i8;
+        br v7 block1 block2;
+
+    block2:
+        v8.objref<i32> = obj.index v2 127.i64;
+        v9.i32 = obj.load v8;
+        return v9;
+}
+
+func public %observable_call_in_loop(v0.[i32; 4], v1.i32) -> i32 {
+    block0:
+        v2.objref<[i32; 4]> = obj.alloc [i32; 4];
+        obj.store v2 v0;
+        jump block1;
+
+    block1:
+        v3.i64 = phi (0.i64 block0) (v5 block1);
+        v4.objref<i32> = obj.index v2 v3;
+        obj.store v4 v1;
+        call %may_trap;
+        v5.i64 = add v3 1.i64;
+        v6.i1 = lt v5 4.i64;
+        br v6 block1 block2;
+
+    block2:
+        v7.objref<i32> = obj.index v2 1.i64;
+        v8.i32 = obj.load v7;
+        return v8;
+}
+
+func public %preheader_read(v0.[i32; 4], v1.i32, v2.i32) -> i32 {
+    block0:
+        v3.objref<[i32; 4]> = obj.alloc [i32; 4];
+        obj.store v3 v0;
+        v4.i32 = and v2 3.i32;
+        v5.i64 = zext v4 i64;
+        v6.objref<i32> = obj.index v3 v5;
+        v7.i32 = obj.load v6;
+        jump block1;
+
+    block1:
+        v8.i64 = phi (0.i64 block0) (v10 block1);
+        v9.objref<i32> = obj.index v3 v8;
+        obj.store v9 v1;
+        v10.i64 = add v8 1.i64;
+        v11.i1 = lt v10 4.i64;
+        br v11 block1 block2;
+
+    block2:
+        v12.objref<i32> = obj.index v3 1.i64;
+        v13.i32 = obj.load v12;
+        v14.i32 = add v7 v13;
+        return v14;
+}
+
+func public %alternate_preheader_branch(v0.[i32; 4], v1.i32, v2.i1, v3.i32) -> i32 {
+    block0:
+        v4.objref<[i32; 4]> = obj.alloc [i32; 4];
+        obj.store v4 v0;
+        br v2 block1 block3;
+
+    block1:
+        v5.i64 = phi (0.i64 block0) (v7 block1);
+        v6.objref<i32> = obj.index v4 v5;
+        obj.store v6 v1;
+        v7.i64 = add v5 1.i64;
+        v8.i1 = lt v7 4.i64;
+        br v8 block1 block2;
+
+    block2:
+        v9.objref<i32> = obj.index v4 1.i64;
+        v10.i32 = obj.load v9;
+        return v10;
+
+    block3:
+        v11.i32 = and v3 3.i32;
+        v12.i64 = zext v11 i64;
+        v13.objref<i32> = obj.index v4 v12;
+        v14.i32 = obj.load v13;
+        return v14;
+}
+
+func public %subfield_only_loop_store(v0.[@pair; 4], v1.i32) -> i32 {
+    block0:
+        v2.objref<[@pair; 4]> = obj.alloc [@pair; 4];
+        obj.store v2 v0;
+        jump block1;
+
+    block1:
+        v3.i64 = phi (0.i64 block0) (v6 block1);
+        v4.objref<@pair> = obj.index v2 v3;
+        v5.objref<i32> = obj.proj v4 0.i8;
+        obj.store v5 v1;
+        v6.i64 = add v3 1.i64;
+        v7.i1 = lt v6 4.i64;
+        br v7 block1 block2;
+
+    block2:
+        v8.objref<@pair> = obj.index v2 2.i64;
+        v9.objref<i32> = obj.proj v8 1.i8;
+        v10.i32 = obj.load v9;
+        return v10;
+}
+
+func public %alloc_in_outer_loop(v0.[i32; 4], v1.i32) -> i32 {
+    block0:
+        jump block1;
+
+    block1:
+        v2.i32 = phi (0.i32 block0) (v10 block3);
+        v3.objref<[i32; 4]> = obj.alloc [i32; 4];
+        obj.store v3 v0;
+        jump block2;
+
+    block2:
+        v4.i64 = phi (0.i64 block1) (v6 block2);
+        v5.objref<i32> = obj.index v3 v4;
+        obj.store v5 v1;
+        v6.i64 = add v4 1.i64;
+        v7.i1 = lt v6 4.i64;
+        br v7 block2 block3;
+
+    block3:
+        v8.objref<i32> = obj.index v3 1.i64;
+        v9.i32 = obj.load v8;
+        v10.i32 = add v2 v9;
+        v11.i1 = lt v10 10.i32;
+        br v11 block1 block4;
+
+    block4:
+        return v10;
+}
+
+func public %pretest_store_in_header(v0.[i32; 4], v1.i32) -> i32 {
+    block0:
+        v2.objref<[i32; 4]> = obj.alloc [i32; 4];
+        obj.store v2 v0;
+        jump block1;
+
+    block1:
+        v3.i64 = phi (0.i64 block0) (v6 block2);
+        v4.objref<i32> = obj.index v2 v3;
+        obj.store v4 v1;
+        v5.i1 = lt v3 3.i64;
+        br v5 block2 block3;
+
+    block2:
+        v6.i64 = add v3 1.i64;
+        jump block1;
+
+    block3:
+        v7.objref<i32> = obj.index v2 2.i64;
+        v8.i32 = obj.load v7;
+        return v8;
+}
