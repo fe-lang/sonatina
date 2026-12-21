@@ -10,6 +10,35 @@ use sonatina_parser::parse_module;
 use super::evm_geas::check_artifacts;
 
 #[test]
+fn geas_frame_targets_use_pinned_forks() {
+    for (target, expected) in [
+        ("amsterdam", "#pragma target \"amsterdam\"\n"),
+        (
+            "bogota",
+            ";; target evm-ethereum-bogota (geas has no definition for it; assembled as osaka, newer instructions as #bytes)\n#pragma target \"osaka\"\n",
+        ),
+    ] {
+        let source = format!(
+            "target = \"evm-ethereum-{target}\"\nfunc public %entry() {{\nblock0:\nevm_stop;\n}}\nobject @Contract {{\nsection runtime {{\nentry %entry;\n}}\n}}\n",
+        );
+        let module = parse_module(&source).unwrap().module;
+        let artifacts = EvmCompile::new(module).with_geas(true).compile().unwrap();
+        let listing = artifacts[0]
+            .sections
+            .values()
+            .next()
+            .unwrap()
+            .geas
+            .as_ref()
+            .unwrap()
+            .display_with_header(None)
+            .to_string();
+        assert!(listing.starts_with(expected), "{listing}");
+        check_artifacts(target, &artifacts);
+    }
+}
+
+#[test]
 fn geas_preserves_explicit_push_widths_and_repeated_embeds() {
     let module = parse_module(
         r#"

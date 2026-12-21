@@ -5,7 +5,7 @@ use sonatina_ir::{
     isa::{Isa, evm::Evm},
     module::ModuleCtx,
 };
-use sonatina_triple::{EvmVersion, OperatingSystem};
+use sonatina_triple::{OperatingSystem, TargetTriple};
 use tracing::debug_span;
 
 use crate::{
@@ -17,7 +17,7 @@ use crate::{
 };
 
 use super::{
-    EvmCostPolicy, RunsTarget, compress_rel8_jump_tables,
+    EvmCostPolicy, MIN_EVM_FORK, RunsTarget, compress_rel8_jump_tables,
     emit::{
         EvmMachineFunctionLowering, prune_redundant_opcode_sequences_post_jump_tables, push_op,
     },
@@ -27,6 +27,7 @@ use super::{
     memory_plan::{ArenaCostModel, ObjLoc, StableMode, WORD_BYTES},
     opcode::OpCode,
     prepare::{self, EvmPreparedSection},
+    verify::instruction_fork_errors,
 };
 use cranelift_entity::SecondaryMap;
 
@@ -85,15 +86,23 @@ pub struct EvmBackend {
     pub(crate) record_lowering: bool,
 }
 
+pub(crate) enum PrepareSectionError {
+    UnsupportedTarget {
+        target: TargetTriple,
+        messages: Vec<String>,
+    },
+    Lowering(String),
+}
+
 impl EvmBackend {
     pub fn new(isa: Evm) -> Self {
         let triple = isa.triple();
         assert!(
             matches!(
                 triple.operating_system,
-                OperatingSystem::Evm(EvmVersion::Osaka)
+                OperatingSystem::Evm(version) if version >= MIN_EVM_FORK
             ),
-            "EvmBackend requires evm-ethereum-osaka (got {triple})"
+            "EvmBackend requires evm-ethereum-{MIN_EVM_FORK} or later (got {triple})"
         );
         Self {
             isa,
@@ -502,15 +511,54 @@ impl EvmBackend {
         out
     }
 
+    /// Prepare a section whose module target matches this backend's target.
     pub fn prepare_section(&self, work: SectionWorkModule) -> Result<EvmPreparedSection, String> {
-        prepare::prepare_section(self, work)
+        self.prepare_section_for_codegen(work)
+            .map_err(|error| match error {
+                PrepareSectionError::UnsupportedTarget { messages, .. } => messages.join("\n"),
+                PrepareSectionError::Lowering(message) => message,
+            })
     }
 
+    pub(crate) fn prepare_section_for_codegen(
+        &self,
+        work: SectionWorkModule,
+    ) -> Result<EvmPreparedSection, PrepareSectionError> {
+        let target = self.isa.triple();
+        let module = work.module();
+        self.check_target(module.ctx.triple).map_err(|message| {
+            PrepareSectionError::UnsupportedTarget {
+                target,
+                messages: vec![message],
+            }
+        })?;
+        let errors = instruction_fork_errors(module, &work.membership().funcs, target);
+        if !errors.is_empty() {
+            return Err(PrepareSectionError::UnsupportedTarget {
+                target,
+                messages: errors,
+            });
+        }
+        prepare::prepare_section(self, work).map_err(PrepareSectionError::Lowering)
+    }
+
+    fn check_target(&self, module_target: TargetTriple) -> Result<(), String> {
+        let target = self.isa.triple();
+        if target != module_target {
+            return Err(format!(
+                "EVM backend targets {target}, but the module targets {module_target}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Lower a function in a section prepared for this backend's target.
     pub fn lower_function(
         &self,
         prepared: &EvmPreparedSection,
         func: super::FuncRef,
     ) -> Result<LoweredFunction<OpCode>, String> {
+        self.check_target(prepared.module().ctx.triple)?;
         let _span = debug_span!(
             "sonatina.codegen.evm.lower_function",
             func_ref = func.as_u32()
@@ -528,11 +576,13 @@ impl EvmBackend {
         .lower_prepared_machine_function(prepared.module(), func)
     }
 
+    /// Apply late cleanup to a section prepared for this backend's target.
     pub fn post_lower_section(
         &self,
         prepared: &EvmPreparedSection,
         lowered: &mut Vec<(super::FuncRef, LoweredFunction<OpCode>)>,
     ) -> Result<Vec<SectionCodeUnit<OpCode>>, String> {
+        self.check_target(prepared.module().ctx.triple)?;
         if self.late_cleanup_profile == LateCleanupProfile::Off {
             return Ok(Vec::new());
         }

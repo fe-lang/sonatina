@@ -305,6 +305,26 @@ pub(crate) fn opcode_stack_summary(op: OpCode) -> StackSummary {
             min_before: 1,
             delta: -1,
         },
+        OpCode::TXPARAM => StackSummary {
+            min_before: 1,
+            delta: 0,
+        },
+        OpCode::FRAMEDATALOAD | OpCode::FRAMEPARAM => StackSummary {
+            min_before: 2,
+            delta: -1,
+        },
+        OpCode::HASCLAIM => StackSummary {
+            min_before: 3,
+            delta: -2,
+        },
+        OpCode::APPROVE => StackSummary {
+            min_before: 3,
+            delta: -3,
+        },
+        OpCode::FRAMEDATACOPY => StackSummary {
+            min_before: 4,
+            delta: -4,
+        },
         OpCode::PUSH0
         | OpCode::PUSH1
         | OpCode::PUSH2
@@ -396,6 +416,7 @@ pub(crate) fn is_non_fallthrough_terminal(op: OpCode) -> bool {
             | OpCode::STOP
             | OpCode::INVALID
             | OpCode::SELFDESTRUCT
+            | OpCode::APPROVE
     )
 }
 
@@ -2035,5 +2056,87 @@ mod tests {
             Some(RunsTarget::Finite(0)),
         ));
         assert_eq!(order_size.len(), 4);
+    }
+
+    #[test]
+    fn late_block_merge_treats_approve_as_non_fallthrough_non_trap_terminal() {
+        // 1. Fallthrough suffix merge must not treat APPROVE as falling through to `merge`.
+        let mut vcode = VCode::<OpCode>::default();
+        let a = BlockId(0);
+        let b = BlockId(1);
+        let merge = BlockId(2);
+
+        vcode.add_inst_to_block(OpCode::SWAP1, None, a);
+        push_imm(&mut vcode, a, &[3]);
+        vcode.add_inst_to_block(OpCode::PUSH0, None, a);
+        vcode.add_inst_to_block(OpCode::PUSH0, None, a);
+        vcode.add_inst_to_block(OpCode::APPROVE, None, a);
+        push_block(&mut vcode, a, merge);
+        vcode.add_inst_to_block(OpCode::JUMP, None, a);
+
+        push_imm(&mut vcode, b, &[3]);
+        vcode.add_inst_to_block(OpCode::PUSH0, None, b);
+        vcode.add_inst_to_block(OpCode::PUSH0, None, b);
+        vcode.add_inst_to_block(OpCode::APPROVE, None, b);
+        vcode.add_inst_to_block(OpCode::STOP, None, merge);
+
+        let before = block_order_snapshot(&vcode, &[a, b, merge]);
+        let mut block_order = vec![a, b, merge];
+        assert!(
+            !run_late_block_merge(&mut vcode, &mut block_order, a, LateCleanupProfile::Speed),
+            "APPROVE does not fall through to the following block"
+        );
+        assert_eq!(before, block_order_snapshot(&vcode, &block_order));
+
+        // 2. Common tail merge skips APPROVE tails under MaxRuntime (non-trap),
+        //    and outlines a stack-closed APPROVE tail under min-size mode.
+        let build_approve_pair = || {
+            let mut vcode = VCode::<OpCode>::default();
+            let entry = BlockId(0);
+            let b1 = BlockId(1);
+            let b2 = BlockId(2);
+            push_block(&mut vcode, entry, b1);
+            vcode.add_inst_to_block(OpCode::JUMPI, None, entry);
+            push_block(&mut vcode, entry, b2);
+            vcode.add_inst_to_block(OpCode::JUMP, None, entry);
+
+            for (block, prefix) in [(b1, 0xaa), (b2, 0xbb)] {
+                push_imm(&mut vcode, block, &[prefix]);
+                vcode.add_inst_to_block(OpCode::POP, None, block);
+                for byte in [0x11, 0x22, 0x33, 0x44, 0x55, 0x66] {
+                    push_imm(&mut vcode, block, &[byte]);
+                    vcode.add_inst_to_block(OpCode::POP, None, block);
+                }
+                push_imm(&mut vcode, block, &[3]);
+                vcode.add_inst_to_block(OpCode::PUSH0, None, block);
+                vcode.add_inst_to_block(OpCode::PUSH0, None, block);
+                vcode.add_inst_to_block(OpCode::APPROVE, None, block);
+            }
+            (vcode, vec![entry, b1, b2], entry)
+        };
+
+        let (mut vcode_max, mut order_max, entry) = build_approve_pair();
+        assert!(!run_late_block_merge_for_runs(
+            &mut vcode_max,
+            &mut order_max,
+            entry,
+            LateCleanupProfile::Speed,
+            Some(RunsTarget::MaxRuntime),
+        ));
+        assert_eq!(order_max.len(), 3);
+
+        let (mut vcode_size, mut order_size, entry) = build_approve_pair();
+        assert!(run_late_block_merge_for_runs(
+            &mut vcode_size,
+            &mut order_size,
+            entry,
+            LateCleanupProfile::Size,
+            Some(RunsTarget::Finite(0)),
+        ));
+        assert_eq!(order_size.len(), 4);
+        assert_eq!(
+            block_ops(&vcode_size, *order_size.last().unwrap()).last(),
+            Some(&(OpCode::APPROVE as u8))
+        );
     }
 }

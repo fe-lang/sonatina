@@ -1,7 +1,6 @@
 use cranelift_entity::SecondaryMap;
 use sonatina_ir::{
-    BlockId, Function, InstDowncast, InstId, Value, ValueId,
-    inst::{control_flow, control_flow::BranchKind, evm},
+    BlockId, ExitKind, Function, InstId, Value, ValueId, inst::control_flow::BranchKind,
 };
 
 use crate::bitset::BitSet;
@@ -32,26 +31,24 @@ pub(super) fn compute_terminal_chain_blocks(
         let Some(term) = ctx.func.layout.last_inst_of(block) else {
             continue;
         };
-        let is = ctx.func.inst_set();
         let inst = ctx.func.dfg.inst(term);
 
-        let is_terminal =
-            <&evm::EvmRevert as InstDowncast>::downcast(is, inst).is_some()
-                || <&evm::EvmReturn as InstDowncast>::downcast(is, inst).is_some()
-                || <&evm::EvmStop as InstDowncast>::downcast(is, inst).is_some()
-                || <&evm::EvmInvalid as InstDowncast>::downcast(is, inst).is_some()
-                || <&evm::EvmSelfDestruct as InstDowncast>::downcast(is, inst).is_some()
-                || <&control_flow::Unreachable as InstDowncast>::downcast(is, inst)
-                    .is_some_and(|_| unreachable_stays_terminating(ctx.func, block, term))
-                || ctx.func.dfg.branch_info(term).is_some_and(|branch| {
-                    match branch.branch_kind() {
+        let is_terminal = match inst.exit_kind() {
+            ExitKind::Commit | ExitKind::Abort => true,
+            ExitKind::Unreachable => unreachable_stays_terminating(ctx.func, block, term),
+            ExitKind::None | ExitKind::Return => {
+                ctx.func
+                    .dfg
+                    .branch_info(term)
+                    .is_some_and(|branch| match branch.branch_kind() {
                         BranchKind::Jump(_) | BranchKind::Br(_) | BranchKind::BrTable(_) => branch
                             .dests()
                             .iter()
                             .copied()
                             .all(|dest| terminal_chain_blocks.contains(dest)),
-                    }
-                });
+                    })
+            }
+        };
         if is_terminal {
             terminal_chain_blocks.insert(block);
         }

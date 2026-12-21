@@ -9,15 +9,16 @@ use crate::{
         control_flow,
         data::{self, Memcopy, Memzero},
         evm::{
-            EvmAddress, EvmBalance, EvmBaseFee, EvmBlobBaseFee, EvmBlobHash, EvmBlockHash, EvmCall,
-            EvmCallCode, EvmCallValue, EvmCalldataCopy, EvmCalldataLoad, EvmCalldataSize,
-            EvmCaller, EvmChainId, EvmCodeCopy, EvmCodeLoad, EvmCodeSize, EvmCoinBase, EvmCreate,
-            EvmCreate2, EvmDelegateCall, EvmExtCodeCopy, EvmExtCodeHash, EvmExtCodeSize, EvmGas,
-            EvmGasLimit, EvmGasPrice, EvmInvalid, EvmKeccak256, EvmLog0, EvmLog1, EvmLog2, EvmLog3,
+            EvmAddress, EvmApprove, EvmBalance, EvmBaseFee, EvmBlobBaseFee, EvmBlobHash,
+            EvmBlockHash, EvmCall, EvmCallCode, EvmCallValue, EvmCalldataCopy, EvmCalldataLoad,
+            EvmCalldataSize, EvmCaller, EvmChainId, EvmCodeCopy, EvmCodeLoad, EvmCodeSize,
+            EvmCoinBase, EvmCreate, EvmCreate2, EvmDelegateCall, EvmExtCodeCopy, EvmExtCodeHash,
+            EvmExtCodeSize, EvmFrameDataCopy, EvmFrameDataLoad, EvmFrameParam, EvmGas, EvmGasLimit,
+            EvmGasPrice, EvmHasClaim, EvmInvalid, EvmKeccak256, EvmLog0, EvmLog1, EvmLog2, EvmLog3,
             EvmLog4, EvmMalloc, EvmMcopy, EvmMload, EvmMloadBytes, EvmMsize, EvmMstore, EvmMstore8,
             EvmNumber, EvmOrigin, EvmPrevRandao, EvmReturn, EvmReturnCode, EvmReturnDataCopy,
             EvmReturnDataSize, EvmRevert, EvmRevertWord, EvmSelfBalance, EvmSelfDestruct, EvmSload,
-            EvmSstore, EvmStaticCall, EvmStop, EvmTimestamp, EvmTload, EvmTstore,
+            EvmSstore, EvmStaticCall, EvmStop, EvmTimestamp, EvmTload, EvmTstore, EvmTxParam,
         },
     },
     isa::evm::space::{CALLDATA, CODE, MEMORY, RETURNDATA, STORAGE, TRANSIENT},
@@ -372,6 +373,21 @@ pub trait EffectSink {
     fn add_other(&mut self, other: OtherEffects);
 }
 
+/// How a terminator exits the current function or execution context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitKind {
+    /// Not a function or program exit (ordinary instruction or intra-function branch).
+    None,
+    /// Returns control to the caller, committing visible writes.
+    Return,
+    /// Terminates execution cleanly and commits visible writes.
+    Commit,
+    /// Aborts or reverts execution without committing visible writes.
+    Abort,
+    /// Statically unreachable terminator.
+    Unreachable,
+}
+
 /// The effects of one instruction kind, a supertrait of [`Inst`] so that
 /// classifying an instruction is one call on its kind. `#[derive(Inst)]`
 /// implements it, recording nothing, for every kind that declares no side
@@ -379,6 +395,10 @@ pub trait EffectSink {
 ///
 /// [`Inst`]: crate::Inst
 pub trait RecordEffects {
+    fn exit_kind(&self) -> ExitKind {
+        ExitKind::None
+    }
+
     fn record_effects(&self, dfg: &DataFlowGraph, inst_id: InstId, sink: &mut dyn EffectSink);
 }
 
@@ -560,10 +580,29 @@ impl EffectSink for InstEffectSummary {
 /// Implements [`RecordEffects`] for each listed kind with the body after it,
 /// whose parameters bind the instruction, its DFG, its id and the sink.
 macro_rules! record_effects {
-    ($(
-        $($ty:ty),+ => |$inst:pat_param, $dfg:pat_param, $id:pat_param, $sink:pat_param| $body:expr;
-    )+) => {
-        $($(
+    () => {};
+    ([exit: $exit:expr] $($ty:ty),+ => |$inst:pat_param, $dfg:pat_param, $id:pat_param, $sink:pat_param| $body:expr; $($rest:tt)*) => {
+        $(
+            impl RecordEffects for $ty {
+                fn exit_kind(&self) -> ExitKind {
+                    $exit
+                }
+
+                fn record_effects(
+                    &self,
+                    dfg: &DataFlowGraph,
+                    inst_id: InstId,
+                    sink: &mut dyn EffectSink,
+                ) {
+                    let ($inst, $dfg, $id, $sink) = (self, dfg, inst_id, sink);
+                    $body
+                }
+            }
+        )+
+        record_effects!($($rest)*);
+    };
+    ($($ty:ty),+ => |$inst:pat_param, $dfg:pat_param, $id:pat_param, $sink:pat_param| $body:expr; $($rest:tt)*) => {
+        $(
             impl RecordEffects for $ty {
                 fn record_effects(
                     &self,
@@ -575,7 +614,8 @@ macro_rules! record_effects {
                     $body
                 }
             }
-        )+)+
+        )+
+        record_effects!($($rest)*);
     };
 }
 
@@ -622,8 +662,10 @@ record_effects! {
         let summary = dfg.ctx.func_effects(*call.callee());
         record_func_summary(sink, &summary, dfg.ctx.address_spaces());
     };
-    control_flow::Return, control_flow::Unreachable, EvmStop, EvmInvalid,
-    EvmRevertWord => |_, _, _, sink| sink.add_other(OtherEffects::CONTROL);
+    [exit: ExitKind::Return] control_flow::Return => |_, _, _, sink| sink.add_other(OtherEffects::CONTROL);
+    [exit: ExitKind::Unreachable] control_flow::Unreachable => |_, _, _, sink| sink.add_other(OtherEffects::CONTROL);
+    [exit: ExitKind::Commit] EvmStop => |_, _, _, sink| sink.add_other(OtherEffects::CONTROL);
+    [exit: ExitKind::Abort] EvmInvalid, EvmRevertWord => |_, _, _, sink| sink.add_other(OtherEffects::CONTROL);
     EvmMload => |load, _, _, sink| {
         sink.read_exact(MEMORY, *load.addr(), EVM_WORD_BYTES, Type::I256);
     };
@@ -673,6 +715,13 @@ record_effects! {
         sink.write_range(MEMORY, *copy.dst_addr(), *copy.len());
         sink.add_other(OtherEffects::OBSERVE);
     };
+    // Frame data is transaction context that no instruction writes and that is
+    // not calldata, so it has no address space. The frame lookup can halt,
+    // even for a zero-length copy.
+    EvmFrameDataCopy => |copy, _, _, sink| {
+        sink.write_range(MEMORY, *copy.dst_addr(), *copy.len());
+        sink.add_other(OtherEffects::OBSERVE | OtherEffects::CONTROL);
+    };
     // EIP-5656: a zero-length copy does not access or expand memory,
     // regardless of either address. Positive-length self-copies still can.
     EvmMcopy => |mcopy, dfg, _, sink| {
@@ -685,11 +734,21 @@ record_effects! {
         sink.read_range(MEMORY, *log.addr(), *log.len());
         sink.add_other(OtherEffects::MUTATE);
     };
-    EvmReturn, EvmRevert => |ret, _, _, sink| {
+    [exit: ExitKind::Commit] EvmReturn => |ret, _, _, sink| {
         sink.read_range(MEMORY, *ret.addr(), *ret.len());
         sink.add_other(OtherEffects::CONTROL);
     };
-    EvmReturnCode => |ret, _, _, sink| {
+    [exit: ExitKind::Abort] EvmRevert => |revert, _, _, sink| {
+        sink.read_range(MEMORY, *revert.addr(), *revert.len());
+        sink.add_other(OtherEffects::CONTROL);
+    };
+    // Returns memory like `evm_return`, and also commits the approval to
+    // transaction state like `evm_self_destruct` mutates account state.
+    [exit: ExitKind::Commit] EvmApprove => |approve, _, _, sink| {
+        sink.read_range(MEMORY, *approve.addr(), *approve.len());
+        sink.add_other(OtherEffects::CONTROL | OtherEffects::MUTATE);
+    };
+    [exit: ExitKind::Commit] EvmReturnCode => |ret, _, _, sink| {
         sink.read_range(CODE, *ret.code_offset(), *ret.len());
         sink.add_other(OtherEffects::CONTROL);
     };
@@ -726,7 +785,7 @@ record_effects! {
         sink.write_exact_imm(MEMORY, addr, EVM_WORD_BYTES, Type::I256);
         sink.add_other(OtherEffects::ALLOC);
     };
-    EvmSelfDestruct => |_, _, _, sink| sink.add_other(OtherEffects::MUTATE | OtherEffects::CONTROL);
+    [exit: ExitKind::Commit] EvmSelfDestruct => |_, _, _, sink| sink.add_other(OtherEffects::MUTATE | OtherEffects::CONTROL);
     EvmMsize => |_, _, _, sink| {
         sink.read_whole(MEMORY);
         sink.add_other(OtherEffects::OBSERVE);
@@ -735,6 +794,18 @@ record_effects! {
     EvmGasPrice, EvmExtCodeSize, EvmReturnDataSize, EvmExtCodeHash, EvmBlockHash, EvmCoinBase,
     EvmTimestamp, EvmNumber, EvmPrevRandao, EvmGasLimit, EvmChainId, EvmSelfBalance, EvmBaseFee,
     EvmBlobHash, EvmBlobBaseFee, EvmGas => |_, _, _, sink| sink.add_other(OtherEffects::OBSERVE);
+    // Frame transaction context reads can halt in an invalid context or
+    // with invalid selectors or frame indices.
+    EvmFrameDataLoad, EvmHasClaim => |_, _, _, sink| {
+        sink.add_other(OtherEffects::OBSERVE | OtherEffects::CONTROL);
+    };
+    EvmTxParam, EvmFrameParam => |param, dfg, _, sink| {
+        // Selector 0x0b observes state gas, which SSTORE can charge or refill.
+        if dfg.value_imm(*param.param()).is_none_or(|imm| imm.as_i256() == I256::from(0x0b)) {
+            sink.read_whole(STORAGE);
+        }
+        sink.add_other(OtherEffects::OBSERVE | OtherEffects::CONTROL);
+    };
 }
 
 fn record_external_call_effects(
@@ -802,12 +873,16 @@ mod tests {
 
     use super::*;
     use crate::{
-        InstDowncast,
-        builder::test_util::*,
+        Function, InstDowncast,
+        builder::{FunctionBuilder, test_util::*},
+        func_cursor::InstInserter,
         inst::{
             control_flow::Return,
             data::{Alloca, BlackBox, MemAllocDynamic, ObjAlloc, ObjLoad, ObjStore},
-            evm::{EvmMalloc, EvmMload, EvmMstore, EvmSelfDestruct},
+            evm::{
+                EvmApprove, EvmFrameDataCopy, EvmMalloc, EvmMload, EvmMstore, EvmSelfDestruct,
+                inst_set::EvmInstSet,
+            },
         },
         isa::{Isa, evm::Evm},
     };
@@ -1261,5 +1336,151 @@ mod tests {
         assert!(summary.may_mutate_state());
         assert!(summary.may_transfer_control());
         assert!(summary.may_write_memory() || summary.may_mutate_state());
+    }
+
+    fn build_i256_evm_func(
+        insert_body: impl FnOnce(&mut FunctionBuilder<InstInserter>, &EvmInstSet, ValueId),
+    ) -> Function {
+        let mb = test_module_builder();
+        let (evm, mut builder) = test_func_builder(&mb, &[Type::I256], Type::I256);
+        let block = builder.append_block();
+        builder.switch_to_block(block);
+        let arg = builder.func.arg_values[0];
+        insert_body(&mut builder, evm.inst_set(), arg);
+        builder.seal_all();
+        builder.func
+    }
+
+    #[test]
+    fn approve_returns_memory_like_return_and_also_mutates_state() {
+        let return_func = build_i256_evm_func(|builder, is, arg| {
+            builder.insert_inst_no_result_with(|| EvmReturn::new(is, arg, arg));
+        });
+        let approve_func = build_i256_evm_func(|builder, is, arg| {
+            builder.insert_inst_no_result_with(|| EvmApprove::new(is, arg, arg, arg));
+        });
+        let returned = effects_for_inst::<EvmReturn>(&return_func);
+        let approved = effects_for_inst::<EvmApprove>(&approve_func);
+
+        assert_eq!(approved.accesses, returned.accesses);
+        assert_eq!(returned.other, OtherEffects::CONTROL);
+        assert_eq!(approved.other, OtherEffects::CONTROL | OtherEffects::MUTATE);
+        assert!(has_access(&approved, MEMORY, AccessKind::Read));
+    }
+
+    #[test]
+    fn frame_data_and_claim_reads_can_halt_without_touching_memory() {
+        let func = build_i256_evm_func(|builder, is, arg| {
+            builder.insert_inst_with(|| EvmFrameDataLoad::new(is, arg, arg), Type::I256);
+            builder.insert_inst_with(|| EvmHasClaim::new(is, arg, arg, arg), Type::I256);
+            builder.insert_inst_no_result_with(|| Return::new_single(is, arg));
+        });
+
+        for effects in [
+            effects_for_inst::<EvmFrameDataLoad>(&func),
+            effects_for_inst::<EvmHasClaim>(&func),
+        ] {
+            assert_eq!(effects.other, OtherEffects::OBSERVE | OtherEffects::CONTROL);
+            assert!(effects.accesses.is_empty());
+        }
+    }
+
+    #[test]
+    fn transaction_and_frame_parameters_can_halt_and_may_observe_state_gas() {
+        for (selector, reads_storage) in [(Some(11), true), (None, true), (Some(8), false)] {
+            let func = build_i256_evm_func(|builder, is, arg| {
+                let selector = selector.map_or(arg, |n| {
+                    builder.make_imm_value(Immediate::from_i256(I256::from(n), Type::I256))
+                });
+                builder.insert_inst_with(|| EvmTxParam::new(is, selector), Type::I256);
+                builder.insert_inst_with(|| EvmFrameParam::new(is, arg, selector), Type::I256);
+                builder.insert_inst_no_result_with(|| Return::new_single(is, arg));
+            });
+
+            for effects in [
+                effects_for_inst::<EvmTxParam>(&func),
+                effects_for_inst::<EvmFrameParam>(&func),
+            ] {
+                assert_eq!(effects.other, OtherEffects::OBSERVE | OtherEffects::CONTROL);
+                if reads_storage {
+                    let [access] = effects.accesses.as_slice() else {
+                        panic!("one storage read expected, got {:?}", effects.accesses);
+                    };
+                    assert_eq!(access.loc, AccessLoc::WholeSpace);
+                    assert_eq!(access.space, STORAGE);
+                    assert_eq!(access.kind, AccessKind::Read);
+                } else {
+                    assert!(effects.accesses.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn frame_data_copy_writes_memory_and_reads_no_calldata() {
+        let func = build_i256_evm_func(|builder, is, arg| {
+            builder.insert_inst_no_result_with(|| EvmFrameDataCopy::new(is, arg, arg, arg, arg));
+            builder.insert_inst_no_result_with(|| Return::new_single(is, arg));
+        });
+        let effects = effects_for_inst::<EvmFrameDataCopy>(&func);
+
+        assert_eq!(effects.accesses.len(), 1);
+        assert!(has_access(&effects, MEMORY, AccessKind::Write));
+        assert!(!has_access(&effects, CALLDATA, AccessKind::Read));
+        assert_eq!(effects.other, OtherEffects::OBSERVE | OtherEffects::CONTROL);
+    }
+
+    #[test]
+    fn exit_kind_classifies_terminators_and_ordinary_instructions() {
+        use crate::{
+            Inst, InstSetBase,
+            inst::{
+                control_flow::Unreachable,
+                evm::{EvmReturn, EvmRevert, EvmTxParam},
+            },
+        };
+
+        let func = build_i256_evm_func(|builder, is, arg| {
+            builder.insert_inst_with(|| EvmTxParam::new(is, arg), Type::I256);
+            builder.insert_inst_no_result_with(|| Return::new_single(is, arg));
+            builder.insert_inst_no_result_with(|| EvmReturn::new(is, arg, arg));
+            builder.insert_inst_no_result_with(|| EvmApprove::new(is, arg, arg, arg));
+            builder.insert_inst_no_result_with(|| EvmRevert::new(is, arg, arg));
+            builder.insert_inst_no_result_with(|| Unreachable::new(is));
+        });
+
+        let is = func.inst_set();
+        let kind_of = |predicate: fn(&dyn InstSetBase, &dyn Inst) -> bool| -> ExitKind {
+            func.layout
+                .iter_all_insts()
+                .map(|id| func.dfg.inst(id))
+                .find(|inst| predicate(is, *inst))
+                .expect("instruction must exist")
+                .exit_kind()
+        };
+        assert_eq!(
+            kind_of(|is, inst| <&EvmTxParam as InstDowncast>::downcast(is, inst).is_some()),
+            ExitKind::None
+        );
+        assert_eq!(
+            kind_of(|is, inst| <&Return as InstDowncast>::downcast(is, inst).is_some()),
+            ExitKind::Return
+        );
+        assert_eq!(
+            kind_of(|is, inst| <&EvmReturn as InstDowncast>::downcast(is, inst).is_some()),
+            ExitKind::Commit
+        );
+        assert_eq!(
+            kind_of(|is, inst| <&EvmApprove as InstDowncast>::downcast(is, inst).is_some()),
+            ExitKind::Commit
+        );
+        assert_eq!(
+            kind_of(|is, inst| <&EvmRevert as InstDowncast>::downcast(is, inst).is_some()),
+            ExitKind::Abort
+        );
+        assert_eq!(
+            kind_of(|is, inst| <&Unreachable as InstDowncast>::downcast(is, inst).is_some()),
+            ExitKind::Unreachable
+        );
     }
 }
