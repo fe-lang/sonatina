@@ -5,10 +5,17 @@ use std::{
     num::NonZeroU32,
 };
 
-use naga::{Module, ResourceBinding, StorageAccess, back::spv, valid};
+use naga::{
+    AddressSpace, GlobalVariable, Handle, Module, ResourceBinding, StorageAccess, back::spv, valid,
+};
 use sonatina_ir::{Module as IrModule, Type as IrType, module::FuncRef};
 
 mod lower;
+mod nvptx;
+mod pair_pass;
+
+pub use nvptx::NvptxArtifact;
+pub use pair_pass::{PairPass, PairProgram, compile_pair_pass};
 
 /// Compute dispatch geometry for a shader stage.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -205,17 +212,115 @@ pub struct SpirvArtifact {
     pub reflection: StageReflection,
 }
 
-/// Validated, target-independent shader program ready for WGSL or SPIR-V emission.
+/// Initialization policy for `AddressSpace::WorkGroup` variables in SPIR-V.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkgroupScratchPolicy {
+    /// No workgroup-shared variables are declared.
+    Absent,
+    /// Every workgroup-shared lane is written before any barrier read.
+    WrittenBeforeRead,
+    /// Emit SPIR-V zero-initialization for workgroup memory.
+    ZeroInit,
+}
+
+/// Validated, target-independent shader program ready for WGSL, SPIR-V, or NVPTX emission.
 pub struct CheckedShaderProgram {
     module: Module,
     info: valid::ModuleInfo,
     reflection: StageReflection,
     profile: TargetProfile,
+    workgroup_scratch: WorkgroupScratchPolicy,
 }
 
 impl CheckedShaderProgram {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn from_naga(
+        module: Module,
+        entry_name: String,
+        workgroup_size: [u32; 3],
+        bindings: impl IntoIterator<Item = (StageBinding, Handle<GlobalVariable>)>,
+        fault_status: Option<(u32, u32, FaultStatusMode, Handle<GlobalVariable>)>,
+        profile: TargetProfile,
+        workgroup_scratch: WorkgroupScratchPolicy,
+    ) -> Result<Self, String> {
+        if module.entry_points.len() != 1 {
+            return Err(format!(
+                "expected exactly 1 shader entry point, found {}",
+                module.entry_points.len()
+            ));
+        }
+        let entry = &module.entry_points[0];
+        if entry.name != entry_name {
+            return Err(format!(
+                "entry point name `{}` does not match metadata `{entry_name}`",
+                entry.name
+            ));
+        }
+        if entry.workgroup_size != workgroup_size {
+            return Err(format!(
+                "entry point workgroup size {:?} does not match metadata {workgroup_size:?}",
+                entry.workgroup_size
+            ));
+        }
+        if matches!(workgroup_scratch, WorkgroupScratchPolicy::Absent)
+            && module
+                .global_variables
+                .iter()
+                .any(|(_, var)| var.space == AddressSpace::WorkGroup)
+        {
+            return Err("unexpected workgroup storage in scratch-free shader".into());
+        }
+        let mut validator =
+            valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty());
+        let info = validator
+            .validate(&module)
+            .map_err(|error| format!("invalid generated shader module: {error}"))?;
+
+        let ep_uses = info.get_entry_point(0);
+        let bindings = bindings
+            .into_iter()
+            .map(|(b, var)| BindingReflection {
+                slot: b.slot,
+                group: b.group,
+                binding: b.binding,
+                elem_ty: b.elem_ty,
+                logical: b.logical,
+                wire_access: b.logical.wire_storage_access(),
+                usage: ep_uses[var],
+            })
+            .collect();
+        let fault_status = fault_status.map(|(group, binding, mode, var)| FaultStatusReflection {
+            group,
+            binding,
+            mode,
+            wire_access: StorageAccess::LOAD | StorageAccess::STORE,
+            usage: ep_uses[var],
+        });
+
+        Ok(Self {
+            module,
+            info,
+            reflection: StageReflection {
+                entry_name,
+                workgroup_size,
+                bindings,
+                fault_status,
+            },
+            profile,
+            workgroup_scratch,
+        })
+    }
+
     pub fn reflection(&self) -> &StageReflection {
         &self.reflection
+    }
+
+    pub fn workgroup_scratch(&self) -> WorkgroupScratchPolicy {
+        self.workgroup_scratch
+    }
+
+    pub(super) fn module(&self) -> &Module {
+        &self.module
     }
 
     pub fn wgsl(&self) -> Result<WgslArtifact, String> {
@@ -240,10 +345,16 @@ impl CheckedShaderProgram {
     }
 
     pub fn spirv(&self) -> Result<SpirvArtifact, String> {
+        let zero_init = match self.workgroup_scratch {
+            WorkgroupScratchPolicy::Absent | WorkgroupScratchPolicy::WrittenBeforeRead => {
+                spv::ZeroInitializeWorkgroupMemoryMode::None
+            }
+            WorkgroupScratchPolicy::ZeroInit => spv::ZeroInitializeWorkgroupMemoryMode::Polyfill,
+        };
         let mut options = spv::Options {
             lang_version: self.profile.spv_version,
             fake_missing_bindings: false,
-            zero_initialize_workgroup_memory: spv::ZeroInitializeWorkgroupMemoryMode::None,
+            zero_initialize_workgroup_memory: zero_init,
             ..Default::default()
         };
         for (_, var) in self.module.global_variables.iter() {
@@ -263,10 +374,17 @@ impl CheckedShaderProgram {
         if self.profile.spv_preserve_loop_calls {
             preserve_loop_calls(&mut words)?;
         }
+        if !matches!(self.workgroup_scratch, WorkgroupScratchPolicy::Absent) {
+            words = implicit_exchange_layout(&words)?;
+        }
         Ok(SpirvArtifact {
             words,
             reflection: self.reflection.clone(),
         })
+    }
+
+    pub fn nvptx(&self) -> Result<NvptxArtifact, String> {
+        nvptx::emit_nvptx(self)
     }
 }
 
@@ -282,6 +400,26 @@ pub(super) fn binding_key(group: u32, binding: u32) -> ResourceBinding {
     ResourceBinding { group, binding }
 }
 
+type SpirvInst<'a> = (usize, u32, &'a [u32]);
+
+fn spirv_instructions(words: &[u32]) -> Result<Vec<SpirvInst<'_>>, String> {
+    if words.len() < 5 {
+        return Err("invalid SPIR-V header".into());
+    }
+    let mut insts = Vec::new();
+    let mut start = 5;
+    while start < words.len() {
+        let count = (words[start] >> 16) as usize;
+        if count == 0 || count > words.len() - start {
+            return Err("invalid SPIR-V instruction size".into());
+        }
+        let ins = &words[start..start + count];
+        insts.push((start, ins[0] & 0xffff, ins));
+        start += count;
+    }
+    Ok(insts)
+}
+
 // Opt-in SPIR-V workaround applying `DontInline` single-hop to direct callees invoked inside loops.
 fn preserve_loop_calls(words: &mut [u32]) -> Result<(), String> {
     use spirv::{FunctionControl, Op};
@@ -290,14 +428,8 @@ fn preserve_loop_calls(words: &mut [u32]) -> Result<(), String> {
     let mut looping = BTreeMap::new();
     let mut called = HashSet::new();
     let mut function = None;
-    let mut start = 5;
-    while start < words.len() {
-        let count = (words[start] >> 16) as usize;
-        if count == 0 || count > words.len() - start {
-            return Err("invalid SPIR-V instruction size".into());
-        }
-        let ins = &words[start..start + count];
-        let op = ins[0] & 0xffff;
+    for (start, op, ins) in spirv_instructions(words)? {
+        let count = ins.len();
         if op == Op::Function as u32 {
             if count < 4 {
                 return Err("truncated SPIR-V OpFunction instruction".into());
@@ -322,7 +454,6 @@ fn preserve_loop_calls(words: &mut [u32]) -> Result<(), String> {
             }
             called.insert(ins[3]);
         }
-        start += count;
     }
     for id in called {
         if let Some(&control) = looping.get(&id) {
@@ -331,6 +462,69 @@ fn preserve_loop_calls(words: &mut [u32]) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+// Naga 29 decorates every array with ArrayStride. Under Vulkan 1.1
+// workgroup memory has implicit layout (VUID-StandaloneSpirv-None-10684).
+// This pass handles flat workgroup array globals and fails closed if any
+// workgroup-pointed ArrayStride type ID is also reachable from any
+// non-workgroup pointer (including StorageBuffer/Uniform Block wrappers).
+fn implicit_exchange_layout(words: &[u32]) -> Result<Vec<u32>, String> {
+    use spirv::{Decoration, Op, StorageClass};
+
+    let insts = spirv_instructions(words)?;
+    let mut shared = HashSet::new();
+    let mut non_workgroup_stack = Vec::new();
+    let mut children: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for &(_, op, ins) in &insts {
+        if op == Op::TypePointer as u32 {
+            if ins.len() < 4 {
+                return Err("truncated SPIR-V OpTypePointer instruction".into());
+            }
+            if ins[2] == StorageClass::Workgroup as u32 {
+                shared.insert(ins[3]);
+            } else {
+                non_workgroup_stack.push(ins[3]);
+            }
+        } else if op == Op::TypeStruct as u32 {
+            if ins.len() < 2 {
+                return Err("truncated SPIR-V OpTypeStruct instruction".into());
+            }
+            children.insert(ins[1], ins[2..].to_vec());
+        } else if op == Op::TypeArray as u32 || op == Op::TypeRuntimeArray as u32 {
+            if ins.len() < 3 {
+                return Err("truncated SPIR-V OpTypeArray instruction".into());
+            }
+            children.insert(ins[1], vec![ins[2]]);
+        }
+    }
+    let mut non_workgroup_reachable = HashSet::new();
+    while let Some(ty_id) = non_workgroup_stack.pop() {
+        if non_workgroup_reachable.insert(ty_id)
+            && let Some(sub) = children.get(&ty_id)
+        {
+            non_workgroup_stack.extend(sub.iter().copied());
+        }
+    }
+    let mut out = words[..5].to_vec();
+    for (_, op, ins) in insts {
+        if op == Op::Decorate as u32 {
+            if ins.len() < 3 {
+                return Err("truncated SPIR-V OpDecorate instruction".into());
+            }
+            if ins[2] == Decoration::ArrayStride as u32 && shared.contains(&ins[1]) {
+                if non_workgroup_reachable.contains(&ins[1]) {
+                    return Err(
+                        "SPIR-V workgroup array type is shared with a non-workgroup storage type"
+                            .into(),
+                    );
+                }
+                continue;
+            }
+        }
+        out.extend_from_slice(ins);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -346,7 +540,7 @@ mod tests {
             .unwrap_or_else(|| panic!("missing func %{name}"))
     }
 
-    fn validate_wgsl_roundtrip(wgsl: &str) {
+    pub(super) fn validate_wgsl_roundtrip(wgsl: &str) {
         let module = naga::front::wgsl::parse_str(wgsl)
             .unwrap_or_else(|e| panic!("WGSL reparse failed:\n{wgsl}\nerror: {e:?}"));
         let mut validator =
@@ -356,12 +550,12 @@ mod tests {
             .unwrap_or_else(|e| panic!("WGSL validation failed:\n{wgsl}\nerror: {e}"));
     }
 
-    fn assert_spirv_header(words: &[u32]) {
+    pub(super) fn assert_spirv_header(words: &[u32]) {
         assert!(words.len() >= 5, "SPIR-V output too short");
         assert_eq!(words[0], 0x0723_0203, "bad SPIR-V magic");
     }
 
-    fn assert_err_contains(res: Result<CheckedShaderProgram, String>, needle: &str) {
+    pub(super) fn assert_err_contains<T>(res: Result<T, String>, needle: &str) {
         let err = res
             .err()
             .unwrap_or_else(|| panic!("expected error containing `{needle}`, got Ok"));
@@ -2140,5 +2334,160 @@ func public %entry() {
             };
             assert_err_contains(compile_compute_stage(&parsed.module, &desc), needle);
         }
+    }
+
+    #[test]
+    fn workgroup_scratch_policy_enforces_absent_and_zero_init_contracts() {
+        use spirv::{Decoration, Op, StorageClass};
+
+        const WGSL: &str = r#"
+var<workgroup> scratch: array<u32, 4>;
+@group(0) @binding(0) var<storage, read_write> out: array<u32, 4>;
+
+@compute @workgroup_size(1, 1, 1)
+fn scratch_test() {
+    out[0u] = scratch[0u];
+}
+"#;
+        let parse = || naga::front::wgsl::parse_str(WGSL).unwrap();
+        let out_var_of = |module: &Module| {
+            module
+                .global_variables
+                .iter()
+                .find(|(_, v)| matches!(v.space, AddressSpace::Storage { .. }))
+                .map(|(h, _)| h)
+                .unwrap()
+        };
+        let distinct = || {
+            let mut module = parse();
+            let (scratch_var, orig_ty) = module
+                .global_variables
+                .iter()
+                .find(|(_, v)| v.space == AddressSpace::WorkGroup)
+                .map(|(h, v)| (h, v.ty))
+                .unwrap();
+            let inner = module.types[orig_ty].inner.clone();
+            let scratch_ty = module.types.insert(
+                naga::Type {
+                    name: Some("ScratchArray".into()),
+                    inner,
+                },
+                lower::SPAN,
+            );
+            module.global_variables[scratch_var].ty = scratch_ty;
+            let out_var = out_var_of(&module);
+            (module, out_var)
+        };
+        let binding_for = |out_var| {
+            [(
+                StageBinding::new(0, IrType::I32, LogicalAccess::ReadWrite),
+                out_var,
+            )]
+        };
+
+        let (mut no_ep, out_var) = distinct();
+        no_ep.entry_points.clear();
+        assert_err_contains(
+            CheckedShaderProgram::from_naga(
+                no_ep,
+                "scratch_test".into(),
+                [1, 1, 1],
+                binding_for(out_var),
+                None,
+                TargetProfile::default(),
+                WorkgroupScratchPolicy::ZeroInit,
+            ),
+            "expected exactly 1 shader entry point",
+        );
+
+        let (m_name, out_var) = distinct();
+        assert_err_contains(
+            CheckedShaderProgram::from_naga(
+                m_name,
+                "wrong_name".into(),
+                [1, 1, 1],
+                binding_for(out_var),
+                None,
+                TargetProfile::default(),
+                WorkgroupScratchPolicy::ZeroInit,
+            ),
+            "does not match metadata",
+        );
+
+        let (m_size, out_var) = distinct();
+        assert_err_contains(
+            CheckedShaderProgram::from_naga(
+                m_size,
+                "scratch_test".into(),
+                [2, 1, 1],
+                binding_for(out_var),
+                None,
+                TargetProfile::default(),
+                WorkgroupScratchPolicy::ZeroInit,
+            ),
+            "does not match metadata",
+        );
+
+        let (m_absent, out_var) = distinct();
+        assert_err_contains(
+            CheckedShaderProgram::from_naga(
+                m_absent,
+                "scratch_test".into(),
+                [1, 1, 1],
+                binding_for(out_var),
+                None,
+                TargetProfile::default(),
+                WorkgroupScratchPolicy::Absent,
+            ),
+            "unexpected workgroup storage in scratch-free shader",
+        );
+
+        let (m_zero, out_var) = distinct();
+        let zero_prog = CheckedShaderProgram::from_naga(
+            m_zero,
+            "scratch_test".into(),
+            [1, 1, 1],
+            binding_for(out_var),
+            None,
+            TargetProfile::default(),
+            WorkgroupScratchPolicy::ZeroInit,
+        )
+        .unwrap();
+        let words = zero_prog.spirv().unwrap().words;
+        assert_spirv_header(&words);
+        let mut decorated = Vec::new();
+        let mut scratch_ptrs = Vec::new();
+        for (_, op, ins) in spirv_instructions(&words).unwrap() {
+            if op == Op::Decorate as u32 && ins[2] == Decoration::ArrayStride as u32 {
+                decorated.push(ins[1]);
+            }
+            if op == Op::TypePointer as u32 && ins[2] == StorageClass::Workgroup as u32 {
+                scratch_ptrs.push(ins[3]);
+            }
+        }
+        assert!(!scratch_ptrs.is_empty());
+        assert!(scratch_ptrs.iter().all(|id| !decorated.contains(id)));
+        assert_eq!(decorated.len(), 1);
+        assert_err_contains(
+            zero_prog.nvptx(),
+            "NVPTX does not support zero-initialized workgroup scratch",
+        );
+
+        let shared_ty_module = parse();
+        let out_var = out_var_of(&shared_ty_module);
+        let shared_prog = CheckedShaderProgram::from_naga(
+            shared_ty_module,
+            "scratch_test".into(),
+            [1, 1, 1],
+            binding_for(out_var),
+            None,
+            TargetProfile::default(),
+            WorkgroupScratchPolicy::WrittenBeforeRead,
+        )
+        .unwrap();
+        assert_err_contains(
+            shared_prog.spirv(),
+            "shared with a non-workgroup storage type",
+        );
     }
 }

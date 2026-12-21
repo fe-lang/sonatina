@@ -7,7 +7,7 @@ use naga::{
     ArraySize, BinaryOperator, Binding, Block, BuiltIn, Constant, EntryPoint, Expression, Function,
     FunctionArgument, FunctionResult, GlobalVariable, Handle, Literal, LocalVariable, Module,
     Scalar, ShaderStage, Span, Statement, StorageAccess, StructMember, Type, TypeInner,
-    UnaryOperator, VectorSize, valid,
+    UnaryOperator, VectorSize,
 };
 use sonatina_ir::{
     BlockId, ControlFlowGraph, Function as IrFunction, Immediate, InstId, Module as IrModule,
@@ -31,9 +31,8 @@ use sonatina_triple::Architecture;
 use sonatina_verifier::{VerificationLevel, VerifierConfig, verify_module};
 
 use super::{
-    BindingReflection, BufferOp, CheckedShaderProgram, FaultContract, FaultStatusMode,
-    FaultStatusReflection, InvocationAccess, ShaderStageDesc, StageBinding, StageKind,
-    StageReflection, binding_key,
+    BufferOp, CheckedShaderProgram, FaultContract, FaultStatusMode, InvocationAccess,
+    ShaderStageDesc, StageBinding, StageKind, TargetProfile, WorkgroupScratchPolicy, binding_key,
 };
 use crate::{
     domtree::DomTree,
@@ -41,7 +40,7 @@ use crate::{
     transform::aggregate::shape::const_u32,
 };
 
-const SPAN: Span = Span::UNDEFINED;
+pub(super) const SPAN: Span = Span::UNDEFINED;
 
 #[derive(Clone, Copy)]
 struct ActiveFault {
@@ -533,7 +532,7 @@ struct FuncAnalysis {
 }
 
 struct AdmittedStage<'a> {
-    desc: &'a ShaderStageDesc,
+    buffer_ops: &'a BTreeMap<FuncRef, BufferOp>,
     bindings_by_slot: BTreeMap<u32, StageBinding>,
     binding_vars: BTreeMap<u32, Handle<GlobalVariable>>,
     global_x_callee: Option<FuncRef>,
@@ -544,6 +543,17 @@ struct AdmittedStage<'a> {
     analyses: HashMap<FuncRef, FuncAnalysis>,
     module: Module,
     types: ShaderTypes,
+}
+
+fn verify_shader_source(source: &IrModule) -> Result<(), String> {
+    if source.ctx.triple.architecture != Architecture::Shader {
+        return Err("shader compilation requires target `shader-unknown-unknown`".into());
+    }
+    let ir_report = verify_module(source, &VerifierConfig::for_level(VerificationLevel::Full));
+    if ir_report.has_errors() {
+        return Err(format!("invalid shader input IR: {ir_report}"));
+    }
+    Ok(())
 }
 
 fn ensure_external_decl(source: &IrModule, callee: FuncRef, role: &str) -> Result<(), String> {
@@ -570,16 +580,10 @@ fn is_nonzero_i32_const(body: &IrFunction, value: ValueId) -> bool {
 
 impl<'a> AdmittedStage<'a> {
     fn admit(source: &IrModule, desc: &'a ShaderStageDesc) -> Result<Self, String> {
-        if source.ctx.triple.architecture != Architecture::Shader {
-            return Err("shader compilation requires target `shader-unknown-unknown`".into());
-        }
-        let ir_report = verify_module(source, &VerifierConfig::for_level(VerificationLevel::Full));
-        if ir_report.has_errors() {
-            return Err(format!("invalid shader input IR: {ir_report}"));
-        }
+        verify_shader_source(source)?;
 
         let StageKind::Compute { workgroup_size } = desc.kind;
-        validate_workgroup_size(desc, workgroup_size)?;
+        validate_workgroup_size(&desc.profile, workgroup_size)?;
 
         let mut module = Module::default();
         let mut types = ShaderTypes::new(&mut module);
@@ -691,7 +695,7 @@ impl<'a> AdmittedStage<'a> {
         }
 
         let mut stage = Self {
-            desc,
+            buffer_ops: &desc.buffer_ops,
             bindings_by_slot,
             binding_vars,
             global_x_callee,
@@ -897,7 +901,7 @@ impl<'a> AdmittedStage<'a> {
                             faults = true;
                             continue;
                         }
-                        if let Some(&op) = self.desc.buffer_ops.get(&callee) {
+                        if let Some(&op) = self.buffer_ops.get(&callee) {
                             op.decode(body, call, &self.bindings_by_slot)?;
                             continue;
                         }
@@ -1127,70 +1131,89 @@ pub(super) fn compile_compute_stage(
         fault_info,
     );
 
-    let mut validator =
-        valid::Validator::new(valid::ValidationFlags::all(), valid::Capabilities::empty());
-    let info = validator
-        .validate(&stage.module)
-        .map_err(|error| format!("invalid generated shader module: {error}"))?;
-
-    let ep_uses = info.get_entry_point(0);
     let bindings = stage
         .bindings_by_slot
         .iter()
-        .map(|(&slot, b)| BindingReflection {
-            slot,
-            group: b.group,
-            binding: b.binding,
-            elem_ty: b.elem_ty,
-            logical: b.logical,
-            wire_access: b.logical.wire_storage_access(),
-            usage: ep_uses[stage.binding_vars[&slot]],
-        })
-        .collect();
+        .map(|(&slot, &b)| (b, stage.binding_vars[&slot]))
+        .collect::<Vec<_>>();
     let fault_status = fault_info.map(|(var, mode)| {
         let (group, binding) = stage.fault.expect("active fault").binding;
-        FaultStatusReflection {
-            group,
-            binding,
-            mode,
-            wire_access: StorageAccess::LOAD | StorageAccess::STORE,
-            usage: ep_uses[var],
-        }
+        (group, binding, mode, var)
     });
 
-    Ok(CheckedShaderProgram {
-        module: stage.module,
-        info,
-        reflection: StageReflection {
-            entry_name,
-            workgroup_size,
-            bindings,
-            fault_status,
-        },
-        profile: desc.profile,
-    })
+    CheckedShaderProgram::from_naga(
+        stage.module,
+        entry_name,
+        workgroup_size,
+        bindings,
+        fault_status,
+        desc.profile,
+        WorkgroupScratchPolicy::Absent,
+    )
 }
 
-fn validate_workgroup_size(desc: &ShaderStageDesc, size: [u32; 3]) -> Result<(), String> {
+pub(super) type LoweredHelpers = (Module, Handle<Type>, Vec<Handle<Function>>);
+
+pub(super) fn lower_pure_helpers(
+    source: &IrModule,
+    roots: &[FuncRef],
+) -> Result<LoweredHelpers, String> {
+    verify_shader_source(source)?;
+    let empty_ops = BTreeMap::new();
+    let mut module = Module::default();
+    let types = ShaderTypes::new(&mut module);
+    let mut stage = AdmittedStage {
+        buffer_ops: &empty_ops,
+        bindings_by_slot: BTreeMap::new(),
+        binding_vars: BTreeMap::new(),
+        global_x_callee: None,
+        fault: None,
+        status_var: None,
+        uses_global_x: HashSet::new(),
+        may_fault: HashSet::new(),
+        analyses: HashMap::new(),
+        module,
+        types,
+    };
+    let mut active = HashSet::new();
+    for &id in roots {
+        stage.admit_func(source, id, &mut active)?;
+        if stage.may_fault.contains(&id) || stage.uses_global_x.contains(&id) {
+            return Err("pure shader helper must not fault or read invocation coordinates".into());
+        }
+    }
+    let mut lowered = HashMap::new();
+    let mut handles = Vec::with_capacity(roots.len());
+    for &id in roots {
+        handles.push(lower_function(source, id, &mut stage, &mut lowered)?);
+    }
+    let word = stage.types.word;
+    Ok((stage.module, word, handles))
+}
+
+pub(super) fn validate_workgroup_size(
+    profile: &TargetProfile,
+    size: [u32; 3],
+) -> Result<(), String> {
     let [x, y, z] = size;
-    let [mx, my, mz] = desc.profile.max_workgroup_dims;
+    let [mx, my, mz] = profile.max_workgroup_dims;
     if x == 0 || y == 0 || z == 0 {
         return Err("compute workgroup dimensions must be positive".into());
     }
     if x > mx || y > my || z > mz {
         return Err(format!(
             "workgroup size {:?} exceeds max dims {:?}",
-            size, desc.profile.max_workgroup_dims
+            size, profile.max_workgroup_dims
         ));
     }
     let total = x
         .checked_mul(y)
         .and_then(|xy| xy.checked_mul(z))
         .unwrap_or(u32::MAX);
-    if total > desc.profile.max_workgroup_invocations {
+    if total > profile.max_workgroup_invocations {
         return Err(format!(
             "workgroup invocations {total} exceeds limit {}",
-            desc.profile.max_workgroup_invocations
+            profile.max_workgroup_invocations
         ));
     }
     Ok(())
@@ -2592,7 +2615,7 @@ impl BodyLowering<'_> {
             return Ok(true);
         }
 
-        if let Some(&op) = self.stage.desc.buffer_ops.get(&callee_ref) {
+        if let Some(&op) = self.stage.buffer_ops.get(&callee_ref) {
             let decoded = op.decode(source, call, &self.stage.bindings_by_slot)?;
             let var = self.stage.binding_vars[&decoded.slot];
             let buf_expr = self
