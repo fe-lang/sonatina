@@ -392,9 +392,9 @@ pub(super) fn emit_nvptx(program: &CheckedShaderProgram) -> Result<NvptxArtifact
         .enumerate()
         .map(|(idx, b)| {
             let attr = match b.logical {
-                LogicalAccess::ReadOnly => " noalias readonly",
-                LogicalAccess::WriteOnly => " noalias writeonly",
-                LogicalAccess::ReadWrite => " noalias",
+                LogicalAccess::ReadOnly => " readonly",
+                LogicalAccess::WriteOnly => " writeonly",
+                LogicalAccess::ReadWrite => "",
             };
             format!("ptr addrspace(1){attr} %b{idx}")
         })
@@ -522,7 +522,7 @@ func public %step(v0.@pair, v1.@pair) -> @pair {
             let lanes = (1u32 << (width - 1)).min(256);
             assert!(code.contains(&format!("\"nvvm.reqntid\"=\"{lanes},1,1\"")));
             assert!(code.contains(
-                "define ptx_kernel void @pair_pass(ptr addrspace(1) noalias readonly %b0, ptr addrspace(1) noalias writeonly %b1, ptr addrspace(1) noalias readonly %b2)"
+                "define ptx_kernel void @pair_pass(ptr addrspace(1) readonly %b0, ptr addrspace(1) writeonly %b1, ptr addrspace(1) readonly %b2)"
             ));
             assert_eq!(
                 code.matches("call void @llvm.nvvm.barrier0()").count() as u32,
@@ -733,7 +733,7 @@ func public %entry() {
         assert_spirv_header(&prog.spirv().unwrap().words);
         let ptx = prog.nvptx().unwrap();
         assert!(ptx.llvm_ir.contains(
-            "define ptx_kernel void @entry(ptr addrspace(1) noalias readonly %b0, ptr addrspace(1) noalias writeonly %b1) #0"
+            "define ptx_kernel void @entry(ptr addrspace(1) readonly %b0, ptr addrspace(1) writeonly %b1) #0"
         ));
         assert!(ptx.llvm_ir.contains("\"nvvm.reqntid\"=\"64,1,1\""));
         assert!(ptx.llvm_ir.contains("llvm.nvvm.read.ptx.sreg.ctaid.x"));
@@ -797,7 +797,7 @@ func public %rw_stage() {
         .unwrap();
         let rw_ptx = rw_prog.nvptx().unwrap().llvm_ir;
         assert!(
-            rw_ptx.contains("define ptx_kernel void @rw_stage(ptr addrspace(1) noalias %b0) #0"),
+            rw_ptx.contains("define ptx_kernel void @rw_stage(ptr addrspace(1) %b0) #0"),
             "{rw_ptx}"
         );
 
@@ -971,5 +971,76 @@ func public %entry() {
         )
         .unwrap();
         assert_err_contains(fault_prog.nvptx(), "fault status");
+    }
+
+    #[test]
+    fn nvptx_omits_noalias_on_multi_binding_storage_params() {
+        let parsed = sonatina_parser::parse_module(
+            r#"
+target = "shader-unknown-unknown"
+
+declare external %gx() -> i32;
+declare external %load(i32, i32) -> i32;
+declare external %store(i32, i32, i32);
+
+func public %aliasing_stage() {
+    block0:
+        v0.i32 = call %gx;
+        v1.i32 = call %load 0.i32 v0;
+        v2.i32 = add v1 1.i32;
+        call %store 1.i32 v0 v2;
+        v3.i32 = call %load 0.i32 v0;
+        call %store 2.i32 v0 v3;
+        return;
+}
+"#,
+        )
+        .unwrap();
+        let m = &parsed.module;
+        let prog = compile_compute_stage(
+            m,
+            &ShaderStageDesc {
+                entry: lookup(m, "aliasing_stage"),
+                kind: StageKind::Compute {
+                    workgroup_size: [64, 1, 1],
+                },
+                bindings: vec![
+                    StageBinding::new(0, IrType::I32, LogicalAccess::ReadOnly),
+                    StageBinding::new(1, IrType::I32, LogicalAccess::WriteOnly),
+                    StageBinding::new(2, IrType::I32, LogicalAccess::ReadWrite),
+                ],
+                invocation: InvocationAccess::AllowGlobalX {
+                    callee: lookup(m, "gx"),
+                },
+                buffer_ops: BTreeMap::from([
+                    (
+                        lookup(m, "load"),
+                        BufferOp::LoadBySlot {
+                            elem_ty: IrType::I32,
+                        },
+                    ),
+                    (
+                        lookup(m, "store"),
+                        BufferOp::StoreBySlot {
+                            elem_ty: IrType::I32,
+                        },
+                    ),
+                ]),
+                fault: FaultContract::None,
+                profile: TargetProfile::default(),
+            },
+        )
+        .unwrap();
+        let ptx = prog.nvptx().unwrap();
+        assert!(
+            ptx.llvm_ir.contains(
+                "define ptx_kernel void @aliasing_stage(ptr addrspace(1) readonly %b0, ptr addrspace(1) writeonly %b1, ptr addrspace(1) %b2) #0"
+            ),
+            "{}",
+            ptx.llvm_ir
+        );
+        assert!(!ptx.llvm_ir.contains("noalias"), "{}", ptx.llvm_ir);
+        assert_eq!(ptx.llvm_ir.matches("load i32, ptr addrspace(1)").count(), 2);
+        assert_eq!(ptx.llvm_ir.matches("store i32 ").count(), 2);
     }
 }
