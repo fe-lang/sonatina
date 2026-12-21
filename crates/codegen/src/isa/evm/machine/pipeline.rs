@@ -49,6 +49,7 @@ pub(crate) fn run_machine_opt_pipeline(
         &[],
         profile,
         switch_strategy,
+        true,
         imm_mode,
         None,
         reach_depth,
@@ -65,6 +66,7 @@ pub(crate) fn run_machine_opt_pipeline_with_policy(
     roots: &[FuncRef],
     profile: LateCleanupProfile,
     switch_strategy: SwitchLoweringStrategy,
+    allow_dense_jump_tables: bool,
     imm_mode: ImmediateMaterializationMode,
     cost_policy: Option<EvmCostPolicy>,
     reach_depth: u8,
@@ -96,8 +98,11 @@ pub(crate) fn run_machine_opt_pipeline_with_policy(
                 kind,
                 |func, function| {
                     let eff_runs = policy.effective_runs_for_hints(module.ctx.func_hints(func));
-                    let jump_table_mode =
-                        DenseJumpTableMode::for_policy(switch_strategy, profile, Some(eff_runs));
+                    let jump_table_mode = if allow_dense_jump_tables {
+                        DenseJumpTableMode::for_policy(switch_strategy, profile, Some(eff_runs))
+                    } else {
+                        DenseJumpTableMode::Disabled
+                    };
                     if jump_table_mode.is_enabled() {
                         SwitchFormation::new().run_evm_dense_with_mode(
                             function,
@@ -118,20 +123,28 @@ pub(crate) fn run_machine_opt_pipeline_with_policy(
         (SwitchLoweringStrategy::Linear, _) => {}
         (SwitchLoweringStrategy::Auto, None) if profile == LateCleanupProfile::Off => {}
         (SwitchLoweringStrategy::Auto, None) | (SwitchLoweringStrategy::Tree, _) => {
-            let jump_table_mode = DenseJumpTableMode::for_policy(switch_strategy, profile, None);
-            let kind = (MachinePassKind::LowerSwitches, StepKind::LowerSwitches);
-            StepRecorder::run_pass(recorder.as_deref_mut(), module, funcs, kind, |function| {
-                if jump_table_mode.is_enabled() {
-                    SwitchFormation::new().run_evm_dense_with_mode(
-                        function,
-                        jump_table_mode,
-                        reach_depth,
-                    );
-                }
-                if jump_table_mode != DenseJumpTableMode::Compact {
-                    lower_switches(function, reach_depth, jump_table_mode, imm_mode);
-                }
-            });
+            let jump_table_mode = if allow_dense_jump_tables {
+                DenseJumpTableMode::for_policy(switch_strategy, profile, None)
+            } else {
+                DenseJumpTableMode::Disabled
+            };
+            let run_trees = switch_strategy == SwitchLoweringStrategy::Tree
+                || profile == LateCleanupProfile::Speed;
+            if jump_table_mode.is_enabled() || run_trees {
+                let kind = (MachinePassKind::LowerSwitches, StepKind::LowerSwitches);
+                StepRecorder::run_pass(recorder.as_deref_mut(), module, funcs, kind, |function| {
+                    if jump_table_mode.is_enabled() {
+                        SwitchFormation::new().run_evm_dense_with_mode(
+                            function,
+                            jump_table_mode,
+                            reach_depth,
+                        );
+                    }
+                    if run_trees {
+                        lower_switches(function, reach_depth, jump_table_mode, imm_mode);
+                    }
+                });
+            }
         }
     }
     let run_branch_conds =

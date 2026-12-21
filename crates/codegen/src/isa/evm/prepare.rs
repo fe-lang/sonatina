@@ -1014,6 +1014,7 @@ fn prepare_machine_section_after_pipeline(
             &roots,
             backend.late_cleanup_profile,
             backend.switch_lowering_strategy,
+            backend.allow_dense_jump_tables,
             backend.immediate_materialization_mode,
             backend.cost_policy,
             backend.stackify_reach_depth,

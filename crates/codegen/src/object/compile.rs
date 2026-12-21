@@ -23,7 +23,7 @@ use super::{
 use crate::{
     isa::evm::{EvmBackend, collect_unsupported_evm_calls, is_runtime_section_name},
     machinst::{
-        assemble::{CodeUnitOwner, LayoutError},
+        assemble::CodeUnitOwner,
         lower::{
             SectionWorkModule, build_section_membership, compute_section_function_emission_order,
         },
@@ -532,7 +532,10 @@ fn compile_section(
         }]
     };
 
-    let lower_and_link = |active_backend: &EvmBackend| -> Result<_, Vec<ObjectCompileError>> {
+    let compile_once = |active_backend: &EvmBackend| -> Result<
+        super::artifact::SectionArtifact,
+        SectionAttemptError,
+    > {
         let prepared = {
             let _span =
                 trace_span!("sonatina.codegen.object.prepare_section_work_module").entered();
@@ -546,16 +549,18 @@ fn compile_section(
             );
             active_backend
                 .prepare_section(work)
-                .map_err(|message| prepare_error(message, fallback_func))?
+                .map_err(|message| SectionAttemptError::Fatal(prepare_error(message, fallback_func)))?
         };
 
         for used in prepared.used_embed_symbols() {
             if !defined_embed_symbol_set.contains(used) {
-                return Err(vec![ObjectCompileError::UndefinedEmbedSymbol {
-                    object: object_name.clone(),
-                    section: section_name.clone(),
-                    symbol: used.clone(),
-                }]);
+                return Err(SectionAttemptError::Fatal(vec![
+                    ObjectCompileError::UndefinedEmbedSymbol {
+                        object: object_name.clone(),
+                        section: section_name.clone(),
+                        symbol: used.clone(),
+                    },
+                ]));
             }
         }
         let mut data: Vec<(GlobalVariableRef, Vec<u8>)> = Vec::new();
@@ -568,12 +573,12 @@ fn compile_section(
             for &gv in prepared.globals() {
                 let bytes = super::data::encode_gv_initializer_to_bytes(&prepared.module().ctx, gv)
                     .map_err(|e| {
-                        vec![ObjectCompileError::InvalidGlobalForData {
+                        SectionAttemptError::Fatal(vec![ObjectCompileError::InvalidGlobalForData {
                             object: object_name.clone(),
                             section: section_name.clone(),
                             gv,
                             reason: format!("{e:?}"),
-                        }]
+                        }])
                     })?;
                 data.push((gv, bytes));
             }
@@ -588,11 +593,11 @@ fn compile_section(
             .entered();
             for embed in &section.embeds {
                 let source = cache.get(&embed.source).ok_or_else(|| {
-                    vec![ObjectCompileError::LinkError {
+                    SectionAttemptError::Fatal(vec![ObjectCompileError::LinkError {
                         object: object_name.clone(),
                         section: section_name.clone(),
                         message: "missing embedded section artifact".to_string(),
-                    }]
+                    }])
                 })?;
                 embeds.push(SectionEmbed {
                     id: embed.source,
@@ -608,7 +613,7 @@ fn compile_section(
             section = %section_name.0
         )
         .entered();
-        Ok(link_section(
+        link_section(
             active_backend,
             &prepared,
             object_name,
@@ -616,55 +621,53 @@ fn compile_section(
             &embeds,
             section_name,
             opts,
-        ))
-    };
-    let compile_with_backend = |active_backend: &EvmBackend| {
-        let mut result = lower_and_link(active_backend)?;
-        // Table offsets are only known after final layout. Retry just this
-        // section from the original IR, keeping the same optimization policy.
-        if matches!(
-            result,
-            Err(LinkSectionError::Layout(
-                LayoutError::JumpTableOffsetOverflow { .. }
-            ))
-        ) {
-            result = lower_and_link(&active_backend.without_jump_tables())?;
-        }
-        result.map_err(|e| match e {
-            LinkSectionError::Layout(error) => vec![ObjectCompileError::LinkError {
-                object: object_name.clone(),
-                section: section_name.clone(),
-                message: error.to_string(),
-            }],
+        )
+        .map_err(|e| match e {
             LinkSectionError::Backend { func, error } => {
-                vec![ObjectCompileError::BackendError {
+                SectionAttemptError::Fatal(vec![ObjectCompileError::BackendError {
                     object: object_name.clone(),
                     section: section_name.clone(),
                     func,
                     message: error,
-                }]
+                }])
             }
-            LinkSectionError::BackendFixup { owner, error } => match owner {
-                CodeUnitOwner::Function(func) => {
-                    vec![ObjectCompileError::BackendError {
+            LinkSectionError::BackendFixup { owner, error } => {
+                SectionAttemptError::Fatal(match owner {
+                    CodeUnitOwner::Function(func) => vec![ObjectCompileError::BackendError {
                         object: object_name.clone(),
                         section: section_name.clone(),
                         func,
                         message: error,
-                    }]
+                    }],
+                    CodeUnitOwner::SectionUnit(_) => vec![ObjectCompileError::LinkError {
+                        object: object_name.clone(),
+                        section: section_name.clone(),
+                        message: format!("{owner}: {error}"),
+                    }],
+                })
+            }
+            LinkSectionError::JumpTableOverflow { offset, message } => {
+                SectionAttemptError::JumpTableOverflow {
+                    offset,
+                    error: ObjectCompileError::LinkError {
+                        object: object_name.clone(),
+                        section: section_name.clone(),
+                        message,
+                    },
                 }
-                CodeUnitOwner::SectionUnit(_) => vec![ObjectCompileError::LinkError {
+            }
+            LinkSectionError::Link(message) => {
+                SectionAttemptError::Fatal(vec![ObjectCompileError::LinkError {
                     object: object_name.clone(),
                     section: section_name.clone(),
-                    message: format!("{owner}: {error}"),
-                }],
-            },
-            LinkSectionError::Link(message) => vec![ObjectCompileError::LinkError {
-                object: object_name.clone(),
-                section: section_name.clone(),
-                message,
-            }],
+                    message,
+                }])
+            }
         })
+    };
+
+    let compile_with_backend = |active_backend: &EvmBackend| {
+        compile_with_jump_table_fallback(active_backend, object_name, section_name, compile_once)
     };
 
     let mut artifact = compile_with_backend(backend)?;
@@ -762,6 +765,45 @@ where
     }
 
     best
+}
+
+enum SectionAttemptError {
+    JumpTableOverflow {
+        offset: u32,
+        error: ObjectCompileError,
+    },
+    Fatal(Vec<ObjectCompileError>),
+}
+
+/// Retries a section at most once with dense jump tables disabled when layout
+/// validation hits a 16-bit jump-table PC overflow.
+fn compile_with_jump_table_fallback<T>(
+    backend: &EvmBackend,
+    object_name: &sonatina_ir::object::ObjectName,
+    section_name: &sonatina_ir::object::SectionName,
+    mut attempt: impl FnMut(&EvmBackend) -> Result<T, SectionAttemptError>,
+) -> Result<T, Vec<ObjectCompileError>> {
+    match attempt(backend) {
+        Ok(artifact) => Ok(artifact),
+        Err(SectionAttemptError::Fatal(errors)) => Err(errors),
+        Err(SectionAttemptError::JumpTableOverflow { offset, error }) => {
+            if !backend.allows_dense_jump_tables() {
+                return Err(vec![error]);
+            }
+            let fallback = backend.without_dense_jump_tables();
+            tracing::debug!(
+                target: "sonatina.codegen.object",
+                object = %object_name.0,
+                section = %section_name.0,
+                offset,
+                "dense jump table target exceeded 16-bit PC range; retrying section without dense jump tables"
+            );
+            attempt(&fallback).map_err(|err| match err {
+                SectionAttemptError::JumpTableOverflow { error, .. } => vec![error],
+                SectionAttemptError::Fatal(errors) => errors,
+            })
+        }
+    }
 }
 
 fn is_resolved_runtime_section(program: &ResolvedProgram<'_>, section_id: SectionId) -> bool {
@@ -2528,5 +2570,80 @@ object @SiblingDeployer {
                 "hopeless parent must not downgrade fitting speed-recovered child"
             );
         }
+    }
+
+    #[test]
+    fn jump_table_overflow_retries_at_most_once_without_dense_tables() {
+        use crate::object::SectionArtifact;
+        use sonatina_ir::object::{ObjectName, SectionName};
+
+        let obj = ObjectName("Test".into());
+        let sec = SectionName("runtime".into());
+        let backend = high_runs_speed_backend(usize::MAX);
+        assert!(backend.allows_dense_jump_tables());
+
+        // 1. Overflow on first attempt triggers exactly one retry with dense jump tables off.
+        let mut attempts = 0usize;
+        let recovered = compile_with_jump_table_fallback(&backend, &obj, &sec, |trial| {
+            attempts += 1;
+            if attempts == 1 {
+                assert!(trial.allows_dense_jump_tables());
+                Err(SectionAttemptError::JumpTableOverflow {
+                    offset: 0x1_7fa7,
+                    error: ObjectCompileError::LinkError {
+                        object: obj.clone(),
+                        section: sec.clone(),
+                        message: "jump table target offset 0x17fa7 exceeds 16-bit PC range".into(),
+                    },
+                })
+            } else {
+                assert!(!trial.allows_dense_jump_tables());
+                assert_eq!(trial.cost_policy(), backend.cost_policy());
+                assert_eq!(
+                    trial.switch_lowering_strategy,
+                    backend.switch_lowering_strategy
+                );
+                Ok(tagged_section_artifact(7, 70_000))
+            }
+        })
+        .expect("fallback retry should succeed");
+        assert_eq!(attempts, 2);
+        assert_eq!(artifact_tag(&recovered), 7);
+
+        // 2. When dense jump tables are already disabled, return the error without retrying.
+        let disabled = backend.without_dense_jump_tables();
+        let mut disabled_attempts = 0usize;
+        let err = compile_with_jump_table_fallback(&disabled, &obj, &sec, |trial| {
+            disabled_attempts += 1;
+            assert!(!trial.allows_dense_jump_tables());
+            Err::<SectionArtifact, _>(SectionAttemptError::JumpTableOverflow {
+                offset: 0x1_0000,
+                error: ObjectCompileError::LinkError {
+                    object: obj.clone(),
+                    section: sec.clone(),
+                    message: "jump table target offset 0x10000 exceeds 16-bit PC range".into(),
+                },
+            })
+        })
+        .expect_err("already-disabled backend must not retry");
+        assert_eq!(disabled_attempts, 1);
+        assert_eq!(err.len(), 1);
+
+        // 3. Persistent overflow on retry must stop cleanly after two attempts without looping.
+        let mut persistent_attempts = 0usize;
+        let err2 = compile_with_jump_table_fallback(&backend, &obj, &sec, |_trial| {
+            persistent_attempts += 1;
+            Err::<SectionArtifact, _>(SectionAttemptError::JumpTableOverflow {
+                offset: 0x1_0000,
+                error: ObjectCompileError::LinkError {
+                    object: obj.clone(),
+                    section: sec.clone(),
+                    message: "persistent overflow".into(),
+                },
+            })
+        })
+        .expect_err("persistent overflow must fail cleanly after one retry");
+        assert_eq!(persistent_attempts, 2);
+        assert_eq!(err2.len(), 1);
     }
 }
