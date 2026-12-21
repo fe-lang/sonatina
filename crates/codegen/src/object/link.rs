@@ -1,6 +1,6 @@
 use crate::{
     isa::evm::{
-        EvmBackend, EvmPreparedSection, LateCleanupProfile, PushWidthPolicy,
+        EvmBackend, EvmPreparedSection, PushWidthPolicy,
         opcode::OpCode,
         record_section_lowering,
         stack_plan::{OpcodeStack, StackEntry, StackPlan, StackValue},
@@ -403,7 +403,6 @@ pub(crate) fn link_section(
                         section,
                         section_bytes,
                         stack_plans: collect_stack_plans(
-                            backend,
                             prepared,
                             &layout,
                             &layout_func_refs,
@@ -576,18 +575,17 @@ pub(super) fn symbol_id(sym: &SymbolRef) -> SymbolId {
 /// stack before selected opcodes of the code as emitted (see [`StackPlan`]). Empty when the
 /// prepared section captured no plan.
 ///
-/// Records are derived at optimization level 0 only. Above it the passes after lowering change
-/// the code in ways that the derivation does not follow, so each function has an entry with no
-/// records and the count of the blocks whose allocation could not be confirmed, which the
-/// capture checks at every level.
+/// Records are derived at every optimization level, from the code after every pass, with the
+/// boundaries that the compiler kept of the code before the passes that run only above level 0
+/// (see [`stack_replay`](crate::isa::evm::stack_replay)). Above level 0 a record can be missing,
+/// or list temporaries, where those passes make one copy of code run on several paths. The count
+/// of the blocks whose allocation could not be confirmed is exported at every level.
 fn collect_stack_plans(
-    backend: &EvmBackend,
     prepared: &EvmPreparedSection,
     layout: &ObjectLayout<OpCode>,
     funcs: &[FuncRef],
     module: &Module,
 ) -> Vec<FunctionStackPlan> {
-    let with_records = backend.late_cleanup_profile == LateCleanupProfile::Off;
     funcs
         .iter()
         .filter_map(|&func| {
@@ -595,44 +593,45 @@ fn collect_stack_plans(
             let func_layout = layout.func_layout(func)?;
             let vcode = func_layout.vcode();
             let unconfirmed_blocks = unconfirmed_blocks(vcode);
+            let entry = module
+                .func_store
+                .view(func, |function| function.layout.entry_block())?;
 
-            let mut stacks = if with_records {
-                // A value is live while an identity instruction (`black_box`) result made from it
-                // is read: its word is a copy of the operand's.
-                let identity_results = planned.identity_results();
-                let emitted = emitted_stacks(vcode, func_layout.block_order(), planned);
-                module.func_store.view(func, |function| {
-                    emitted
-                        .into_iter()
-                        .map(|record| OpcodeStack {
-                            pc: func_layout.insn_offset(record.at),
-                            stack: record
-                                .words
-                                .iter()
-                                .map(|word| match *word {
-                                    EmittedWord::Value(value) => {
-                                        let constant = function.dfg.value_is_imm(value);
-                                        let live = record.pending_inst.is_none_or(|inst| {
-                                            planned.is_live(inst, value, &identity_results)
-                                        });
-                                        StackEntry::Value(StackValue {
-                                            value,
-                                            dead: !constant && !live,
-                                            constant,
-                                            labels: function.dfg.value_labels(value).to_vec(),
-                                        })
-                                    }
-                                    EmittedWord::ReturnAddress => StackEntry::ReturnAddress,
-                                    EmittedWord::CallContinuation => StackEntry::CallContinuation,
-                                    EmittedWord::Temporary => StackEntry::Temporary,
-                                })
-                                .collect(),
-                        })
-                        .collect::<Vec<_>>()
-                })
-            } else {
-                Vec::new()
-            };
+            // A value is live while an identity instruction (`black_box`) result made from it is
+            // read: its word is a copy of the operand's.
+            let identity_results = planned.identity_results();
+            let emitted = emitted_stacks(vcode, func_layout.block_order(), entry, planned, &|o| {
+                func_layout.insn_offset(o)
+            });
+            let mut stacks = module.func_store.view(func, |function| {
+                emitted
+                    .into_iter()
+                    .map(|record| OpcodeStack {
+                        pc: func_layout.insn_offset(record.at),
+                        stack: record
+                            .words
+                            .iter()
+                            .map(|word| match *word {
+                                EmittedWord::Value(value) => {
+                                    let constant = function.dfg.value_is_imm(value);
+                                    let live = record.pending_inst.is_none_or(|inst| {
+                                        planned.is_live(inst, value, &identity_results)
+                                    });
+                                    StackEntry::Value(StackValue {
+                                        value,
+                                        dead: !constant && !live,
+                                        constant,
+                                        labels: function.dfg.value_labels(value).to_vec(),
+                                    })
+                                }
+                                EmittedWord::ReturnAddress => StackEntry::ReturnAddress,
+                                EmittedWord::CallContinuation => StackEntry::CallContinuation,
+                                EmittedWord::Temporary => StackEntry::Temporary,
+                            })
+                            .collect(),
+                    })
+                    .collect::<Vec<_>>()
+            });
             stacks.sort_by_key(|record| record.pc);
             Some(FunctionStackPlan {
                 func,

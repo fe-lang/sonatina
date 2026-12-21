@@ -29,11 +29,16 @@
 //!
 //! The corpus tests also count the points at which the placement rule of `OpcodeStack` calls for
 //! a record (the start of every block, every `JUMPDEST`, and the opcodes after an opcode other
-//! than `PUSH`, `DUP`, `SWAP` and `POP`), and require a record at every one of them, and at the
-//! start of every block that has an opcode attributed to a machine instruction. They also count
-//! the executed steps of a function that have no stack, and the blocks that the compiler could not
-//! confirm (`unconfirmed_blocks`), and require none of either. The last count does not depend on
-//! the placement rule, so a point that the rule forgot shows there.
+//! than `PUSH`, `DUP`, `SWAP` and `POP`), the records that exist, the executed steps of a function
+//! that have no stack, and the blocks that the compiler could not confirm (`unconfirmed_blocks`).
+//! At every level the comparison with execution must find no disagreement and no unconfirmed
+//! block. At level 0 every record point must have a record, and every block that has an opcode
+//! attributed to a machine instruction must start with one, and every executed step of a function
+//! must have a stack. That is a property of these fixtures, which stay within the limits of the
+//! replay (its visit budget and context limit); a function beyond them has no or fewer records
+//! at level 0 too. Above level 0 the passes after lowering make one copy of code run on several
+//! paths: a point can lack a record, and a word can be a temporary where paths disagree. The
+//! counts are kept in `Stats`, and the measurement of how many there are is taken from them.
 //!
 //! What is not confirmed by the comparison with execution:
 //!
@@ -46,13 +51,14 @@
 //!   are asserted to be zero.
 //! - Two fixtures are excluded or relaxed for the reasons given at their lists below.
 //!
-//! Fixtures with `evm.case` directives run at optimization level 0, the level for which the
-//! records are produced, in two ways: through `EvmCompile` (`CompileMode::Public`), and with the
-//! fixture's own `evm.config` (its stack reach) on the backend that `test_evm` builds
+//! Fixtures with `evm.case` directives run at each optimization level (O0, O1, Os and O2) in two
+//! ways: through `EvmCompile` (`CompileMode::Public`), and with the fixture's own `evm.config`
+//! (its stack reach) on the backend that `test_evm` builds for that level
 //! (`CompileMode::FixtureConfig`). The hand-written functions at the end label specific values
-//! whose run-time values are known.
+//! whose run-time values are known. The last test does so for a program in which retained literals
+//! change the code (two ladders of jump table steps), at the runs targets where they do.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use dir_test::{Fixture, dir_test};
 use revm::{
@@ -62,7 +68,9 @@ use revm::{
 };
 use sonatina_codegen::{
     EvmCompile, OptLevel,
-    isa::evm::{PushWidthPolicy, opcode::OpCode, stack_plan::StackEntry},
+    isa::evm::{
+        EvmCostPolicy, PushWidthPolicy, RunsTarget, opcode::OpCode, stack_plan::StackEntry,
+    },
     object::{
         CompileOptions, ObjectArtifact, PcMapEntry, PcMapUnit, SectionArtifact, compile_all_objects,
     },
@@ -116,6 +124,11 @@ struct SectionPlans {
     entry_pc: HashMap<FuncRef, usize>,
     /// The program counter of each opcode that belongs to a function unit.
     function_pcs: HashSet<usize>,
+    /// The function and block that the PC map gives to each of those opcodes.
+    function_of_pc: HashMap<usize, (String, BlockId)>,
+    /// The opcodes of a function that follow a terminator of their block: code that another
+    /// function's activation runs, which a pass placed there (entry-placed retained literals).
+    placed: HashSet<usize>,
     /// Points at which the placement rule calls for a record: the first opcode of each function
     /// block, every `JUMPDEST`, and each opcode that follows an opcode other than `PUSH`, `DUP`,
     /// `SWAP` and `POP`, except after a `JUMP` and after a terminator.
@@ -146,6 +159,8 @@ impl SectionPlans {
         let mut missing_points = Vec::new();
         let mut blocks_without_start_record = 0;
         let mut function_pcs = HashSet::new();
+        let mut function_of_pc = HashMap::new();
+        let mut placed = HashSet::new();
 
         let mut previous: Option<&PcMapEntry> = None;
         // Per function block: whether it has an attributed opcode, and the program counter of its
@@ -159,7 +174,15 @@ impl SectionPlans {
             let exact = obs.stack_record(pc).is_some();
 
             function_pcs.insert(pc as usize);
+            function_of_pc.insert(pc as usize, (entry.func_name.clone(), entry.block));
             let op = section.bytes[pc as usize];
+            if let Some(before) =
+                previous.filter(|p| p.unit == entry.unit && p.block == entry.block)
+                && (is_terminator(section.bytes[before.pc_start as usize])
+                    || placed.contains(&(before.pc_start as usize)))
+            {
+                placed.insert(pc as usize);
+            }
             let is_point = op == JUMPDEST
                 || match previous.filter(|p| p.unit == entry.unit && p.block == entry.block) {
                     None => true,
@@ -220,6 +243,8 @@ impl SectionPlans {
             stacks,
             entry_pc,
             function_pcs,
+            function_of_pc,
+            placed,
             record_points,
             records,
             blocks_without_start_record,
@@ -245,7 +270,11 @@ impl SectionPlans {
 
     /// Asserts that every record point has a record, and every block that has an attributed
     /// opcode starts with one.
-    fn assert_complete(&self, name: &str) {
+    fn assert_complete(&self, name: &str, level: OptLevel) {
+        // Above level 0 a point can lack a record; the statistics count it.
+        if level != OptLevel::O0 {
+            return;
+        }
         assert!(
             self.records == self.record_points && self.blocks_without_start_record == 0,
             "{name}: {} of {} record points have no record, and {} blocks have no record at \
@@ -277,6 +306,10 @@ struct Stats {
     steps: usize,
     /// Steps whose program counter has a stack, which were compared.
     checked_steps: usize,
+    /// Words met in the compared stacks, the return address excluded.
+    entries: usize,
+    /// Of them, the words that name a value.
+    value_entries: usize,
     /// Temporaries met in the compared stacks. They are counted and not compared.
     temporaries: usize,
     /// Call continuations met in the compared stacks, each the address of a `JUMPDEST`.
@@ -307,6 +340,8 @@ struct Stats {
     blocks_without_start_record: usize,
     /// Executed steps of a function whose stack `stack_before` does not give.
     steps_without_stack: usize,
+    /// The program counters of those steps, with how often each ran.
+    unstacked: BTreeMap<usize, usize>,
     /// Blocks that the compiler could not confirm, over the function plans.
     unconfirmed_blocks: usize,
     /// The records of the function plans, and the sum of their lengths.
@@ -318,6 +353,8 @@ impl Stats {
     fn add(&mut self, other: &Stats) {
         self.steps += other.steps;
         self.checked_steps += other.checked_steps;
+        self.entries += other.entries;
+        self.value_entries += other.value_entries;
         self.temporaries += other.temporaries;
         self.continuations += other.continuations;
         self.words += other.words;
@@ -333,6 +370,9 @@ impl Stats {
         self.missing += other.missing;
         self.blocks_without_start_record += other.blocks_without_start_record;
         self.steps_without_stack += other.steps_without_stack;
+        for (&pc, &count) in &other.unstacked {
+            *self.unstacked.entry(pc).or_default() += count;
+        }
         self.unconfirmed_blocks += other.unconfirmed_blocks;
         self.exported_records += other.exported_records;
         self.record_words += other.record_words;
@@ -441,8 +481,12 @@ impl<'a> Checker<'a> {
                 continue;
             }
             self.stats.words += 1;
+            self.stats.entries += 1;
             let value = match entry {
-                StackEntry::Value(value) => value,
+                StackEntry::Value(value) => {
+                    self.stats.value_entries += 1;
+                    value
+                }
                 StackEntry::Temporary => {
                     self.stats.temporaries += 1;
                     continue;
@@ -678,6 +722,7 @@ impl<DB: revm::Database> Inspector<DB> for Checker<'_> {
             self.check(pc, at, interp.stack().data());
         } else if plans.function_pcs.contains(&pc) {
             self.stats.steps_without_stack += 1;
+            *self.stats.unstacked.entry(pc).or_default() += 1;
         }
     }
 }
@@ -690,15 +735,28 @@ fn section<'a>(artifact: &'a ObjectArtifact, name: &str) -> Option<&'a SectionAr
         .map(|(_, section)| section)
 }
 
+/// The optimization levels that the corpus runs at.
+const LEVELS: [OptLevel; 4] = [OptLevel::O0, OptLevel::O1, OptLevel::Os, OptLevel::O2];
+
+/// The backend pipeline that `tests/evm.rs` configures for `level`.
+fn pipeline_of(level: OptLevel) -> EvmOptPipeline {
+    match level {
+        OptLevel::O0 => EvmOptPipeline::O0,
+        OptLevel::O1 => EvmOptPipeline::O1,
+        OptLevel::Os => EvmOptPipeline::Os,
+        OptLevel::O2 => EvmOptPipeline::O2,
+    }
+}
+
 /// How a fixture is compiled for the check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CompileMode {
-    /// Through `EvmCompile` at `OptLevel::O0` with observability and plans, the way a front end
+    /// Through `EvmCompile` at the level with observability and plans, the way a front end
     /// compiles.
     Public,
     /// With the fixture's own `evm.config` (its stack reach), the backend and the compile options
-    /// that `test_evm` uses at level 0, and trace capture on. The fixture's `evm.opt` is not
-    /// applied: records exist only at level 0.
+    /// that `test_evm` uses at the level, and trace capture on. The fixture's `evm.opt` is not
+    /// applied: the level is the one that the test names.
     FixtureConfig,
 }
 
@@ -716,16 +774,17 @@ fn compile_with_plans(
     module: sonatina_ir::Module,
     mode: CompileMode,
     stack_reach: Option<u8>,
+    level: OptLevel,
 ) -> Vec<ObjectArtifact> {
     match mode {
         CompileMode::Public => EvmCompile::new(module)
-            .with_opt_level(OptLevel::O0)
+            .with_opt_level(level)
             .with_observability(true)
             .with_stack_plans(true)
             .compile()
             .unwrap_or_else(|errors| panic!("{name}: does not compile: {errors:?}")),
         CompileMode::FixtureConfig => {
-            let backend = evm_test_backend(EvmOptPipeline::O0, stack_reach.unwrap_or(16))
+            let backend = evm_test_backend(pipeline_of(level), stack_reach.unwrap_or(16))
                 .with_stackify_trace_capture(true);
             let opts = CompileOptions {
                 fixup_policy: PushWidthPolicy::MinimalRelax,
@@ -746,10 +805,22 @@ const SECTION_ENTRY_ALSO_CALLED: &[&str] = &["heap_malloc_free_ptr_entry_reentry
 /// directive (a measurement of gas). They run at level 0 for the plan check only.
 const RESULT_DEPENDS_ON_LEVEL: &[&str] = &["black_box_gas_measurement.sntn"];
 
-/// Runs the `evm.case` directives of a fixture at level 0 with plans captured, compiled as `mode`
+/// Fixtures whose expected result does not hold at a level for a reason other than the records:
+/// the stack check still runs there, and only the comparison of the result with the fixture's
+/// `evm.case` is left out. `narrow_evm_results.sntn` returns the words `0xff`, `0x2ff` and `0x3ff`
+/// where the case expects `0xff` three times, when it is compiled through `EvmCompile` at O1, Os
+/// or O2. The section bytes are the same with plans on and off (the byte-identity tests), so the
+/// records are not the reason.
+const RESULT_DIFFERS_AT_LEVEL: &[(&str, &[OptLevel])] = &[(
+    "narrow_evm_results.sntn",
+    &[OptLevel::O1, OptLevel::Os, OptLevel::O2],
+)];
+
+/// Runs the `evm.case` directives of a fixture at `level` with plans captured, compiled as `mode`
 /// says, and compares every step whose program counter has a stack with that stack. Returns `None`
-/// for a fixture that has no cases or is meant to fail compiling.
-fn check_fixture(name: &str, source: &str, mode: CompileMode) -> Option<Stats> {
+/// for a fixture that has no cases or is meant to fail compiling, and, above level 0, for a
+/// fixture whose result depends on the level.
+fn check_fixture(name: &str, source: &str, mode: CompileMode, level: OptLevel) -> Option<Stats> {
     let parsed = parse_sona(source);
     let stack_reach = evm_directives::parse_evm_config(&parsed.debug.module_comments)
         .unwrap_or_else(|error| panic!("{name}: {error}"))
@@ -759,23 +830,27 @@ fn check_fixture(name: &str, source: &str, mode: CompileMode) -> Option<Stats> {
     let expects_error = evm_directives::parse_evm_error(&parsed.debug.module_comments)
         .unwrap_or_else(|error| panic!("{name}: {error}"))
         .is_some();
+    let result_depends_on_level = RESULT_DEPENDS_ON_LEVEL
+        .iter()
+        .any(|file| name.ends_with(file));
     if cases.is_empty()
         || expects_error
         || SECTION_ENTRY_ALSO_CALLED
             .iter()
             .any(|file| name.ends_with(file))
+        || (result_depends_on_level && level != OptLevel::O0)
     {
         return None;
     }
 
-    let artifacts = compile_with_plans(name, parsed.module, mode, stack_reach);
+    let artifacts = compile_with_plans(name, parsed.module, mode, stack_reach, level);
     let artifact = artifacts
         .iter()
         .find(|artifact| artifact.object.0.as_str() == "Contract")
         .unwrap_or_else(|| panic!("{name}: missing `Contract` object"));
     let runtime = section(artifact, "runtime").unwrap_or_else(|| panic!("{name}: no runtime"));
     let runtime_plans = SectionPlans::new(runtime);
-    runtime_plans.assert_complete(name);
+    runtime_plans.assert_complete(name, level);
     let no_labels = HashMap::new();
 
     let mut total = Stats::default();
@@ -783,7 +858,7 @@ fn check_fixture(name: &str, source: &str, mode: CompileMode) -> Option<Stats> {
     let mut harness = match section(artifact, "init") {
         Some(init) => {
             let init_plans = SectionPlans::new(init);
-            init_plans.assert_complete(name);
+            init_plans.assert_complete(name, level);
             total.add_section(&init_plans);
             let checker = Checker::new(&init_plans, &no_labels);
             let (res, checker, harness) = EvmHarness::deploy_with_inspector(&init.bytes, checker);
@@ -800,10 +875,10 @@ fn check_fixture(name: &str, source: &str, mode: CompileMode) -> Option<Stats> {
     for case in &cases {
         let checker = Checker::new(&runtime_plans, &no_labels);
         let (res, checker) = harness.call_with_inspector(&case.calldata, checker);
-        if !RESULT_DEPENDS_ON_LEVEL
-            .iter()
-            .any(|file| name.ends_with(file))
-        {
+        let result_differs = RESULT_DIFFERS_AT_LEVEL.iter().any(|(file, levels)| {
+            name.ends_with(file) && levels.contains(&level) && mode == CompileMode::Public
+        });
+        if !result_depends_on_level && !result_differs {
             assert_case(case, &res, name);
         }
         total.add(&checker.finish(name, &format!("case `{}`", case.name)));
@@ -811,63 +886,179 @@ fn check_fixture(name: &str, source: &str, mode: CompileMode) -> Option<Stats> {
     Some(total)
 }
 
-fn record_stats(name: &str, mode: CompileMode, stats: &Stats) {
+fn record_stats(name: &str, mode: CompileMode, level: OptLevel, stats: &Stats) {
     // The comparison is not vacuous.
     assert!(
         stats.checked_steps > 0,
         "{name}: no step was compared: {stats:?}"
     );
-    // A block whose allocation the compiler could not confirm has no records, and a step that has
-    // no stack is a point the compiler should have described.
+    // A block whose allocation the compiler could not confirm has no records, at every level.
     assert!(
-        stats.unconfirmed_blocks == 0 && stats.steps_without_stack == 0,
-        "{name} ({}): {stats:?}",
+        stats.unconfirmed_blocks == 0,
+        "{name} ({}, {level:?}): {stats:?}",
         mode.label()
     );
+    // At level 0 every executed step of a function has a stack. Above it a point can lack one
+    // where the passes after lowering make one copy of code run on several paths.
+    if level == OptLevel::O0 {
+        assert!(
+            stats.steps_without_stack == 0,
+            "{name} ({}): {stats:?}",
+            mode.label()
+        );
+    }
+}
+
+/// Runs the corpus test of one family at one level.
+fn corpus(fixture: &Fixture<&str>, mode: CompileMode, level: OptLevel, needs_cases: bool) {
+    let stats = check_fixture(fixture.path(), fixture.content(), mode, level);
+    match (stats, needs_cases) {
+        (Some(stats), _) => record_stats(fixture.path(), mode, level, &stats),
+        (None, true)
+            if !RESULT_DEPENDS_ON_LEVEL
+                .iter()
+                .any(|file| fixture.path().ends_with(file)) =>
+        {
+            panic!("{}: has no evm.case directives", fixture.path())
+        }
+        (None, _) => {}
+    }
 }
 
 #[dir_test(
     dir: "$CARGO_MANIFEST_DIR/test_files/evm",
     glob: "*.sntn"
 )]
-fn stack_plans_match_execution_of_evm_fixtures(fixture: Fixture<&str>) {
-    let mode = CompileMode::Public;
-    if let Some(stats) = check_fixture(fixture.path(), fixture.content(), mode) {
-        record_stats(fixture.path(), mode, &stats);
-    }
-}
-
-#[dir_test(
-    dir: "$CARGO_MANIFEST_DIR/test_files/evm_execution",
-    glob: "*.sntn"
-)]
-fn stack_plans_match_execution_of_evm_execution_fixtures(fixture: Fixture<&str>) {
-    let mode = CompileMode::Public;
-    let stats = check_fixture(fixture.path(), fixture.content(), mode)
-        .unwrap_or_else(|| panic!("{}: has no evm.case directives", fixture.path()));
-    record_stats(fixture.path(), mode, &stats);
+fn stack_plans_match_execution_of_evm_fixtures_at_o0(fixture: Fixture<&str>) {
+    corpus(&fixture, CompileMode::Public, OptLevel::O0, false);
 }
 
 #[dir_test(
     dir: "$CARGO_MANIFEST_DIR/test_files/evm",
     glob: "*.sntn"
 )]
-fn stack_plans_match_execution_of_evm_fixtures_with_their_config(fixture: Fixture<&str>) {
-    let mode = CompileMode::FixtureConfig;
-    if let Some(stats) = check_fixture(fixture.path(), fixture.content(), mode) {
-        record_stats(fixture.path(), mode, &stats);
-    }
+fn stack_plans_match_execution_of_evm_fixtures_at_o1(fixture: Fixture<&str>) {
+    corpus(&fixture, CompileMode::Public, OptLevel::O1, false);
+}
+
+#[dir_test(
+    dir: "$CARGO_MANIFEST_DIR/test_files/evm",
+    glob: "*.sntn"
+)]
+fn stack_plans_match_execution_of_evm_fixtures_at_os(fixture: Fixture<&str>) {
+    corpus(&fixture, CompileMode::Public, OptLevel::Os, false);
+}
+
+#[dir_test(
+    dir: "$CARGO_MANIFEST_DIR/test_files/evm",
+    glob: "*.sntn"
+)]
+fn stack_plans_match_execution_of_evm_fixtures_at_o2(fixture: Fixture<&str>) {
+    corpus(&fixture, CompileMode::Public, OptLevel::O2, false);
 }
 
 #[dir_test(
     dir: "$CARGO_MANIFEST_DIR/test_files/evm_execution",
     glob: "*.sntn"
 )]
-fn stack_plans_match_execution_of_evm_execution_fixtures_with_their_config(fixture: Fixture<&str>) {
-    let mode = CompileMode::FixtureConfig;
-    let stats = check_fixture(fixture.path(), fixture.content(), mode)
-        .unwrap_or_else(|| panic!("{}: has no evm.case directives", fixture.path()));
-    record_stats(fixture.path(), mode, &stats);
+fn stack_plans_match_execution_of_evm_execution_fixtures_at_o0(fixture: Fixture<&str>) {
+    corpus(&fixture, CompileMode::Public, OptLevel::O0, true);
+}
+
+#[dir_test(
+    dir: "$CARGO_MANIFEST_DIR/test_files/evm_execution",
+    glob: "*.sntn"
+)]
+fn stack_plans_match_execution_of_evm_execution_fixtures_at_o1(fixture: Fixture<&str>) {
+    corpus(&fixture, CompileMode::Public, OptLevel::O1, true);
+}
+
+#[dir_test(
+    dir: "$CARGO_MANIFEST_DIR/test_files/evm_execution",
+    glob: "*.sntn"
+)]
+fn stack_plans_match_execution_of_evm_execution_fixtures_at_os(fixture: Fixture<&str>) {
+    corpus(&fixture, CompileMode::Public, OptLevel::Os, true);
+}
+
+#[dir_test(
+    dir: "$CARGO_MANIFEST_DIR/test_files/evm_execution",
+    glob: "*.sntn"
+)]
+fn stack_plans_match_execution_of_evm_execution_fixtures_at_o2(fixture: Fixture<&str>) {
+    corpus(&fixture, CompileMode::Public, OptLevel::O2, true);
+}
+
+#[dir_test(
+    dir: "$CARGO_MANIFEST_DIR/test_files/evm",
+    glob: "*.sntn"
+)]
+fn stack_plans_match_execution_of_evm_fixtures_with_their_config_at_o0(fixture: Fixture<&str>) {
+    corpus(&fixture, CompileMode::FixtureConfig, OptLevel::O0, false);
+}
+
+#[dir_test(
+    dir: "$CARGO_MANIFEST_DIR/test_files/evm",
+    glob: "*.sntn"
+)]
+fn stack_plans_match_execution_of_evm_fixtures_with_their_config_at_o1(fixture: Fixture<&str>) {
+    corpus(&fixture, CompileMode::FixtureConfig, OptLevel::O1, false);
+}
+
+#[dir_test(
+    dir: "$CARGO_MANIFEST_DIR/test_files/evm",
+    glob: "*.sntn"
+)]
+fn stack_plans_match_execution_of_evm_fixtures_with_their_config_at_os(fixture: Fixture<&str>) {
+    corpus(&fixture, CompileMode::FixtureConfig, OptLevel::Os, false);
+}
+
+#[dir_test(
+    dir: "$CARGO_MANIFEST_DIR/test_files/evm",
+    glob: "*.sntn"
+)]
+fn stack_plans_match_execution_of_evm_fixtures_with_their_config_at_o2(fixture: Fixture<&str>) {
+    corpus(&fixture, CompileMode::FixtureConfig, OptLevel::O2, false);
+}
+
+#[dir_test(
+    dir: "$CARGO_MANIFEST_DIR/test_files/evm_execution",
+    glob: "*.sntn"
+)]
+fn stack_plans_match_execution_of_evm_execution_fixtures_with_their_config_at_o0(
+    fixture: Fixture<&str>,
+) {
+    corpus(&fixture, CompileMode::FixtureConfig, OptLevel::O0, true);
+}
+
+#[dir_test(
+    dir: "$CARGO_MANIFEST_DIR/test_files/evm_execution",
+    glob: "*.sntn"
+)]
+fn stack_plans_match_execution_of_evm_execution_fixtures_with_their_config_at_o1(
+    fixture: Fixture<&str>,
+) {
+    corpus(&fixture, CompileMode::FixtureConfig, OptLevel::O1, true);
+}
+
+#[dir_test(
+    dir: "$CARGO_MANIFEST_DIR/test_files/evm_execution",
+    glob: "*.sntn"
+)]
+fn stack_plans_match_execution_of_evm_execution_fixtures_with_their_config_at_os(
+    fixture: Fixture<&str>,
+) {
+    corpus(&fixture, CompileMode::FixtureConfig, OptLevel::Os, true);
+}
+
+#[dir_test(
+    dir: "$CARGO_MANIFEST_DIR/test_files/evm_execution",
+    glob: "*.sntn"
+)]
+fn stack_plans_match_execution_of_evm_execution_fixtures_with_their_config_at_o2(
+    fixture: Fixture<&str>,
+) {
+    corpus(&fixture, CompileMode::FixtureConfig, OptLevel::O2, true);
 }
 
 /// A `black_box` whose operand is read again after it. The allocator copies the operand inside
@@ -898,9 +1089,14 @@ object @Contract {
 #[test]
 fn black_box_with_a_live_operand_has_records_that_match_execution() {
     for mode in [CompileMode::Public, CompileMode::FixtureConfig] {
-        let stats = check_fixture("black_box_live_operand", BLACK_BOX_LIVE_OPERAND, mode)
-            .expect("the module has a case");
-        record_stats("black_box_live_operand", mode, &stats);
+        let stats = check_fixture(
+            "black_box_live_operand",
+            BLACK_BOX_LIVE_OPERAND,
+            mode,
+            OptLevel::O0,
+        )
+        .expect("the module has a case");
+        record_stats("black_box_live_operand", mode, OptLevel::O0, &stats);
         assert_eq!(stats.missing, 0, "{stats:?}");
         assert_eq!(stats.blocks_without_start_record, 0, "{stats:?}");
     }
@@ -959,8 +1155,8 @@ fn a_frame_entry_with_a_max_in_the_block_prefix_has_records() {
     let mode = CompileMode::FixtureConfig;
     let mut joins = 0;
     for (name, source) in FRAME_ENTRY_FIXTURES {
-        let stats = check_fixture(name, source, mode).expect("the fixture has cases");
-        record_stats(name, mode, &stats);
+        let stats = check_fixture(name, source, mode, OptLevel::O0).expect("the fixture has cases");
+        record_stats(name, mode, OptLevel::O0, &stats);
         assert_eq!(stats.missing, 0, "{name}: {stats:?}");
         assert_eq!(stats.blocks_without_start_record, 0, "{name}: {stats:?}");
 
@@ -968,7 +1164,7 @@ fn a_frame_entry_with_a_max_in_the_block_prefix_has_records() {
         let stack_reach = evm_directives::parse_evm_config(&parsed.debug.module_comments)
             .unwrap_or_else(|error| panic!("{name}: {error}"))
             .stack_reach;
-        let artifacts = compile_with_plans(name, parsed.module, mode, stack_reach);
+        let artifacts = compile_with_plans(name, parsed.module, mode, stack_reach, OptLevel::O0);
         for artifact in &artifacts {
             for section in artifact.sections.values() {
                 joins += check_branch_joins(name, section);
@@ -991,7 +1187,13 @@ struct Run {
 /// Labels the named values of `source`, runs each of `runs` with the plans captured, and asserts
 /// that wherever a plan lists a label the real word at that place is the label's value in the
 /// run. Every label that a run supplies must be listed by some plan during the run.
-fn check_labelled(name: &str, source: &str, labelled: &[(&str, &str, u32)], runs: &[Run]) -> Stats {
+fn check_labelled(
+    name: &str,
+    source: &str,
+    labelled: &[(&str, &str, u32)],
+    runs: &[Run],
+    level: OptLevel,
+) -> Stats {
     let parsed = parse_sona(source);
     for &(func, value, label) in labelled {
         let func = parsed
@@ -1009,7 +1211,7 @@ fn check_labelled(name: &str, source: &str, labelled: &[(&str, &str, u32)], runs
         });
     }
 
-    let artifacts = compile_with_plans(name, parsed.module, CompileMode::Public, None);
+    let artifacts = compile_with_plans(name, parsed.module, CompileMode::Public, None, level);
     let artifact = &artifacts[0];
     let runtime = section(artifact, "runtime").expect("runtime section");
     let plans = SectionPlans::new(runtime);
@@ -1041,8 +1243,18 @@ fn check_labelled(name: &str, source: &str, labelled: &[(&str, &str, u32)], runs
             .copied()
             .filter(|label| !checker.observed_labels.contains(label))
             .collect();
+        // At level 0 every label that a run supplies is listed. Above it the passes of the
+        // optimizer can merge or fold values, so the labels that were observed are printed.
+        eprintln!(
+            "{name} at {level:?}, run {idx}: labels observed {:?}, never listed {missing:?}",
+            {
+                let mut observed: Vec<_> = checker.observed_labels.iter().copied().collect();
+                observed.sort_unstable();
+                observed
+            }
+        );
         assert!(
-            missing.is_empty(),
+            level != OptLevel::O0 || missing.is_empty(),
             "{name} run {idx}: labels {missing:?} were never listed by a plan\n{}",
             runtime
                 .observability
@@ -1078,10 +1290,9 @@ object @Contract {
 }
 "#;
 
-#[test]
-fn labelled_arithmetic_values_are_where_the_plan_lists_them() {
+fn labelled_arithmetic_values(level: OptLevel) -> Stats {
     // a = 7, b = 5: sum 12, product 84, difference 79, total 91.
-    let stats = check_labelled(
+    check_labelled(
         "arithmetic",
         ARITHMETIC,
         &[
@@ -1097,8 +1308,18 @@ fn labelled_arithmetic_values_are_where_the_plan_lists_them() {
             returns: 91,
             labels: vec![(1, 7), (2, 5), (3, 12), (4, 84), (5, 79), (6, 91)],
         }],
-    );
-    assert!(stats.label_checks >= 6, "{stats:?}");
+        level,
+    )
+}
+
+#[test]
+fn labelled_arithmetic_values_are_where_the_plan_lists_them() {
+    for level in LEVELS {
+        let stats = labelled_arithmetic_values(level);
+        if level == OptLevel::O0 {
+            assert!(stats.label_checks >= 6, "{stats:?}");
+        }
+    }
 }
 
 /// A call: the callee's plan lists the callee's own words above the return address.
@@ -1130,10 +1351,9 @@ object @Contract {
 }
 "#;
 
-#[test]
-fn labelled_values_of_a_callee_and_its_caller_are_where_the_plans_list_them() {
+fn labelled_callee_and_caller_values(level: OptLevel) -> Stats {
     // a = 7, b = 5: the callee computes 35, 42 and 37, and the caller adds a: 44.
-    let stats = check_labelled(
+    check_labelled(
         "call",
         CALL,
         &[
@@ -1162,9 +1382,19 @@ fn labelled_values_of_a_callee_and_its_caller_are_where_the_plans_list_them() {
                 (24, 44),
             ],
         }],
-    );
-    assert!(stats.label_checks >= 9, "{stats:?}");
-    assert!(stats.return_addresses > 0, "{stats:?}");
+        level,
+    )
+}
+
+#[test]
+fn labelled_values_of_a_callee_and_its_caller_are_where_the_plans_list_them() {
+    for level in LEVELS {
+        let stats = labelled_callee_and_caller_values(level);
+        if level == OptLevel::O0 {
+            assert!(stats.label_checks >= 9, "{stats:?}");
+            assert!(stats.return_addresses > 0, "{stats:?}");
+        }
+    }
 }
 
 /// A branch and a phi at a block with two predecessors.
@@ -1198,8 +1428,7 @@ object @Contract {
 }
 "#;
 
-#[test]
-fn labelled_values_across_a_branch_and_a_phi_are_where_the_plans_list_them() {
+fn labelled_values_across_a_branch(level: OptLevel) -> Stats {
     let labelled = [
         ("runtime", "v0", 1),
         ("runtime", "v1", 2),
@@ -1209,7 +1438,7 @@ fn labelled_values_across_a_branch_and_a_phi_are_where_the_plans_list_them() {
         ("runtime", "v6", 6),
         ("runtime", "v7", 7),
     ];
-    let stats = check_labelled(
+    check_labelled(
         "branch",
         BRANCH,
         &labelled,
@@ -1228,6 +1457,301 @@ fn labelled_values_across_a_branch_and_a_phi_are_where_the_plans_list_them() {
                 labels: vec![(1, 3), (2, 10), (3, 7), (5, 7), (6, 49), (7, 52)],
             },
         ],
+        level,
+    )
+}
+
+#[test]
+fn labelled_values_across_a_branch_and_a_phi_are_where_the_plans_list_them() {
+    for level in LEVELS {
+        let stats = labelled_values_across_a_branch(level);
+        if level == OptLevel::O0 {
+            assert!(stats.label_checks >= 12, "{stats:?}");
+        }
+    }
+}
+
+// ---- retained literals --------------------------------------------------
+
+/// Two ladders of sixteen steps. The two low nibbles of the first calldata word select where the
+/// steps of each ladder start, and each step feeds a phi in the next step. This is the program of
+/// `repeated_switches_from_ir` in `retain_literals.rs`, which retained literals shorten when the
+/// ladders are repeated and the runs target is low. With `wrapper` the ladders are in a private
+/// function that the entry calls after a check, so that the entry has room for a direct table.
+fn switch_ladders(wrapper: bool) -> String {
+    use std::fmt::Write;
+    let mut src = String::from(
+        r#"target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x100
+func public %entry() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+"#,
     );
-    assert!(stats.label_checks >= 12, "{stats:?}");
+    for base in [0, 16] {
+        let word = base * 4 + 1;
+        let digit = word + 1;
+        writeln!(
+            src,
+            "    v{word}.i256 = evm_calldata_load {}.i256;",
+            32 + base * 2
+        )
+        .unwrap();
+        let shifted = 200 + base;
+        writeln!(src, "    v{shifted}.i256 = shr {}.i256 v0;", base / 4).unwrap();
+        writeln!(src, "    v{digit}.i256 = and v{shifted} 15.i256;").unwrap();
+        write!(src, "    br_table v{digit} block{}", base + 16).unwrap();
+        for n in 0..15 {
+            write!(src, " ({n}.i256 block{})", base + n + 1).unwrap();
+        }
+        src.push_str(";\n");
+        for n in 0..16 {
+            let block = base + n + 1;
+            let mut value = word;
+            writeln!(src, "block{block}:").unwrap();
+            if n != 0 {
+                value = block * 4 - 1;
+                writeln!(
+                    src,
+                    "    v{value}.i256 = phi (v{word} block{base}) (v{} block{});",
+                    block * 4 - 4,
+                    block - 1
+                )
+                .unwrap();
+            }
+            if n == 15 {
+                writeln!(src, "    mstore {}.i256 v{value} i256;", base * 2 + 160).unwrap();
+                break;
+            }
+            writeln!(src, "    evm_mstore8 11.i256 {n}.i256;").unwrap();
+            writeln!(src, "    mstore 12.i256 v{value} i256;").unwrap();
+            writeln!(
+                src,
+                "    v{}.i256 = evm_keccak256 0.i256 32.i256;",
+                block * 4
+            )
+            .unwrap();
+            writeln!(src, "    jump block{};", block + 1).unwrap();
+        }
+    }
+    src.push_str(
+        "    mstore 224.i256 v0 i256;\n    evm_return 160.i256 96.i256;\n}\n\
+         object @Contract { section runtime { entry %entry; } }\n",
+    );
+    if wrapper {
+        src = src.replace(
+            "func public %entry() {",
+            r#"func public %entry() {
+block0:
+    v0.i256 = evm_call_value;
+    v1.i1 = eq v0 0.i256;
+    br v1 block2 block1;
+block1:
+    evm_revert 0.i256 0.i256;
+block2:
+    call %chains;
+    evm_stop;
+}
+func private %chains() {"#,
+        );
+    }
+    src
+}
+
+/// What one form of the ladders did over the runs.
+struct LadderForm {
+    bytes: Vec<u8>,
+    stats: Stats,
+    plans: SectionPlans,
+    /// The returned words of each run.
+    outputs: Vec<Vec<u8>>,
+}
+
+/// How a form of the ladders is compiled: the pipeline, and the runs target of the cost policy
+/// (none: the pipeline's own profile, which for `Os` is the size profile).
+#[derive(Clone, Copy, Debug)]
+struct LadderBuild {
+    pipeline: EvmOptPipeline,
+    runs: Option<RunsTarget>,
+    wrapper: bool,
+}
+
+/// Compiles the ladders as `build` says, labels the calldata words of the function that holds them
+/// (the first digit word by 1, the others by 2 and 3), and runs each of `digits` with the calldata
+/// `[digit, 1111, 2222]`. Every step with a stack is compared, and every label is checked against
+/// the word that the run supplied.
+fn run_switch_ladders(build: LadderBuild, digits: &[u64]) -> LadderForm {
+    let name = format!("switch ladders ({build:?})");
+    let parsed = parse_sona(&switch_ladders(build.wrapper));
+    let holder = if build.wrapper { "chains" } else { "entry" };
+    let func = parsed
+        .module
+        .funcs()
+        .into_iter()
+        .find(|&f| parsed.module.ctx.func_sig(f, |sig| sig.name() == holder))
+        .unwrap_or_else(|| panic!("{name}: no function `{holder}`"));
+    for (value, label) in [("v0", 1), ("v1", 2), ("v65", 3)] {
+        let value = parsed
+            .debug
+            .value(func, value)
+            .unwrap_or_else(|| panic!("{name}: no value `{value}`"));
+        parsed.module.func_store.modify(func, |function| {
+            function.dfg.add_value_label(value, ValueLabel(label));
+        });
+    }
+
+    let mut backend = evm_test_backend(build.pipeline, 16).with_stackify_trace_capture(true);
+    if let Some(runs) = build.runs {
+        backend = backend.with_cost_policy(EvmCostPolicy::for_target(runs));
+    }
+    let opts = CompileOptions {
+        emit_observability: true,
+        ..Default::default()
+    };
+    let artifacts = compile_all_objects(&parsed.module, &backend, &opts)
+        .unwrap_or_else(|errors| panic!("{name}: does not compile: {errors:?}"));
+    let runtime = section(&artifacts[0], "runtime").expect("runtime section");
+    let plans = SectionPlans::new(runtime);
+
+    let mut stats = Stats::default();
+    stats.add_section(&plans);
+    let mut outputs = Vec::new();
+    for &digit in digits {
+        let label_words: HashMap<u32, U256> = [(1, digit), (2, 1111), (3, 2222)]
+            .into_iter()
+            .map(|(label, word)| (label, U256::from(word)))
+            .collect();
+        let checker = Checker::new(&plans, &label_words);
+        let mut harness = EvmHarness::from_runtime(&runtime.bytes);
+        let (res, checker) =
+            harness.call_with_inspector(&calldata_words(&[digit, 1111, 2222]), checker);
+        let ExecutionResult::Success {
+            output: Output::Call(output),
+            ..
+        } = &res
+        else {
+            panic!("{name} digit {digit:#x}: unexpected result {res:?}");
+        };
+        outputs.push(output.to_vec());
+        stats.add(&checker.finish(&name, &format!("digit {digit:#x}")));
+    }
+    LadderForm {
+        bytes: runtime.bytes.clone(),
+        stats,
+        plans,
+        outputs,
+    }
+}
+
+impl LadderForm {
+    /// The executed steps without a stack, by function and block: the function name, the block,
+    /// the opcode count and whether the PC map places the opcode after a terminator of its block.
+    fn unstacked_by_block(&self) -> BTreeMap<(String, BlockId, bool), usize> {
+        let mut by_block = BTreeMap::new();
+        for (&pc, &count) in &self.stats.unstacked {
+            let (func, block) = self.plans.function_of_pc[&pc].clone();
+            *by_block
+                .entry((func, block, self.plans.placed.contains(&pc)))
+                .or_default() += count;
+        }
+        by_block
+    }
+}
+
+/// The ladders compiled with and without retained literals: the plans of every form agree with
+/// every executed step, the labelled words of the calldata are where the plans list them, and the
+/// forms return what the plain form returns. The corpus supplies no label, so it cannot tell a
+/// record that names the wrong value from a right one; this program gives records at the entries
+/// of blocks that several paths reach, in code that the passes after lowering rewrote.
+///
+/// The `Os` pipeline compiles this program, and its wrapper, to the same bytes as the `O2` forms
+/// with `Finite(200)` (243 and 251 bytes, the same plans), so it is not listed: a form that is the
+/// same program would add no coverage. The list holds one form per distinct program.
+///
+/// Every executed step of the plain form, of the compact form (one shared relative table) and of
+/// the outlined forms (one copy of the steps of both ladders, by a relative dispatch) has a stack.
+/// In the direct form the shared steps are placed in the entry function after its terminator
+/// and `%chains` jumps into them by a number: the steps themselves have no sound record, and the
+/// code of `%chains` after the jump is not followed (see the module documentation of
+/// `stack_plan.rs`). Exactly these steps lack a stack: the placed steps in the entry function, and
+/// the two blocks of `%chains` that follow the jumps (one after each ladder), none elsewhere.
+#[test]
+fn labelled_values_of_switch_ladders_are_where_the_plans_list_them() {
+    let digits = [0, 1, 7, 15, 16, 0x1f, 0x5a, 0xf0, 0xff];
+    let build = |pipeline, runs, wrapper| LadderBuild {
+        pipeline,
+        runs,
+        wrapper,
+    };
+    let o2 = EvmOptPipeline::O2;
+    let plain = run_switch_ladders(build(o2, Some(RunsTarget::MaxRuntime), false), &digits);
+    assert!(plain.stats.label_checks > 0, "{:?}", plain.stats);
+    assert_eq!(plain.stats.unconfirmed_blocks, 0);
+    assert_eq!(plain.stats.steps_without_stack, 0, "plain form");
+    eprintln!(
+        "switch ladders, plain: {} steps, {} without a stack, {} label checks",
+        plain.stats.steps, plain.stats.steps_without_stack, plain.stats.label_checks
+    );
+
+    let mut sizes = HashMap::new();
+    for (name, form, direct) in [
+        (
+            "compact (O2, Finite(1000))",
+            build(o2, Some(RunsTarget::Finite(1000)), false),
+            false,
+        ),
+        (
+            "outlined (O2, Finite(200))",
+            build(o2, Some(RunsTarget::Finite(200)), false),
+            false,
+        ),
+        (
+            "direct (O2, Finite(200), wrapper)",
+            build(o2, Some(RunsTarget::Finite(200)), true),
+            true,
+        ),
+    ] {
+        let result = run_switch_ladders(form, &digits);
+        assert_ne!(
+            result.bytes, plain.bytes,
+            "{name}: retained literals did not change the code"
+        );
+        assert!(result.stats.label_checks > 0, "{name}: {:?}", result.stats);
+        assert_eq!(result.stats.unconfirmed_blocks, 0, "{name}");
+        assert_eq!(result.outputs, plain.outputs, "{name}: a different result");
+        let by_block = result.unstacked_by_block();
+        eprintln!(
+            "switch ladders, {name}: {} bytes, {} steps, {} without a stack, {} label checks; \
+             without a stack by (function, block, placed): {by_block:?}",
+            result.bytes.len(),
+            result.stats.steps,
+            result.stats.steps_without_stack,
+            result.stats.label_checks
+        );
+        if direct {
+            // The placed steps, and the code of `%chains` after the jumps into them: the block
+            // that follows each ladder (blocks 31 and 62 of `%chains`, after the first and the
+            // second dispatch). A step without a stack anywhere else in `%chains` is a new loss.
+            let chains: Vec<BlockId> = by_block
+                .keys()
+                .filter(|(func, _, _)| func == "chains")
+                .map(|&(_, block, _)| block)
+                .collect();
+            assert_eq!(chains, [BlockId(31), BlockId(62)], "{name}: {by_block:?}");
+            for (func, _, placed) in by_block.keys() {
+                assert!(
+                    (func == "entry" && *placed) || (func == "chains" && !*placed),
+                    "{name}: steps of `{func}` have no stack: {by_block:?}"
+                );
+            }
+        } else {
+            assert_eq!(result.stats.steps_without_stack, 0, "{name}: {by_block:?}");
+        }
+        sizes.insert(name, result.bytes.len());
+    }
+    // Outlining makes the code smaller than the compact form.
+    assert!(
+        sizes["outlined (O2, Finite(200))"] < sizes["compact (O2, Finite(1000))"],
+        "{sizes:?}"
+    );
 }

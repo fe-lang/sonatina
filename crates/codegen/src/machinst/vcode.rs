@@ -127,6 +127,64 @@ pub enum StackCaptureFault {
     ContinuationInRecord,
 }
 
+/// What an opcode does, for recognizing a copy of it. `PUSH` of any width is one operation (`op`
+/// is `PUSH1`); a `PUSH` without relocation is keyed by its number (big-endian, no leading zero
+/// bytes, empty for zero) and a relocated `PUSH` by its label.
+///
+/// Capture only: see [`StackBoundaries`].
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct OpcodeKey {
+    pub op: u8,
+    pub imm: SmallVec<[u8; 8]>,
+    pub label: Option<Label>,
+}
+
+/// A word of a block-boundary stack of the reference code. Capture only.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum BoundaryWord {
+    Value(ValueId),
+    ReturnAddress,
+    /// The number that a `PUSH` without relocation pushes, when the allocator names no value for
+    /// the word.
+    Constant(U256),
+}
+
+/// A transfer that leaves a block of the reference code.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct BoundaryExit {
+    pub target: BlockId,
+    /// The position in the block's `code` just after the opcode that transfers (the block's
+    /// length for a fall-through).
+    pub at: usize,
+    /// The stack after the transferring opcode took its operands, bottom first.
+    pub stack: Vec<BoundaryWord>,
+}
+
+/// The block boundaries of the code right after lowering and the first peephole pass, before any
+/// pass that runs only above optimization level 0 (the reference code). The passes after it make
+/// one copy of code run on several paths; the records of the code as emitted compare each path
+/// with these boundaries to find which reference block it stands for.
+///
+/// Capture only: it is written once, after the first peephole pass, and read only when the
+/// records are derived. No pass reads it to make a code decision and no pass copies it. It is
+/// empty, and allocates nothing, when capture is off; the field itself still occupies space in
+/// `VCode`.
+#[derive(Default, Debug)]
+pub struct StackBoundaries {
+    /// Per reference block (a block whose start stack was checked, see
+    /// [`VCode::stack_checked_entries`]): the stack at its start, bottom first.
+    pub entries: FxHashMap<BlockId, Vec<BoundaryWord>>,
+    /// Per block: its opcodes in order with their keys (`None` when an opcode has no key: a
+    /// `Sym` or jump table relocation, and `PC`, which never equals anything).
+    pub code: FxHashMap<BlockId, Vec<(VCodeInst, Option<OpcodeKey>)>>,
+    /// Where each opcode of `code` is: its block and position.
+    pub position: FxHashMap<VCodeInst, (BlockId, usize)>,
+    /// Per reference block: the transfers that leave it.
+    pub exits: FxHashMap<BlockId, Vec<BoundaryExit>>,
+    /// Jumps to instruction labels inside a block, and call returns: (jump opcode, `JUMPDEST`).
+    pub internal_jumps: FxHashSet<(VCodeInst, VCodeInst)>,
+}
+
 pub struct VCode<Op> {
     pub insts: PrimaryMap<VCodeInst, Op>,
     pub inst_ir: SecondaryMap<VCodeInst, PackedOption<InstId>>,
@@ -179,6 +237,9 @@ pub struct VCode<Op> {
     /// listed has no entry in `stack_words`, `stack_join_words` and `stack_checked_entries`, so it
     /// has no records. Capture only.
     pub stack_capture_faults: Vec<(BlockId, Option<InstId>, StackCaptureFault)>,
+    /// The block boundaries of the reference code, for the records above optimization level 0.
+    /// Capture only, never read to make a code decision.
+    pub stack_boundaries: StackBoundaries,
 }
 
 impl<Op> VCode<Op> {
@@ -360,6 +421,7 @@ impl<Op> Default for VCode<Op> {
             stack_checked_entries: FxHashSet::default(),
             stack_join_words: FxHashMap::default(),
             stack_capture_faults: Vec::new(),
+            stack_boundaries: StackBoundaries::default(),
         }
     }
 }

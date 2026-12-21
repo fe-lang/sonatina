@@ -513,11 +513,14 @@ impl EvmCompiler {
     /// off, no trace is collected and no replay runs; some empty capture fields remain in the
     /// compiler's data structures.
     ///
-    /// Records are produced only at [`OptLevel::O0`], where the late cleanup profile is off. Above
-    /// it each function has an entry with no records and the count of blocks whose allocation could
-    /// not be confirmed, because the passes that run after lowering at higher levels change which
-    /// code runs in ways that the records do not follow, while the allocation is still checked
-    /// against the lowered code at every level. See
+    /// Records are produced at every optimization level, from the code as emitted. Above
+    /// [`OptLevel::O0`] a record can be missing, or list temporaries, where the passes that run after
+    /// lowering make one copy of code run on several paths. A record is derived under assumptions
+    /// about those passes and about jump table dispatch, and a function can have fewer records
+    /// than the placement rule calls for at any level (see the limits of the replay in
+    /// [`StackPlan`](crate::isa::evm::stack_plan::StackPlan)). The allocation is checked against
+    /// the lowered code at every level, and the count of blocks that could not be confirmed is
+    /// exported. See
     /// [`StackPlan`](crate::isa::evm::stack_plan::StackPlan) for what a record means, and
     /// [`SectionArtifact::stack_before`](crate::object::SectionArtifact::stack_before) for the
     /// stack before any opcode.
@@ -819,8 +822,9 @@ impl EvmCompile {
     }
 
     /// Export the operand stack records; see [`EvmCompiler::with_stack_plans`]. Has an effect
-    /// only together with [`Self::with_observability`], and records are produced at
-    /// [`OptLevel::O0`] only: above it each function has an entry with no records.
+    /// only together with [`Self::with_observability`]. Records are produced at every level; above
+    /// [`OptLevel::O0`] there are fewer records and more temporaries in code that the passes after
+    /// lowering share between paths.
     pub fn with_stack_plans(mut self, on: bool) -> Self {
         self.inner.backend = self.inner.backend.with_stack_plans(on);
         self

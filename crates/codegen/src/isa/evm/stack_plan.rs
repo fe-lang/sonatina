@@ -16,16 +16,16 @@
 //!
 //! # Scope
 //!
-//! Records are produced for code compiled at [`OptLevel::O0`](crate::OptLevel::O0), the level at
-//! which the late cleanup profile is off. Above level 0 each function has an entry with no records
-//! and the count of blocks whose allocation could not be confirmed (see
-//! [`StackPlan::unconfirmed_blocks`]), because the allocation is still checked there. Passes that
-//! run after lowering at higher levels change which code runs in ways that the derivation of the
-//! records does not follow: literal retention keeps extra words below the planned ones across
-//! several blocks, block and tail merging make one copy of code run on several paths, and outlined
-//! code and merged functions jump into and out of functions. A record that does not describe the
-//! code that runs would be silently wrong, so none is exported. Code that is outlined into a shared
-//! unit belongs to no function and has no records at any level.
+//! Records are produced at every optimization level. Above [`OptLevel::O0`](crate::OptLevel::O0)
+//! a record can be missing, or list temporaries where the passes that run after lowering make one
+//! copy of code run on several paths (see "Records and the passes after lowering"). Where a
+//! record is given, it is derived under the assumptions that "Records and the emitter's rewrites"
+//! and "Records and the passes after lowering" state; they are obligations on the passes and on
+//! the shape of jump table dispatch, and the execution tests are the guard. Records can also be
+//! missing at level 0, where the limits in "Limits of the replay" are reached. The count of
+//! blocks whose allocation the compiler could not confirm ([`StackPlan::unconfirmed_blocks`]) is
+//! exported at every level. Code that is outlined into a shared unit belongs to no function and
+//! has no records at any level.
 //!
 //! # What a stack word is
 //!
@@ -86,6 +86,85 @@
 //! allocator's stacks agree with the code it lowered. A block where they do not agree is counted
 //! in [`StackPlan::unconfirmed_blocks`] and has no records. That happens only through a defect of
 //! the compiler, and never panics.
+//!
+//! # Records and the passes after lowering
+//!
+//! A record is sound if, for every execution that reaches its opcode in an activation of its
+//! function, it has as many entries as the activation has words, a value entry holds the number
+//! that the value has in the execution of the code as planned that the execution stands for, the
+//! return address is the activation's, and a call continuation is the address that a callee
+//! returns to. A temporary claims nothing. The comparison is the code as planned, not the PC map:
+//! a record never claims a value because the PC map attributes an opcode to an instruction, only
+//! because the path provably runs the planned code that computes it.
+//!
+//! Above level 0, passes that run after lowering make one copy of code stand for several places
+//! of the planned code: duplicate terminal blocks are folded into one, a shared suffix of two
+//! blocks is kept once, the common tail of terminal blocks is outlined, a jump table is
+//! compressed, and literals are retained below the planned words. The compiler keeps, for each
+//! block of the code before those passes, the stack at its start and on each transfer that leaves
+//! it. It follows the control flow of the emitted code from the function's entry, and a path is
+//! believed to stand for a block of that code only when its stack equals a transfer of the block
+//! word for word (words that the reference does not have, such as retained literals, are allowed
+//! in one band), or when the code it runs has the same operations in the same order. Where
+//! several paths reach one opcode, the record lists what they agree on: words in which they
+//! differ are temporaries, and paths of different depths give no record.
+//!
+//! This is checked against the code and never assumed of a pass, except for two things: the
+//! obligation on the value of a surviving opcode (see "Records and the emitter's rewrites"), and
+//! one shape, a jump table word, which is followed through `BYTE`, `SHL` and `SHR` of its lanes.
+//! The analysis relies on these exact dispatch sequences (`index` is the selector):
+//!
+//! - `Abs16` table, 16 lanes of 16 bits in one word: `index; PUSH1 4; SHL; PUSH32 table; SWAP1;
+//!   SHL; PUSH1 240; SHR; JUMP`. The shift left by `16 * index` brings the lane to the top, and
+//!   the shift right by 240 leaves that lane alone.
+//! - `Rel8` table, 32 lanes of one byte: `PUSH32 table; index; BYTE; PC; ADD; JUMP` (the base
+//!   can also be a retained address pushed before the `ADD`). The byte at `index`, or zero, is
+//!   added to the base address.
+//!
+//! The replay takes the result of `BYTE`, `SHL` and `SHR` on a table to be one lane or zero. It
+//! assumes that the dispatch is one of the sequences above with an index below the number of
+//! lanes, which is what the compiler emits. It does not check the alignment or the amount of a
+//! shift, the width of the final extraction, or the range of the index. A table extraction
+//! outside these sequences is not validated: a destination reached through one can have a
+//! record that is not the stack of the path. A pass that is added later costs records or names,
+//! as long as it keeps the obligation above and computes with a table word only in the sequences
+//! above. The execution tests at every optimization level compare the record of every executed
+//! opcode with the real stack.
+//!
+//! What is lost above level 0:
+//!
+//! - Shared terminal code reached at several depths (folded duplicates, outlined common tails)
+//!   has no record, and a word that it computes is a temporary where the paths' values differ.
+//!   Paths rejoin with full records where the shared code jumps on.
+//! - Section units (outlined terminal code) belong to no function and have no records.
+//! - Code that a later pass rewrote after it was made to run on several paths makes those paths
+//!   lose their identities until the function ends.
+//! - Labels that the compiler cannot follow leave their targets without records: a jump table
+//!   word stored to memory, a computed jump, and a block or table address that a path carries
+//!   into code whose stack is not known or that a join or the collapse of many paths replaces by
+//!   another word. After a jump to a computed address, the `JUMPDEST`s that no label names are
+//!   unknown too.
+//! - Retained literals keep their records where the dispatch is relative (the shared table and
+//!   the shared outlined steps are followed by address). The shared steps that a pass places in
+//!   the entry function and that another function jumps into by a number have no records, and
+//!   neither has the caller's code after that jump: the steps run in another activation than the
+//!   one the PC map names.
+//!
+//! # Limits of the replay
+//!
+//! Two limits of the replay (`stack_replay`) apply at every optimization level, level 0 included.
+//! They lose records, never the other way, and neither is reported as a fault:
+//!
+//! - Visit budget. The analysis of one function gives up after 200,000 node visits and then knows
+//!   nothing: the function has no records at all. A function of that size, such as a straight
+//!   line of 200,001 successive `JUMPDEST` segments, is not covered.
+//! - Context limit. A point keeps at most 64 contexts, the paths that reach it with different
+//!   correspondences to the code as planned. Beyond that they are replaced by one lost context,
+//!   and the identities of words computed afterwards on those paths can be lost, even at equal
+//!   depth, until the function ends.
+//!
+//! So the records at level 0 are complete for functions within these limits and for jump tables
+//! of the sequences above. They are not complete for every function.
 //!
 //! # What is lost
 //!
@@ -195,9 +274,10 @@ pub enum StackEntry {
     /// The address a callee being called returns to. It is on the stack between the opcode that
     /// pushes it and the call's jump, and is listed when a record falls in between.
     CallContinuation,
-    /// A word that holds no machine value, such as an address being formed, a part of a constant
-    /// being built, the jump target of a branch, or an operand loaded for one opcode whose
-    /// identity the plan does not state. A consumer must treat it as "no location known" for every
+    /// A word that the record does not identify: it holds no machine value (an address being
+    /// formed, a part of a constant being built, the jump target of a branch, an operand loaded
+    /// for one opcode whose identity the plan does not state), or it holds different values on the
+    /// paths that reach this opcode. A consumer must treat it as "no location known" for every
     /// label.
     Temporary,
 }
@@ -215,7 +295,8 @@ pub struct StackValue {
     /// describes the listed value; a word kept for a removed boolean idiom can be listed as dead
     /// while the removed value is still read. The word is still on the stack and still holds the
     /// value. A dead value stays on the stack until the allocator pops it, which may be after this
-    /// opcode. Never set for a constant.
+    /// opcode. Never set for a constant. False when the compiler cannot tell for every path that
+    /// reaches this opcode.
     pub dead: bool,
     /// The value is an immediate. The word on the stack is a copy of the constant, which the
     /// allocator may keep for later uses.

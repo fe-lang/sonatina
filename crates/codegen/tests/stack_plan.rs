@@ -5,8 +5,8 @@
 //! and one checks the exported records of it. The corpus tests compile every fixture of
 //! `test_files/evm` and show three things. First, that attaching labels, and attaching labels and
 //! capturing stack plans, change neither the section bytes nor the PC map, at every optimization
-//! level. Second, that at level 0 the records are exported, and above it each function has an
-//! entry with no records. Third, that the compiler could confirm its own capture for every
+//! level. Second, that records are exported at every level: every section that has a function
+//! unit has records. Third, that the compiler could confirm its own capture for every
 //! function at every level (`unconfirmed_blocks` is 0): the derivation of the records replays the
 //! code as lowered and checks that the allocator's stack agrees with it at every instruction
 //! boundary. The corpus runs through `EvmCompile`, and a second family runs the fixtures that set
@@ -499,8 +499,8 @@ fn compile_by(
 /// plans, and with every value labelled and plans on. Section bytes and PC maps of the second
 /// and the third must equal the first, so labels alone and labels with plans are each shown not
 /// to change generated code. With plans off no record may appear. With them on, every function
-/// has a plan whose capture the compiler could confirm; records appear at level 0 and not above
-/// it, where the compiler gives none (see `StackPlan`).
+/// has a plan whose capture the compiler could confirm, and every section that has a function unit
+/// has records, at every level (see `StackPlan`).
 /// Returns whether the fixture compiled.
 fn assert_byte_identity(name: &str, source: &str, opt: OptLevel, path: Path) -> bool {
     let parsed = parse_module(source).unwrap_or_else(|error| panic!("{name}: {error:?}"));
@@ -528,20 +528,29 @@ fn assert_byte_identity(name: &str, source: &str, opt: OptLevel, path: Path) -> 
     let planned = compile_by(planned_module, opt, true, path)
         .unwrap_or_else(|error| panic!("{name}: fails with labels and plans: {error}"));
     let totals = assert_same_code(name, "labels, plans on", &plain, &planned);
-    // The comparison is not vacuous: every function has a plan at every level, and at level 0 the
-    // third compile did export records, while above it, where the compiler gives none, it did not.
+    // The comparison is not vacuous: every function has a plan at every level, and the third
+    // compile did export records.
     assert!(totals.functions > 0, "{name}: no function plan at {opt:?}");
-    if opt == OptLevel::O0 {
-        assert!(totals.records > 0, "{name}: no record was exported");
-    } else {
-        assert_eq!(
-            totals.records, 0,
-            "{name}: records were exported at {opt:?}"
-        );
-    }
+    assert!(
+        totals.records > 0,
+        "{name}: no record was exported at {opt:?}"
+    );
     for artifact in &planned {
         for section in artifact.sections.values() {
             let obs = section.observability.as_ref().expect("observability");
+            // Every section that has a function unit has records.
+            if obs
+                .pc_map
+                .iter()
+                .any(|entry| entry.unit.function().is_some())
+            {
+                assert!(
+                    obs.stack_plans
+                        .iter()
+                        .any(|function| !function.plan.stacks.is_empty()),
+                    "{name}: a section with a function unit has no record at {opt:?}"
+                );
+            }
             assert_json_nests(name, &obs.to_json());
         }
     }
