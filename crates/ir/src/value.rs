@@ -85,6 +85,9 @@ pub enum Immediate {
     I64(i64),
     I128(i128),
     I256(I256),
+    /// Raw IEEE-754 bits, retained so signed zero and NaN payloads survive IR round trips.
+    F32(u32),
+    F64(u64),
     EnumTag {
         enum_ty: CompoundTypeRef,
         value: I256,
@@ -101,6 +104,8 @@ impl Immediate {
             Self::I64(..) => Type::I64,
             Self::I128(..) => Type::I128,
             Self::I256(..) => Type::I256,
+            Self::F32(..) => Type::F32,
+            Self::F64(..) => Type::F64,
             Self::EnumTag { enum_ty, .. } => Type::EnumTag(*enum_ty),
         }
     }
@@ -168,6 +173,7 @@ impl Immediate {
             Self::I64(val) => Self::I64(val.swap_bytes()),
             Self::I128(val) => Self::I128(val.swap_bytes()),
             Self::I256(val) => Self::I256(I256::from_le_bytes(&val.to_u256().to_big_endian())),
+            Self::F32(_) | Self::F64(_) => panic!("byte swap requires an integer"),
             Self::EnumTag { .. } => panic!("enum tags have no byte order"),
         }
     }
@@ -183,6 +189,7 @@ impl Immediate {
             Self::I64(val) => val.leading_zeros(),
             Self::I128(val) => val.leading_zeros(),
             Self::I256(val) => val.to_u256().leading_zeros(),
+            Self::F32(_) | Self::F64(_) => panic!("bit count requires an integer"),
             Self::EnumTag { .. } => panic!("enum tags have no bit count"),
         };
         Self::from_i256(count.into(), self.ty())
@@ -199,6 +206,7 @@ impl Immediate {
             Self::I64(val) => val.trailing_zeros(),
             Self::I128(val) => val.trailing_zeros(),
             Self::I256(val) => val.to_u256().trailing_zeros(),
+            Self::F32(_) | Self::F64(_) => panic!("bit count requires an integer"),
             Self::EnumTag { .. } => panic!("enum tags have no bit count"),
         };
         Self::from_i256(count.into(), self.ty())
@@ -214,6 +222,7 @@ impl Immediate {
             Self::I64(val) => (val as u64).into(),
             Self::I128(val) => (val as u128).into(),
             Self::I256(val) => val,
+            Self::F32(_) | Self::F64(_) => panic!("integer extension requires an integer"),
             Self::EnumTag { value, .. } => value,
         };
 
@@ -227,7 +236,15 @@ impl Immediate {
     }
 
     pub fn bitcast(self, ty: Type) -> Self {
-        Self::from_i256(I256::from(self.unsigned_value()), ty)
+        match (self, ty) {
+            (value @ Self::F32(_), Type::F32) | (value @ Self::F64(_), Type::F64) => value,
+            (Self::I32(bits), Type::F32) => Self::F32(bits as u32),
+            (Self::F32(bits), Type::I32) => Self::I32(bits as i32),
+            (Self::I64(bits), Type::F64) => Self::F64(bits as u64),
+            (Self::F64(bits), Type::I64) => Self::I64(bits as i64),
+            (Self::F32(_) | Self::F64(_), _) => panic!("unsupported float bitcast target {ty:?}"),
+            _ => Self::from_i256(I256::from(self.unsigned_value()), ty),
+        }
     }
 
     pub fn imm_eq(self, rhs: Self) -> Self {
@@ -424,11 +441,21 @@ impl Immediate {
     }
 
     pub fn zero(ty: Type) -> Self {
+        match ty {
+            Type::F32 => return Self::F32(0),
+            Type::F64 => return Self::F64(0),
+            _ => {}
+        }
         let val = I256::zero();
         Self::from_i256(val, ty)
     }
 
     pub fn one(ty: Type) -> Self {
+        match ty {
+            Type::F32 => return Self::F32(1.0f32.to_bits()),
+            Type::F64 => return Self::F64(1.0f64.to_bits()),
+            _ => {}
+        }
         let val = I256::one();
         Self::from_i256(val, ty)
     }
@@ -446,7 +473,9 @@ impl Immediate {
             Type::I64 => Self::I64(i64::MIN),
             Type::I128 => Self::I128(i128::MIN),
             Type::I256 => Self::from_i256(I256::from(U256::one() << 255), Type::I256),
-            Type::EnumTag(_) | Type::Compound(_) | Type::Unit => unreachable!(),
+            Type::F32 | Type::F64 | Type::EnumTag(_) | Type::Compound(_) | Type::Unit => {
+                unreachable!()
+            }
         }
     }
 
@@ -461,7 +490,9 @@ impl Immediate {
             Type::I256 => {
                 Self::from_i256(I256::from((U256::one() << 255) - U256::one()), Type::I256)
             }
-            Type::EnumTag(_) | Type::Compound(_) | Type::Unit => unreachable!(),
+            Type::F32 | Type::F64 | Type::EnumTag(_) | Type::Compound(_) | Type::Unit => {
+                unreachable!()
+            }
         }
     }
 
@@ -502,6 +533,7 @@ impl Immediate {
             Self::I64(val) => val.into(),
             Self::I128(val) => val.into(),
             Self::I256(val) => val,
+            Self::F32(_) | Self::F64(_) => panic!("float immediate is not an integer"),
             Self::EnumTag { value, .. } => value,
         }
     }
@@ -753,6 +785,8 @@ where
             Self::I64(v) => write!(w, "{v}"),
             Self::I128(v) => write!(w, "{v}"),
             Self::I256(v) => write!(w, "{v}"),
+            Self::F32(bits) => write!(w, "0x{bits:08x}"),
+            Self::F64(bits) => write!(w, "0x{bits:016x}"),
             Self::EnumTag { value, .. } => write!(w, "{value}"),
         }
     }
@@ -774,6 +808,8 @@ impl fmt::Display for Immediate {
             Self::I64(v) => write!(f, "{v}"),
             Self::I128(v) => write!(f, "{v}"),
             Self::I256(v) => write!(f, "{v}"),
+            Self::F32(bits) => write!(f, "0x{bits:08x}"),
+            Self::F64(bits) => write!(f, "0x{bits:016x}"),
             Self::EnumTag { value, .. } => write!(f, "{value}"),
         }
     }

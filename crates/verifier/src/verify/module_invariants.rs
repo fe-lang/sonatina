@@ -141,15 +141,20 @@ pub(super) fn collect_module_invariants(
 
             let size_res = catch_unwind(AssertUnwindSafe(|| module.ctx.size_of(ty)));
             if !matches!(
-                size_res,
+                &size_res,
                 Ok(Ok(_)) | Ok(Err(TypeLayoutError::UnrepresentableType(_)))
             ) {
+                let message = if matches!(
+                    &size_res,
+                    Ok(Err(TypeLayoutError::UnsupportedType(Type::F32 | Type::F64)))
+                ) && matches!(module.ctx.triple.architecture, Architecture::Evm)
+                {
+                    "floating-point types are unsupported by the EVM target"
+                } else {
+                    "type layout computation failed"
+                };
                 report.push(
-                    Diagnostic::error(
-                        DiagnosticCode::InvalidTypeRef,
-                        "type layout computation failed",
-                        location.clone(),
-                    ),
+                    Diagnostic::error(DiagnosticCode::InvalidTypeRef, message, location.clone()),
                     cfg.max_diagnostics,
                 );
             }

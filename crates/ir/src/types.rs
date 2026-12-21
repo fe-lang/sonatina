@@ -319,6 +319,8 @@ pub enum Type {
     I64,
     I128,
     I256,
+    F32,
+    F64,
     EnumTag(CompoundTypeRef),
     Compound(CompoundTypeRef),
     #[default]
@@ -331,6 +333,10 @@ impl Type {
             self,
             Self::I1 | Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::I128 | Self::I256
         )
+    }
+
+    pub fn is_float(self) -> bool {
+        matches!(self, Self::F32 | Self::F64)
     }
 
     pub fn is_compound(self) -> bool {
@@ -424,6 +430,8 @@ where
             Type::I64 => write!(w, "i64"),
             Type::I128 => write!(w, "i128"),
             Type::I256 => write!(w, "i256"),
+            Type::F32 => write!(w, "f32"),
+            Type::F64 => write!(w, "f64"),
             Type::EnumTag(enum_ty) => {
                 write!(w, "enumtag(")?;
                 enum_ty.write(w, ctx)?;

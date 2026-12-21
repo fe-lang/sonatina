@@ -39,6 +39,12 @@ pub trait Interpret {
     // `type Members = All`
     type Members = (
         inst::arith::Neg,
+        inst::arith::Fneg,
+        inst::arith::Fadd,
+        inst::arith::Fsub,
+        inst::arith::Fmul,
+        inst::arith::Fdiv,
+        inst::arith::Fsqrt,
         inst::arith::Add,
         inst::arith::Uaddo,
         inst::arith::Uaddsat,
@@ -78,6 +84,9 @@ pub trait Interpret {
         inst::cast::PtrToInt,
         inst::cast::Bitcast,
         inst::cmp::Lt,
+        inst::cmp::Feq,
+        inst::cmp::Flt,
+        inst::cmp::Fle,
         inst::cmp::Gt,
         inst::cmp::Slt,
         inst::cmp::Sgt,
@@ -210,7 +219,9 @@ impl EvalValue {
             _ => {
                 let imm_ty = imm_ty(ctx, ty);
                 return match self {
-                    EvalValue::Unknown if imm_ty.is_integral() || imm_ty.is_enum_tag() => {
+                    EvalValue::Unknown
+                        if imm_ty.is_integral() || imm_ty.is_enum_tag() || imm_ty.is_float() =>
+                    {
                         EvalValue::Imm(Immediate::zero(imm_ty))
                     }
                     value => value,

@@ -108,6 +108,8 @@ pub fn opcode_cost(func: &Function, inst: InstId) -> EvmCost {
     match inst_ref.kind() {
         InstClassKind::Phi => EvmCost::ZERO,
         InstClassKind::Unary(kind) => match kind {
+            // Float instructions are absent from the EVM instruction set.
+            UnaryInstKind::Fneg | UnaryInstKind::Fsqrt => EvmCost::ZERO,
             UnaryInstKind::Not | UnaryInstKind::IsZero => EvmCost::new(3, 1),
             UnaryInstKind::Neg => EvmCost::new(5, 2),
             UnaryInstKind::Clz => EvmCost::new(5, 1),
@@ -115,6 +117,13 @@ pub fn opcode_cost(func: &Function, inst: InstId) -> EvmCost {
             UnaryInstKind::Bswap | UnaryInstKind::Ctz => EvmCost::new(30, 20),
         },
         InstClassKind::Binary(kind) => match kind {
+            BinaryInstKind::Fadd
+            | BinaryInstKind::Fsub
+            | BinaryInstKind::Fmul
+            | BinaryInstKind::Fdiv
+            | BinaryInstKind::Feq
+            | BinaryInstKind::Flt
+            | BinaryInstKind::Fle => EvmCost::ZERO,
             BinaryInstKind::Add
             | BinaryInstKind::Sub
             | BinaryInstKind::Shl

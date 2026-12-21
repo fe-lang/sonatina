@@ -540,6 +540,14 @@ pub(super) fn translate_bitcast(
             Ok(builder.ins().load(clif_ty, LOAD_FLAGS, value, 0))
         } else if builder.func.dfg.value_type(value) == clif_ty {
             Ok(value)
+        } else if matches!(
+            (from_ty, to_ty),
+            (Type::I32, Type::F32)
+                | (Type::F32, Type::I32)
+                | (Type::I64, Type::F64)
+                | (Type::F64, Type::I64)
+        ) {
+            Ok(builder.ins().bitcast(clif_ty, MemFlagsData::new(), value))
         } else {
             Err(format!(
                 "unsupported scalar bitcast: {from_ty:?} to {to_ty:?}"

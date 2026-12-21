@@ -120,6 +120,7 @@ fn zero_extend_immediate_to_i256(imm: Immediate) -> I256 {
         Immediate::I64(_) => 64,
         Immediate::I128(_) => 128,
         Immediate::I256(_) | Immediate::EnumTag { .. } => 256,
+        Immediate::F32(_) | Immediate::F64(_) => panic!("float immediate is unsupported on EVM"),
     };
     if bits < 256 {
         I256::from_u256(imm.as_i256().to_u256() & ((U256::one() << bits) - U256::one()))
@@ -297,6 +298,7 @@ fn immediate_bytes(imm: Immediate) -> SmallVec<[u8; 8]> {
         Immediate::I128(v) => shrink_bytes(&v.to_be_bytes()),
         Immediate::I256(v) => shrink_bytes(&v.to_u256().to_big_endian()),
         Immediate::EnumTag { value, .. } => shrink_bytes(&value.to_u256().to_big_endian()),
+        Immediate::F32(_) | Immediate::F64(_) => panic!("float immediate is unsupported on EVM"),
     }
 }
 

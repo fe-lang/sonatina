@@ -77,7 +77,7 @@ block_number =  { ASCII_DIGIT+ }
 value_name   = ${ "v" ~ ASCII_DIGIT+ }
 
 type_name          =  { primitive_type | ptr_type | objref_type | constref_type | enumtag_type | array_type | unit_type | struct_identifier | function_type }
-primitive_type     =  { "i8" | "i16" | "i32" | "i64" | "i128" | "i256" | "i1" }
+primitive_type     =  { "i8" | "i16" | "i32" | "i64" | "i128" | "i256" | "i1" | "f32" | "f64" }
 ptr_type           = ${ "*" ~ type_name }
 objref_type        = ${ "objref" ~ "<" ~ type_name ~ ">" }
 constref_type      = ${ "constref" ~ "<" ~ type_name ~ ">" }
@@ -130,6 +130,7 @@ value        =  { value_name | imm_number | zero | global_value }
 imm_number   = ${ number ~ "." ~ (primitive_type | enumtag_type) }
 global_value =  { gv_identifier }
 zero         = ${ "zero" ~ "." ~ type_name }
-number       = _{ hex | decimal }
+number       = _{ hex | float_decimal | decimal }
+float_decimal = @{ "-"? ~ ASCII_DIGIT+ ~ "." ~ ASCII_DIGIT+ ~ (("e" | "E") ~ ("+" | "-")? ~ ASCII_DIGIT+)? }
 decimal      = @{ "-"? ~ ASCII_DIGIT+ }
 hex          = @{ "0x" ~ ASCII_HEX_DIGIT+ }

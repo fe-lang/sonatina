@@ -844,6 +844,8 @@ pub enum IntType {
     I64,
     I128,
     I256,
+    F32,
+    F64,
 }
 
 impl From<IntType> for ir::Type {
@@ -856,6 +858,8 @@ impl From<IntType> for ir::Type {
             IntType::I64 => ir::Type::I64,
             IntType::I128 => ir::Type::I128,
             IntType::I256 => ir::Type::I256,
+            IntType::F32 => ir::Type::F32,
+            IntType::F64 => ir::Type::F64,
         }
     }
 }
@@ -960,6 +964,18 @@ impl FromSyntax<Error> for Value {
                 node.descend();
                 let mut txt = node.txt;
                 match node.rule {
+                    Rule::float_decimal => match ty {
+                        TypeKind::Int(IntType::F32) => {
+                            parse_dec!(node, |v: f32| Immediate::F32(v.to_bits()), f32, f32)
+                        }
+                        TypeKind::Int(IntType::F64) => {
+                            parse_dec!(node, |v: f64| Immediate::F64(v.to_bits()), f64, f64)
+                        }
+                        _ => {
+                            node.error(Error::NumberOutOfBounds(node.span));
+                            ValueKind::Error
+                        }
+                    },
                     Rule::decimal => match ty {
                         TypeKind::Int(IntType::I1) => imm_or_err(
                             node,
@@ -1004,6 +1020,12 @@ impl FromSyntax<Error> for Value {
                             }
                             imm_from_i256(i256)
                         }
+                        TypeKind::Int(IntType::F32) => {
+                            parse_dec!(node, |v: f32| Immediate::F32(v.to_bits()), f32, f32)
+                        }
+                        TypeKind::Int(IntType::F64) => {
+                            parse_dec!(node, |v: f64| Immediate::F64(v.to_bits()), f64, f64)
+                        }
                         _ => unreachable!(),
                     },
 
@@ -1025,6 +1047,8 @@ impl FromSyntax<Error> for Value {
                         TypeKind::Int(IntType::I128) => {
                             parse_hex!(node, Immediate::I128, i128)
                         }
+                        TypeKind::Int(IntType::F32) => parse_hex!(node, Immediate::F32, u32),
+                        TypeKind::Int(IntType::F64) => parse_hex!(node, Immediate::F64, u64),
                         TypeKind::Int(IntType::I256) | TypeKind::EnumTag(_) => {
                             let s = txt.strip_prefix('-');
                             let is_negative = s.is_some();
@@ -1078,6 +1102,8 @@ impl FromStr for IntType {
             "i64" => Ok(Self::I64),
             "i128" => Ok(Self::I128),
             "i256" => Ok(Self::I256),
+            "f32" => Ok(Self::F32),
+            "f64" => Ok(Self::F64),
             _ => Err(()),
         }
     }

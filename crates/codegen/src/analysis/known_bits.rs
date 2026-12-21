@@ -35,6 +35,9 @@ impl KnownBits {
 
     pub fn from_imm(imm: Immediate) -> Self {
         let ty = imm.ty();
+        if !supports_known_bits(ty) {
+            return Self::default();
+        }
         let ones = imm.as_i256().to_u256() & type_mask(ty);
         Self::normalized(ty, !ones, ones)
     }
@@ -368,6 +371,7 @@ impl KnownBitsQuery {
         };
         let arg_known = self.known_of(func, *arg);
         match kind {
+            UnaryInstKind::Fneg | UnaryInstKind::Fsqrt => KnownBits::unknown(ty),
             UnaryInstKind::IsZero => {
                 let arg_ty = self.value_ty(func, *arg);
                 if !supports_known_bits(arg_ty) {

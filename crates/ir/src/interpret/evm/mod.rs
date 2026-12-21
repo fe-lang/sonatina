@@ -13,7 +13,7 @@ fn bits_for_ty(ty: Type) -> u32 {
         Type::I128 => 128,
         Type::I256 => 256,
         Type::EnumTag(_) => unreachable!(),
-        Type::Compound(_) | Type::Unit => unreachable!(),
+        Type::F32 | Type::F64 | Type::Compound(_) | Type::Unit => unreachable!(),
     }
 }
 

@@ -236,3 +236,62 @@ func public %main() -> i32 {
     let mut machine = Machine::new(parsed.module);
     let _ = machine.run(main, vec![]);
 }
+
+#[test]
+fn interpreter_executes_float_arithmetic_and_nan_comparison() {
+    let source = r#"
+target = "x86_64-unknown-native"
+
+func public %arithmetic(v0.f64, v1.f64) -> (f64, f64, f64, f64, f64) {
+block0:
+    v2.f64 = fadd v0 v1;
+    v3.f64 = fsub v0 v1;
+    v4.f64 = fmul v0 v1;
+    v5.f64 = fdiv v0 v1;
+    v6.f64 = fsqrt v0;
+    return (v2, v3, v4, v5, v6);
+}
+
+func public %ordered(v0.f32, v1.f32) -> (i1, i1, i1) {
+block0:
+    v2.i1 = feq v0 v1;
+    v3.i1 = flt v0 v1;
+    v4.i1 = fle v0 v1;
+    return (v2, v3, v4);
+}
+"#;
+    let parsed = sonatina_parser::parse_module(source).unwrap();
+    let find = |name: &str| {
+        parsed
+            .module
+            .ctx
+            .declared_funcs
+            .iter()
+            .find_map(|entry| (entry.value().name() == name).then(|| *entry.key()))
+            .unwrap()
+    };
+    let arithmetic = find("arithmetic");
+    let ordered = find("ordered");
+    let mut machine = Machine::new(parsed.module);
+    let results = machine.run_results(
+        arithmetic,
+        vec![
+            EvalValue::Imm(Immediate::F64(9.0f64.to_bits())),
+            EvalValue::Imm(Immediate::F64(3.0f64.to_bits())),
+        ],
+    );
+    let expected =
+        [12.0f64, 6.0, 27.0, 3.0, 3.0].map(|value| EvalValue::Imm(Immediate::F64(value.to_bits())));
+    assert_eq!(results.as_slice(), expected);
+    let nan = EvalValue::Imm(Immediate::F32(f32::NAN.to_bits()));
+    assert_eq!(
+        machine
+            .run_results(ordered, vec![nan.clone(), nan])
+            .as_slice(),
+        &[
+            EvalValue::Imm(Immediate::I1(false)),
+            EvalValue::Imm(Immediate::I1(false)),
+            EvalValue::Imm(Immediate::I1(false)),
+        ]
+    );
+}

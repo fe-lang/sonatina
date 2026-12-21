@@ -114,7 +114,7 @@ pub(crate) fn integral_bit_width(ty: Type) -> Option<usize> {
         Type::I64 => Some(64),
         Type::I128 => Some(128),
         Type::I256 => Some(256),
-        Type::EnumTag(_) | Type::Compound(_) | Type::Unit => None,
+        Type::F32 | Type::F64 | Type::EnumTag(_) | Type::Compound(_) | Type::Unit => None,
     }
 }
 
@@ -126,7 +126,7 @@ fn integral_byte_width(ty: Type) -> Option<usize> {
         Type::I64 => Some(8),
         Type::I128 => Some(16),
         Type::I256 => Some(32),
-        Type::EnumTag(_) | Type::Compound(_) | Type::Unit => None,
+        Type::F32 | Type::F64 | Type::EnumTag(_) | Type::Compound(_) | Type::Unit => None,
     }
 }
 
@@ -493,6 +493,7 @@ fn fold_unary_with_facts(
     let arg = facts.known_imm(key.unary_arg()?)?;
     let result_ty = *key.result_tys().first()?;
     let result = match kind {
+        UnaryInstKind::Fneg | UnaryInstKind::Fsqrt => return None,
         UnaryInstKind::Neg => SimplifiedInst::one(SimplifiedResult::Const(-arg)),
         UnaryInstKind::Snego => {
             let (value, overflow) = arg.overflowing_sneg();
@@ -524,6 +525,13 @@ fn fold_binary_with_facts(
     let (lhs, rhs) = key.binary_args()?;
     let result_ty = *key.result_tys().first()?;
     let result = match kind {
+        BinaryInstKind::Fadd
+        | BinaryInstKind::Fsub
+        | BinaryInstKind::Fmul
+        | BinaryInstKind::Fdiv
+        | BinaryInstKind::Feq
+        | BinaryInstKind::Flt
+        | BinaryInstKind::Fle => return None,
         BinaryInstKind::Add => {
             let (lhs, rhs) = word_binary_imms(func, facts, lhs, rhs, result_ty)?;
             fold_result_imm(lhs + rhs, result_ty)?
@@ -1051,6 +1059,7 @@ pub(crate) fn simplify_unary_with_same_inner(
     same_inner_arg: impl Fn(ValueId, UnaryInstKind) -> Option<ValueId>,
 ) -> SimplifiedResult {
     match kind {
+        UnaryInstKind::Fneg | UnaryInstKind::Fsqrt => SimplifiedResult::NoChange,
         UnaryInstKind::Not | UnaryInstKind::Neg | UnaryInstKind::Bswap => same_inner_arg(arg, kind)
             .map(SimplifiedResult::Copy)
             .unwrap_or(SimplifiedResult::NoChange),
@@ -1072,6 +1081,13 @@ pub(crate) fn simplify_binary_with_facts(
     let rhs_imm = facts.known_imm(rhs);
 
     match kind {
+        BinaryInstKind::Fadd
+        | BinaryInstKind::Fsub
+        | BinaryInstKind::Fmul
+        | BinaryInstKind::Fdiv
+        | BinaryInstKind::Feq
+        | BinaryInstKind::Flt
+        | BinaryInstKind::Fle => {}
         BinaryInstKind::Add => {
             if lhs_imm.is_some_and(Immediate::is_zero) {
                 return SimplifiedResult::Copy(rhs);
