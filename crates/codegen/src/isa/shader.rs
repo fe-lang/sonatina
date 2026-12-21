@@ -2075,4 +2075,70 @@ func public %empty_entry() {
             "must be an external declaration",
         );
     }
+
+    #[test]
+    fn rejects_recursive_reference_types_without_overflow() {
+        for (source, needle) in [
+            (
+                r#"
+target = "shader-unknown-unknown"
+
+type @List = enum {
+    #Nil,
+    #Cons(i32, objref<@List>),
+};
+
+func public %entry() {
+    block0:
+        v0.objref<@List> = obj.alloc @List;
+        return;
+}
+"#,
+                "recursive shader type is unsupported",
+            ),
+            (
+                r#"
+target = "shader-unknown-unknown"
+
+type @Node = { i32, objref<@Node> };
+
+func public %entry() {
+    block0:
+        v0.objref<@Node> = obj.alloc @Node;
+        return;
+}
+"#,
+                "recursive shader type is unsupported",
+            ),
+            (
+                r#"
+target = "shader-unknown-unknown"
+
+type @Ping = { objref<@Pong> };
+type @Pong = { objref<@Ping> };
+
+func public %entry() {
+    block0:
+        v0.objref<@Ping> = obj.alloc @Ping;
+        return;
+}
+"#,
+                "recursive shader type is unsupported",
+            ),
+        ] {
+            let parsed = parse_module(source).unwrap();
+            let desc = ShaderStageDesc {
+                entry: lookup(&parsed.module, "entry"),
+                kind: StageKind::Compute {
+                    workgroup_size: [1, 1, 1],
+                },
+                bindings: vec![],
+                invocation: InvocationAccess::None,
+                buffer_ops: BTreeMap::new(),
+                fault: FaultContract::None,
+                profile: TargetProfile::default(),
+            };
+            assert_err_contains(compile_compute_stage(&parsed.module, &desc), needle);
+        }
+    }
 }

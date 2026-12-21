@@ -196,6 +196,7 @@ struct ShaderTypes {
     atomic_word: Option<Handle<Type>>,
     status_pointer: Option<Handle<Type>>,
     cache: HashMap<IrType, LayoutedType>,
+    visiting: HashSet<IrType>,
     enums: HashMap<IrType, EnumLayout>,
     constants: HashMap<GlobalVariableRef, Handle<Constant>>,
 }
@@ -217,6 +218,7 @@ impl ShaderTypes {
             atomic_word: None,
             status_pointer: None,
             cache: HashMap::new(),
+            visiting: HashSet::new(),
             enums: HashMap::new(),
             constants: HashMap::new(),
         }
@@ -281,7 +283,23 @@ impl ShaderTypes {
         if let Some(&cached) = self.cache.get(&ty) {
             return Ok(cached);
         }
+        if !self.visiting.insert(ty) {
+            return Err(format!("recursive shader type is unsupported: {ty:?}"));
+        }
 
+        let result = self.intern_uncached(ctx, module, ty);
+        self.visiting.remove(&ty);
+        let layout = result?;
+        self.cache.insert(ty, layout);
+        Ok(layout)
+    }
+
+    fn intern_uncached(
+        &mut self,
+        ctx: &ModuleCtx,
+        module: &mut Module,
+        ty: IrType,
+    ) -> Result<LayoutedType, String> {
         let layout = match ty.resolve_compound(ctx) {
             Some(CompoundType::ConstRef(target) | CompoundType::ObjRef(target)) => {
                 let inner = self.intern(ctx, module, target)?;
@@ -412,7 +430,6 @@ impl ShaderTypes {
             }
             _ => return Err(format!("unsupported shader value type: {ty:?}")),
         };
-        self.cache.insert(ty, layout);
         Ok(layout)
     }
 
