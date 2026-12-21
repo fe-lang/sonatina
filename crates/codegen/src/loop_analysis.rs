@@ -170,7 +170,7 @@ impl LoopTree {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Loop(u32);
 entity_impl!(Loop);
 
