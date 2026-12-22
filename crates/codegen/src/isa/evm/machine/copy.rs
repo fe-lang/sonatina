@@ -6,8 +6,9 @@ use sonatina_ir::{
 
 use crate::isa::evm::WORD_BYTES;
 
-/// Combine closed runs of full-word copies after memory placement. Grouped
-/// loads have MCOPY snapshot semantics even if their ranges overlap. Interleaved
+/// Remove adjacent identical word stores after memory placement and combine
+/// closed runs of full-word copies. Grouped loads have MCOPY snapshot
+/// semantics even if their ranges overlap. Interleaved
 /// copies require proven-disjoint absolute ranges. Only pure address arithmetic
 /// may intervene, and each loaded value must be consumed by its matching store.
 pub(crate) fn coalesce_machine_copies(func: &mut Function) -> bool {
@@ -15,7 +16,23 @@ pub(crate) fn coalesce_machine_copies(func: &mut Function) -> bool {
     let blocks: Vec<_> = func.layout.iter_block().collect();
     let mut changed = false;
     for block in blocks {
-        let insts: Vec<_> = func.layout.iter_inst(block).collect();
+        let mut insts: Vec<_> = func.layout.iter_inst(block).collect();
+        // Placement can make a malloc's free pointer update identical to an
+        // explicit store. Keep the first store, including its memory expansion.
+        insts.dedup_by(|later, earlier| {
+            let store = |inst| match isa.inst_set().resolve_inst(func.dfg.inst(inst)) {
+                EvmMachineInstKind::EvmMstore(s) => Some((*s.addr(), *s.value())),
+                _ => None,
+            };
+            if store(*later).is_some_and(|pair| Some(pair) == store(*earlier)) {
+                func.layout.remove_inst(*later);
+                func.erase_inst(*later);
+                changed = true;
+                true
+            } else {
+                false
+            }
+        });
         let mut start = 0;
         while start < insts.len() {
             if let Some((count, source, dest, len)) = copy_run(func, &isa, &insts[start..]) {
@@ -177,6 +194,34 @@ mod tests {
     use crate::isa::evm::machine::verify::verify_machine_function;
     use sonatina_parser::parse_module;
     use sonatina_verifier::{VerificationLevel, VerifierConfig, verify_module_or_panic};
+
+    #[test]
+    fn only_adjacent_identical_word_stores_collapse() {
+        let source = r#"
+target = "evm-ethereum-osaka"
+func public %entry() {
+block0:
+    evm_mstore 64.i256 800.i256;
+    evm_mstore 64.i256 800.i256;
+    evm_mstore 64.i256 800.i256;
+    evm_mstore 64.i256 832.i256;
+    evm_mstore 96.i256 832.i256;
+    evm_mstore8 96.i256 0.i256;
+    evm_mstore 96.i256 832.i256;
+    return;
+}"#;
+        let module = parse_module(source).unwrap().module;
+        let entry = module.funcs()[0];
+        module.func_store.modify(entry, |func| {
+            let block = func.layout.iter_block().next().unwrap();
+            let mut expected: Vec<_> = func.layout.iter_inst(block).collect();
+            expected.drain(1..3);
+            assert!(coalesce_machine_copies(func));
+            assert!(func.layout.iter_inst(block).eq(expected));
+            verify_machine_function(entry, func).unwrap();
+            assert!(!coalesce_machine_copies(func));
+        });
+    }
 
     #[test]
     fn machine_copy_snapshots_match_affine_addresses_and_keep_live_arithmetic() {
