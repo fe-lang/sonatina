@@ -279,7 +279,8 @@ impl ModuleLinker {
                             | crate::object::Directive::Include(func) => {
                                 *func = ref_map.lookup_func(*func);
                             }
-                            crate::object::Directive::Data(gv) => {
+                            crate::object::Directive::Data(gv)
+                            | crate::object::Directive::Trailer(gv) => {
                                 *gv = ref_map.lookup_gv(*gv);
                             }
                             crate::object::Directive::Embed(_) => {}

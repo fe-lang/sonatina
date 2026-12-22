@@ -974,11 +974,13 @@ pub fn collect_runtime_sections(module: &Module) -> Vec<RuntimeSectionInfo> {
             let mut includes: Vec<FuncRef> = Vec::new();
             let mut data_gvs: Vec<GlobalVariableRef> = Vec::new();
             let mut embeds: Vec<(String, String)> = Vec::new();
+            let mut trailer: Option<GlobalVariableRef> = None;
             for directive in &section.directives {
                 match directive {
                     Directive::Entry(f) => entry = Some(*f),
                     Directive::Include(f) => includes.push(*f),
                     Directive::Data(gv) => data_gvs.push(*gv),
+                    Directive::Trailer(gv) => trailer = Some(*gv),
                     Directive::Embed(embed) => match &embed.source {
                         SectionRef::Local(sec) => {
                             embeds.push((obj_name.clone(), sec.0.to_string()));
@@ -1003,7 +1005,8 @@ pub fn collect_runtime_sections(module: &Module) -> Vec<RuntimeSectionInfo> {
             roots.sort_unstable();
             roots.dedup();
             let mut data_bytes = 0usize;
-            for gv in membership.globals {
+            // The trailer's bytes end the section, but code doesn't reach them.
+            for gv in membership.globals.into_iter().chain(trailer) {
                 if let Ok(bytes) = encode_gv_initializer_to_bytes(&module.ctx, gv) {
                     data_bytes = data_bytes.saturating_add(bytes.len());
                 }
