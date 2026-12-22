@@ -280,23 +280,56 @@ fn prune_redundant_opcode_sequences_impl(
                 i += 3;
                 continue;
             }
+            // Both 0 == x and unsigned 1 > x test whether x is zero.
             if i + 1 < insts.len() {
                 let push = insts[i];
-                let eq = insts[i + 1];
-                if !label_targets.contains(&push)
+                let cmp = insts[i + 1];
+                let zero_test_literal = match vcode.insts[cmp] {
+                    OpCode::EQ => Some(U256::zero()),
+                    OpCode::GT => Some(U256::one()),
+                    _ => None,
+                };
+                if zero_test_literal.is_some()
+                    && !label_targets.contains(&push)
                     && vcode.fixups.get(push).is_none()
-                    && push_immediate_u256(vcode, push) == Some(U256::zero())
-                    && is_plain_inst(vcode, &label_targets, eq)
-                    && (vcode.insts[eq] as u8) == (OpCode::EQ as u8)
+                    && push_immediate_u256(vcode, push) == zero_test_literal
+                    && is_plain_inst(vcode, &label_targets, cmp)
                 {
-                    if vcode.inst_ir[push] != vcode.inst_ir[eq] {
-                        vcode.inst_ir[eq] = None.into();
+                    if vcode.inst_ir[push] != vcode.inst_ir[cmp] {
+                        vcode.inst_ir[cmp] = None.into();
                     }
-                    vcode.insts[eq] = OpCode::ISZERO;
-                    kept.push(eq);
+                    vcode.insts[cmp] = OpCode::ISZERO;
+                    kept.push(cmp);
                     i += 2;
                     continue;
                 }
+            }
+
+            // With the top first, PUSH c; SWAP1; SWAP2 takes [a,b] to
+            // [b,c,a]. SWAP1; PUSH c gives [c,b,a], so reverse the test.
+            if let &[push, first, second, cmp, ..] = &insts[i..]
+                && matches!(vcode.insts[first], OpCode::SWAP1)
+                && matches!(vcode.insts[second], OpCode::SWAP2)
+                && matches!(
+                    classify_stack_opcode_peephole_op(vcode, &label_targets, push),
+                    Some(StackPeepholeOp::Push)
+                )
+                && [first, second, cmp]
+                    .into_iter()
+                    .all(|inst| is_plain_inst(vcode, &label_targets, inst))
+                && let Some(reversed) = match vcode.insts[cmp] {
+                    OpCode::GT => Some(OpCode::LT),
+                    OpCode::LT => Some(OpCode::GT),
+                    OpCode::SGT => Some(OpCode::SLT),
+                    OpCode::SLT => Some(OpCode::SGT),
+                    OpCode::EQ => Some(OpCode::EQ),
+                    _ => None,
+                }
+            {
+                vcode.insts[cmp] = reversed;
+                kept.extend([first, push, cmp]);
+                i += 4;
+                continue;
             }
 
             if i + 3 < insts.len() {
@@ -1528,6 +1561,87 @@ mod tests {
             let label = code.labels.push(Label::Insn(insts[target]));
             let push = code.add_inst_to_block(PUSH0, None, b);
             code.fixups.insert((push, VCodeFixup::Label(label)));
+            let before = block_ops(&code, b);
+            prune_redundant_opcode_sequences(&mut code, &[b]);
+            assert_eq!(block_ops(&code, b), before);
+        }
+    }
+
+    #[test]
+    fn prune_reverses_comparison_after_literal_and_two_swaps() {
+        use OpCode::*;
+        let b = BlockId(0);
+        for (op, reversed) in [(GT, LT), (LT, GT), (SGT, SLT), (SLT, SGT), (EQ, EQ)] {
+            let mut code = VCode::default();
+            let literal = push_imm(&mut code, b, &[0x12, 0x34]);
+            let swap = code.add_inst_to_block(SWAP1, None, b);
+            code.add_inst_to_block(SWAP2, None, b);
+            let cmp = code.add_inst_to_block(op, None, b);
+            prune_redundant_opcode_sequences(&mut code, &[b]);
+            assert_eq!(
+                code.block_insns(b).collect::<Vec<_>>(),
+                [swap, literal, cmp]
+            );
+            assert_eq!(code.insts[cmp] as u8, reversed as u8);
+        }
+    }
+
+    #[test]
+    fn prune_folds_unsigned_one_greater_than_to_iszero() {
+        use OpCode::*;
+        let b = BlockId(0);
+        let ops = |ops: &[OpCode]| ops.iter().map(|&op| op as u8).collect::<Vec<_>>();
+        for (literal, tail, expected) in [
+            (1, &[GT][..], &[ISZERO][..]),
+            // x < 1 with the literal below x: the reversal exposes the fold.
+            (1, &[SWAP1, SWAP2, LT], &[SWAP1, ISZERO]),
+            (2, &[GT], &[PUSH1, GT]),
+            // 1 < x is not a zero test, and signed 1 > x holds for negative x.
+            (1, &[LT], &[PUSH1, LT]),
+            (1, &[SGT], &[PUSH1, SGT]),
+        ] {
+            let mut code = VCode::default();
+            push_imm(&mut code, b, &[literal]);
+            for &op in tail {
+                code.add_inst_to_block(op, None, b);
+            }
+            prune_redundant_opcode_sequences(&mut code, &[b]);
+            assert_eq!(block_ops(&code, b), ops(expected));
+        }
+    }
+
+    #[test]
+    fn prune_keeps_labeled_one_greater_than() {
+        let b = BlockId(0);
+        for labeled in 0..2 {
+            let mut code = VCode::default();
+            let push = push_imm(&mut code, b, &[1]);
+            let gt = code.add_inst_to_block(OpCode::GT, None, b);
+            let label = code.labels.push(Label::Insn([push, gt][labeled]));
+            let target = code.add_inst_to_block(OpCode::PUSH0, None, b);
+            code.fixups.insert((target, VCodeFixup::Label(label)));
+            let before = block_ops(&code, b);
+            prune_redundant_opcode_sequences(&mut code, &[b]);
+            assert_eq!(block_ops(&code, b), before);
+        }
+    }
+
+    #[test]
+    fn prune_keeps_labeled_comparisons_relocations_and_subtraction() {
+        use OpCode::*;
+        let b = BlockId(0);
+        for case in 0..6 {
+            let mut code = VCode::default();
+            let op = if case == 5 { SUB } else { GT };
+            let insts = [PUSH0, SWAP1, SWAP2, op].map(|op| code.add_inst_to_block(op, None, b));
+            if case < 4 {
+                let label = code.labels.push(Label::Insn(insts[case]));
+                let push = code.add_inst_to_block(PUSH0, None, b);
+                code.fixups.insert((push, VCodeFixup::Label(label)));
+            } else if case == 4 {
+                let label = code.labels.push(Label::Block(b));
+                code.fixups.insert((insts[0], VCodeFixup::Label(label)));
+            }
             let before = block_ops(&code, b);
             prune_redundant_opcode_sequences(&mut code, &[b]);
             assert_eq!(block_ops(&code, b), before);

@@ -6,9 +6,9 @@ input_file: test_files/evm/loops.sntn
 evm.config: stack_reach=16 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false opt=2
 
 object: Contract
-  section init: 527 bytes
-  section runtime: 507 bytes
-  total: 1034 bytes
+  section init: 523 bytes
+  section runtime: 503 bytes
+  total: 1026 bytes
 
 functions:
   mem: global_dyn_base=0x100 arena_base=0xa0 scratch_peak_words=0 stable_chain_peak_words=3
@@ -20,12 +20,12 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=3 abs_words_end=0
 
 evm:
-  deploy: success reason=Return gas_used=163000 gas_refunded=0 logs=0 output=create len=507 addr=0xbd770416a3345f91e4b34576cb804a576fa48eb1
+  deploy: success reason=Return gas_used=162136 gas_refunded=0 logs=0 output=create len=503 addr=0xbd770416a3345f91e4b34576cb804a576fa48eb1
   case counter: calldata_len=36 success reason=Return gas_used=24418 gas_refunded=0 logs=0 output=call len=32 tx_gas=21204 runtime_gas=3214
-  case sum: calldata_len=36 success reason=Return gas_used=30238 gas_refunded=0 logs=0 output=call len=32 tx_gas=21204 runtime_gas=9034
+  case sum: calldata_len=36 success reason=Return gas_used=30235 gas_refunded=0 logs=0 output=call len=32 tx_gas=21204 runtime_gas=9031
   case xor_loop: calldata_len=68 success reason=Return gas_used=26580 gas_refunded=0 logs=0 output=call len=32 tx_gas=21344 runtime_gas=5236
   case counter_unchecked: calldata_len=36 success reason=Return gas_used=24401 gas_refunded=0 logs=0 output=call len=32 tx_gas=21204 runtime_gas=3197
-  case sum_unchecked: calldata_len=36 success reason=Return gas_used=26007 gas_refunded=0 logs=0 output=call len=32 tx_gas=21204 runtime_gas=4803
+  case sum_unchecked: calldata_len=36 success reason=Return gas_used=26004 gas_refunded=0 logs=0 output=call len=32 tx_gas=21204 runtime_gas=4800
   case xor_loop_unchecked: calldata_len=68 success reason=Return gas_used=26597 gas_refunded=0 logs=0 output=call len=32 tx_gas=21344 runtime_gas=5253
 
 
@@ -185,8 +185,7 @@ __Bench_runtime:
     JUMP
     JUMPDEST
     DUP1  // v86.i256 = gt v77 v65;
-    PUSH1 0x1 (1)
-    GT
+    ISZERO
     PUSH1 block83  // br v86 block83 block82;
     JUMPI
   block82:
@@ -258,8 +257,7 @@ __Bench_runtime:
     JUMP
     JUMPDEST
     DUP1  // v32.i256 = gt v77 v31;
-    PUSH1 0x1 (1)
-    GT
+    ISZERO
     PUSH1 block71  // br v32 block71 block70;
     JUMPI
   block70:
