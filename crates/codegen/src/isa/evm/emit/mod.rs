@@ -36,6 +36,7 @@ use super::{
         verify::verify_machine_function,
     },
     opcode::OpCode,
+    stack_replay::{capture_boundaries, identify_words},
 };
 
 pub(crate) struct EvmMachineFunctionLowering<'a> {
@@ -245,12 +246,26 @@ impl<'a> EvmMachineFunctionLowering<'a> {
                     .map_err(|e| format!("{e:?}"))
             })?
         };
+        if let Some(planned) = &self.function_plan.planned_stacks {
+            let _span = trace_span!(
+                "sonatina.codegen.evm.lower_prepared_machine_function.identify_stack_words"
+            )
+            .entered();
+            identify_words(&mut vcode, &emitted_block_order, planned, func);
+        }
         {
             let _span = trace_span!(
                 "sonatina.codegen.evm.lower_prepared_machine_function.prune_redundant_opcodes"
             )
             .entered();
             prune_redundant_opcode_sequences(&mut vcode, &emitted_block_order);
+        }
+        if let Some(planned) = &self.function_plan.planned_stacks {
+            let _span = trace_span!(
+                "sonatina.codegen.evm.lower_prepared_machine_function.capture_stack_boundaries"
+            )
+            .entered();
+            capture_boundaries(&mut vcode, &emitted_block_order, planned);
         }
         if self.backend.late_cleanup_profile != LateCleanupProfile::Off {
             let _span = trace_span!(

@@ -393,6 +393,7 @@ pub struct EvmCompiler {
     emit_observability: bool,
     emit_lowering: bool,
     emit_geas: bool,
+    emit_stack_plans: bool,
     cost_policy: Option<EvmCostPolicy>,
     max_runtime_bytes_override: Option<Option<usize>>,
     #[cfg(test)]
@@ -498,6 +499,33 @@ impl EvmCompiler {
     #[cfg(test)]
     pub(crate) fn with_test_initial_runtime_budget(mut self, budget: usize) -> Self {
         self.test_initial_runtime_budget = Some(budget);
+        self
+    }
+
+    /// Export the operand stack before selected opcodes of every function in
+    /// [`SectionObservability::stack_plans`](crate::object::SectionObservability::stack_plans),
+    /// keyed by program counter.
+    ///
+    /// The records only appear in observability data, so this has an effect only together with
+    /// [`Self::with_observability`]: without it nothing is captured. Capturing records what the
+    /// stack allocator decided and does not change a decision: section bytes and PC maps are the
+    /// same with it on and off, which the tests check over the EVM test fixtures. When capture is
+    /// off, no trace is collected and no replay runs; some empty capture fields remain in the
+    /// compiler's data structures.
+    ///
+    /// Records are produced at every optimization level, from the code as emitted. Above
+    /// [`OptLevel::O0`] a record can be missing, or list temporaries, where the passes that run after
+    /// lowering make one copy of code run on several paths. A record is derived under assumptions
+    /// about those passes and about jump table dispatch, and a function can have fewer records
+    /// than the placement rule calls for at any level (see the limits of the replay in
+    /// [`StackPlan`](crate::isa::evm::stack_plan::StackPlan)). The allocation is checked against
+    /// the lowered code at every level, and the count of blocks that could not be confirmed is
+    /// exported. See
+    /// [`StackPlan`](crate::isa::evm::stack_plan::StackPlan) for what a record means, and
+    /// [`SectionArtifact::stack_before`](crate::object::SectionArtifact::stack_before) for the
+    /// stack before any opcode.
+    pub fn with_stack_plans(mut self, on: bool) -> Self {
+        self.emit_stack_plans = on;
         self
     }
 }
@@ -677,7 +705,8 @@ impl Backend for EvmCompiler {
             None
         };
         let backend = evm_backend_for_module(module, options.opt_level, policy, max_runtime_bytes)?
-            .with_lowering_record(self.emit_lowering);
+            .with_lowering_record(self.emit_lowering)
+            .with_stackify_trace_capture(self.emit_stack_plans && self.emit_observability);
         let opts = CompileOptions {
             emit_symtab: self.emit_symbol_table,
             emit_observability: self.emit_observability,
@@ -696,7 +725,8 @@ impl Backend for EvmCompiler {
         let fallback_policy = EvmCostPolicy::min_size().with_max_runtime_bytes(None);
         let backend =
             evm_backend_for_module(module, options.opt_level, Some(fallback_policy), None)?
-                .with_lowering_record(self.emit_lowering);
+                .with_lowering_record(self.emit_lowering)
+                .with_stackify_trace_capture(self.emit_stack_plans && self.emit_observability);
         let opts = CompileOptions {
             emit_symtab: self.emit_symbol_table,
             emit_observability: self.emit_observability,
@@ -788,6 +818,15 @@ impl EvmCompile {
 
     pub fn with_observability(mut self, on: bool) -> Self {
         self.inner.backend = self.inner.backend.with_observability(on);
+        self
+    }
+
+    /// Export the operand stack records; see [`EvmCompiler::with_stack_plans`]. Has an effect
+    /// only together with [`Self::with_observability`]. Records are produced at every level; above
+    /// [`OptLevel::O0`] there are fewer records and more temporaries in code that the passes after
+    /// lowering share between paths.
+    pub fn with_stack_plans(mut self, on: bool) -> Self {
+        self.inner.backend = self.inner.backend.with_stack_plans(on);
         self
     }
 

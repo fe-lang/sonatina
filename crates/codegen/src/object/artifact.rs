@@ -1,9 +1,12 @@
-use crate::machinst::vcode::{SectionCodeUnitId, VCodeInst};
+use crate::{
+    isa::evm::stack_plan::{OpcodeStack, StackEntry, StackPlan},
+    machinst::vcode::{SectionCodeUnitId, VCodeInst},
+};
 use cranelift_entity::EntityRef;
 use indexmap::IndexMap;
 use rustc_hash::FxHashMap;
 use sonatina_ir::{
-    BlockId, GlobalVariableRef, InstId,
+    BlockId, GlobalVariableRef, InstId, ValueLabel,
     module::FuncRef,
     object::{EmbedSymbol, ObjectName, SectionName},
 };
@@ -11,7 +14,12 @@ use std::fmt::Write as _;
 
 use super::lowering::SectionLowering;
 
-pub const OBSERVABILITY_SCHEMA_VERSION: &str = "0.3.0";
+/// The version of the observability text and JSON schema.
+///
+/// - 0.4.0 adds [`SectionObservability::stack_plans`]: per function, the operand stack before
+///   selected opcodes, keyed by program counter, with the `stack_plan` text lines and the
+///   `stack_plans` JSON field.
+pub const OBSERVABILITY_SCHEMA_VERSION: &str = "0.4.0";
 
 /// The owner of a PC-map range.
 ///
@@ -212,6 +220,104 @@ pub struct PcMapEntry {
     pub attribution: PcAttribution,
 }
 
+/// The operand stack records of one function unit of a section.
+///
+/// `func` is the function of a [`PcMapUnit::Function`], and the records in [`Self::plan`] are
+/// keyed by program counter, the same `pc_start` as the entries of the PC map. See [`StackPlan`]
+/// for what a record means and for its scope.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FunctionStackPlan {
+    pub func: FuncRef,
+    pub func_name: String,
+    pub plan: StackPlan,
+}
+
+impl FunctionStackPlan {
+    /// One `stack_plan` line per function (with the number of records and of unconfirmed blocks),
+    /// then a line per record. An entry is `v<id>`, `<RET>`,
+    /// `<CALLRET>` or `<TMP>`; a value has `:dead` and `:const` when flagged and `@<label>` for
+    /// each label.
+    fn write_text(&self, out: &mut String) {
+        writeln!(
+            out,
+            "stack_plan func={} stacks={} unconfirmed_blocks={}",
+            self.func_name,
+            self.plan.stacks.len(),
+            self.plan.unconfirmed_blocks
+        )
+        .expect("in-memory write should not fail");
+        for record in &self.plan.stacks {
+            write!(out, "  pc {} stack=[", record.pc).expect("in-memory write should not fail");
+            for (idx, entry) in record.stack.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                match entry {
+                    StackEntry::Value(value) => {
+                        write!(out, "v{}", value.value.index())
+                            .expect("in-memory write should not fail");
+                        if value.dead {
+                            out.push_str(":dead");
+                        }
+                        if value.constant {
+                            out.push_str(":const");
+                        }
+                        write_text_labels(out, &value.labels);
+                    }
+                    StackEntry::ReturnAddress => out.push_str("<RET>"),
+                    StackEntry::CallContinuation => out.push_str("<CALLRET>"),
+                    StackEntry::Temporary => out.push_str("<TMP>"),
+                }
+            }
+            out.push_str("]\n");
+        }
+    }
+
+    fn write_json(&self, out: &mut String) {
+        write!(
+            out,
+            "{{\"unit\":{{\"kind\":\"function\",\"func\":{}}},\"func_name\":\"{}\",\"unconfirmed_blocks\":{},\"stacks\":[",
+            self.func.index(),
+            json_escape(&self.func_name),
+            self.plan.unconfirmed_blocks
+        )
+        .expect("in-memory write should not fail");
+        for (idx, record) in self.plan.stacks.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            write!(out, "{{\"pc\":{},\"stack\":[", record.pc)
+                .expect("in-memory write should not fail");
+            for (idx, entry) in record.stack.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                match entry {
+                    StackEntry::Value(value) => {
+                        write!(
+                            out,
+                            "{{\"kind\":\"value\",\"value\":{},\"dead\":{},\"constant\":{},\"labels\":",
+                            value.value.index(),
+                            value.dead,
+                            value.constant
+                        )
+                        .expect("in-memory write should not fail");
+                        write_json_labels(out, &value.labels);
+                        out.push('}');
+                    }
+                    StackEntry::ReturnAddress => out.push_str("{\"kind\":\"return_address\"}"),
+                    StackEntry::CallContinuation => {
+                        out.push_str("{\"kind\":\"call_continuation\"}")
+                    }
+                    StackEntry::Temporary => out.push_str("{\"kind\":\"temporary\"}"),
+                }
+            }
+            out.push_str("]}");
+        }
+        out.push_str("]}");
+    }
+}
+
 /// Observability captured while linking one section.
 ///
 /// This schema describes EVM object-section bytes and program-counter ranges;
@@ -231,9 +337,28 @@ pub struct SectionObservability {
     pub unmapped_code_bytes: u32,
     pub unmapped_reason_coverage: UnmappedReasonCoverage,
     pub pc_map: Vec<PcMapEntry>,
+    /// The operand stack records of each function unit that the section lays out, in the order of
+    /// the section's layout of its functions. Empty unless the compiler was asked to capture stack
+    /// plans (`EvmCompiler::with_stack_plans`), which does not change the generated code. Above
+    /// optimization level 0 each function has an entry with no records and the count of blocks
+    /// whose allocation could not be confirmed. Code that belongs to no function has no records.
+    /// See [`StackPlan`] for what a record means and for its scope.
+    pub stack_plans: Vec<FunctionStackPlan>,
 }
 
 impl SectionObservability {
+    /// The record at `pc`, when this section captured stack plans and the compiler gave a record
+    /// before the opcode at that program counter.
+    ///
+    /// This is the exact record only. [`SectionArtifact::stack_before`] gives the stack before
+    /// any opcode of a function that has a plan. The lookup scans the list of functions, so a
+    /// consumer that visits every program counter should index [`Self::stack_plans`] once.
+    pub fn stack_record(&self, pc: u32) -> Option<(&FunctionStackPlan, &OpcodeStack)> {
+        self.stack_plans
+            .iter()
+            .find_map(|function| Some((function, function.plan.at(pc)?)))
+    }
+
     pub fn to_text(&self) -> String {
         let mut out = String::new();
         writeln!(
@@ -292,6 +417,10 @@ impl SectionObservability {
                 post_opt
             )
             .expect("in-memory write should not fail");
+        }
+
+        for function in &self.stack_plans {
+            function.write_text(&mut out);
         }
 
         out
@@ -420,6 +549,14 @@ impl SectionObservability {
             write!(&mut out, "}}").expect("in-memory write should not fail");
         }
         write!(&mut out, "]").expect("in-memory write should not fail");
+        write!(&mut out, ",\"stack_plans\":[").expect("in-memory write should not fail");
+        for (idx, function) in self.stack_plans.iter().enumerate() {
+            if idx > 0 {
+                write!(&mut out, ",").expect("in-memory write should not fail");
+            }
+            function.write_json(&mut out);
+        }
+        write!(&mut out, "]").expect("in-memory write should not fail");
         write!(&mut out, "}}").expect("in-memory write should not fail");
         out
     }
@@ -519,6 +656,121 @@ pub struct SectionArtifact {
     pub geas: Option<super::GeasSource>,
 }
 
+/// The operand stack before an opcode, and the function the opcode belongs to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StackBefore {
+    pub func: FuncRef,
+    /// The stack, top first. See [`OpcodeStack`] for what the entries mean.
+    pub stack: Vec<StackEntry>,
+}
+
+impl SectionArtifact {
+    /// The operand stack before the opcode at `pc`, top first, when it is known.
+    ///
+    /// The opcode must belong to a function that has stack records (see [`StackPlan`]). The
+    /// result starts from the nearest record at or before `pc` in the same block, and applies the
+    /// opcodes between that record and `pc`, which the compiler guarantees are `PUSH`, `DUP`,
+    /// `SWAP` and `POP` only: `PUSH` adds a [`StackEntry::Temporary`], `DUP` copies an entry with
+    /// its flags, `SWAP` exchanges two entries and `POP` removes one. A `JUMPDEST` always has its
+    /// own record when its stack is known, because a jump can bring it a stack that the opcodes
+    /// before it do not show, so the walk never crosses one. It returns `None` where the compiler
+    /// omits the record (see [`StackPlan`]), for code that belongs to no function, and when `pc`
+    /// is not the start of an opcode.
+    ///
+    /// The stack after an opcode that is not a `JUMP` or a terminator is the stack before the
+    /// next program counter (for `JUMPI`, on the fall-through path). After a `JUMP` the code
+    /// continues in the callee or in another block, and no caller stack is stated.
+    ///
+    /// The method scans the PC map, which is linear in the size of the section. A consumer that
+    /// visits every program counter should walk the PC map once and apply the same step itself.
+    pub fn stack_before(&self, pc: u32) -> Option<StackBefore> {
+        let observability = self.observability.as_ref()?;
+        let pc_map = &observability.pc_map;
+        let first = pc_map.partition_point(|entry| entry.pc_start < pc);
+        let (at, entry) = pc_map[first..]
+            .iter()
+            .enumerate()
+            .take_while(|(_, entry)| entry.pc_start == pc)
+            .find(|(_, entry)| entry.unit.function().is_some())?;
+        let at = first + at;
+        let func = entry.unit.function()?;
+        let plan = &observability
+            .stack_plans
+            .iter()
+            .find(|function| function.func == func)?
+            .plan;
+
+        // The walk below applies the opcodes before `pc`, never `pc` itself. A `JUMPDEST` with no
+        // record is a point where the compiler does not know the stack (the paths into it differ,
+        // or some path's stack is unknown), so the stack of the opcodes before it is not its
+        // stack either.
+        let jumpdest = crate::isa::evm::opcode::OpCode::JUMPDEST as u8;
+        if plan.at(pc).is_none() && *self.bytes.get(pc as usize)? == jumpdest {
+            return None;
+        }
+
+        // The nearest record at or before `pc` in the same block.
+        let mut start = at;
+        let record = loop {
+            let entry = &pc_map[start];
+            if let Some(record) = plan.at(entry.pc_start) {
+                break record;
+            }
+            let previous = pc_map.get(start.checked_sub(1)?)?;
+            if previous.unit != entry.unit || previous.block != entry.block {
+                return None;
+            }
+            start -= 1;
+        };
+
+        let mut stack = record.stack.clone();
+        for entry in &pc_map[start..at] {
+            let op = *self.bytes.get(entry.pc_start as usize)?;
+            apply_stack_opcode(&mut stack, op)?;
+        }
+        Some(StackBefore { func, stack })
+    }
+}
+
+/// Applies `op`, one of `PUSH`, `DUP`, `SWAP` and `POP` (see `is_replayable_byte`), to `stack` (top
+/// first). `None` for any other opcode, and when the stack is too small.
+fn apply_stack_opcode(stack: &mut Vec<StackEntry>, op: u8) -> Option<()> {
+    use crate::isa::evm::{opcode::OpCode, stack_replay::is_replayable_byte};
+    const PUSH0: u8 = OpCode::PUSH0 as u8;
+    const PUSH32: u8 = OpCode::PUSH32 as u8;
+    const DUP1: u8 = OpCode::DUP1 as u8;
+    const DUP16: u8 = OpCode::DUP16 as u8;
+    const SWAP1: u8 = OpCode::SWAP1 as u8;
+    const SWAP16: u8 = OpCode::SWAP16 as u8;
+    const POP: u8 = OpCode::POP as u8;
+
+    if !is_replayable_byte(op) {
+        return None;
+    }
+    match op {
+        PUSH0..=PUSH32 => stack.insert(0, StackEntry::Temporary),
+        DUP1..=DUP16 => {
+            let word = stack.get(usize::from(op - DUP1))?.clone();
+            stack.insert(0, word);
+        }
+        SWAP1..=SWAP16 => {
+            let depth = usize::from(op - SWAP1) + 1;
+            if stack.len() <= depth {
+                return None;
+            }
+            stack.swap(0, depth);
+        }
+        POP => {
+            if stack.is_empty() {
+                return None;
+            }
+            stack.remove(0);
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
 #[derive(Debug, Clone)]
 pub struct ObjectArtifact {
     pub object: ObjectName,
@@ -599,4 +851,126 @@ fn json_escape(s: &str) -> String {
         }
     }
     out
+}
+
+/// Appends `@<label>` for each label.
+fn write_text_labels(out: &mut String, labels: &[ValueLabel]) {
+    for label in labels {
+        write!(out, "@{}", label.0).expect("in-memory write should not fail");
+    }
+}
+
+/// Appends a JSON array of label numbers.
+fn write_json_labels(out: &mut String, labels: &[ValueLabel]) {
+    out.push('[');
+    for (idx, label) in labels.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        write!(out, "{}", label.0).expect("in-memory write should not fail");
+    }
+    out.push(']');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::isa::evm::stack_replay::is_replayable_byte;
+
+    #[test]
+    fn the_walk_applies_exactly_the_replayable_bytes() {
+        // The compiler places records by `is_replayable_byte` and `stack_before` walks by
+        // `apply_stack_opcode`. They must agree on every byte, and a `JUMPDEST` is not applied.
+        for byte in 0..=u8::MAX {
+            let mut stack = vec![StackEntry::Temporary; 20];
+            assert_eq!(
+                apply_stack_opcode(&mut stack, byte).is_some(),
+                is_replayable_byte(byte),
+                "byte {byte:#x}"
+            );
+        }
+        let mut stack = vec![StackEntry::Temporary; 2];
+        assert!(
+            apply_stack_opcode(&mut stack, crate::isa::evm::opcode::OpCode::JUMPDEST as u8)
+                .is_none()
+        );
+    }
+
+    /// A section with one function, `PUSH0 PUSH1 @L JUMPI PUSH0 JUMPDEST(L) STOP`, in one block.
+    /// The jump path reaches `L` with an empty stack and the fall-through with one word, so the
+    /// compiler gives `L` no record (the heights differ).
+    fn section_with_an_unrecorded_jumpdest() -> SectionArtifact {
+        use crate::isa::evm::opcode::OpCode;
+        let bytes = vec![
+            OpCode::PUSH0 as u8,
+            OpCode::PUSH1 as u8,
+            5,
+            OpCode::JUMPI as u8,
+            OpCode::PUSH0 as u8,
+            OpCode::JUMPDEST as u8,
+            OpCode::STOP as u8,
+        ];
+        let pcs = [0, 1, 3, 4, 5, 6, 7];
+        let func = FuncRef::new(0);
+        let block = BlockId::new(0);
+        let pc_map = (0..6)
+            .map(|i| PcMapEntry {
+                pc_start: pcs[i],
+                pc_end: pcs[i + 1],
+                unit: PcMapUnit::Function(func),
+                func_name: "f".into(),
+                block,
+                vcode_inst: VCodeInst::new(i),
+                attribution: PcAttribution::Unmapped {
+                    machine_inst: None,
+                    reason: UnmappedReason::Unknown,
+                },
+            })
+            .collect();
+        let record = |pc| OpcodeStack { pc, stack: vec![] };
+        let observability = SectionObservability {
+            schema_version: OBSERVABILITY_SCHEMA_VERSION,
+            section: SectionName::from("runtime"),
+            section_bytes: 7,
+            code_bytes: 7,
+            data_bytes: 0,
+            embed_bytes: 0,
+            mapped_code_bytes: 0,
+            unmapped_code_bytes: 7,
+            unmapped_reason_coverage: UnmappedReasonCoverage::default(),
+            pc_map,
+            stack_plans: vec![FunctionStackPlan {
+                func,
+                func_name: "f".into(),
+                plan: StackPlan {
+                    stacks: vec![record(0), record(4)],
+                    unconfirmed_blocks: 0,
+                },
+            }],
+        };
+        SectionArtifact {
+            bytes,
+            symtab: FxHashMap::default(),
+            observability: Some(observability),
+            lowering: None,
+            geas: None,
+        }
+    }
+
+    #[test]
+    fn a_jumpdest_without_a_record_has_no_stack() {
+        let section = section_with_an_unrecorded_jumpdest();
+        // The recorded points and the opcodes that follow them.
+        assert_eq!(section.stack_before(0).map(|s| s.stack), Some(vec![]));
+        assert_eq!(
+            section.stack_before(1).map(|s| s.stack),
+            Some(vec![StackEntry::Temporary])
+        );
+        assert_eq!(section.stack_before(4).map(|s| s.stack), Some(vec![]));
+        // `JUMPDEST` at pc 5 has no record: the jump path reaches it with another stack than the
+        // fall-through, so the walk must not start from the fall-through's stack.
+        assert_eq!(section.stack_before(5), None);
+        // The walk never crosses it either.
+        assert_eq!(section.stack_before(6), None);
+    }
 }
