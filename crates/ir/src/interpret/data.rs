@@ -57,6 +57,8 @@ impl Interpret for Gep {
                 | Type::I64
                 | Type::I128
                 | Type::I256
+                | Type::F32
+                | Type::F64
                 | Type::EnumTag(_)
                 | Type::Unit => {
                     panic!(

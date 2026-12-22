@@ -236,3 +236,150 @@ func public %main() -> i32 {
     let mut machine = Machine::new(parsed.module);
     let _ = machine.run(main, vec![]);
 }
+
+#[test]
+fn interpreter_executes_float_arithmetic_and_nan_comparison() {
+    let source = r#"
+target = "x86_64-unknown-native"
+
+func public %arithmetic(v0.f64, v1.f64) -> (f64, f64, f64, f64, f64) {
+block0:
+    v2.f64 = fadd v0 v1;
+    v3.f64 = fsub v0 v1;
+    v4.f64 = fmul v0 v1;
+    v5.f64 = fdiv v0 v1;
+    v6.f64 = fsqrt v0;
+    return (v2, v3, v4, v5, v6);
+}
+
+func public %ordered(v0.f32, v1.f32) -> (i1, i1, i1) {
+block0:
+    v2.i1 = feq v0 v1;
+    v3.i1 = flt v0 v1;
+    v4.i1 = fle v0 v1;
+    return (v2, v3, v4);
+}
+"#;
+    let parsed = sonatina_parser::parse_module(source).unwrap();
+    let find = |name: &str| {
+        parsed
+            .module
+            .ctx
+            .declared_funcs
+            .iter()
+            .find_map(|entry| (entry.value().name() == name).then(|| *entry.key()))
+            .unwrap()
+    };
+    let arithmetic = find("arithmetic");
+    let ordered = find("ordered");
+    let mut machine = Machine::new(parsed.module);
+    let results = machine.run_results(
+        arithmetic,
+        vec![
+            EvalValue::Imm(Immediate::F64(9.0f64.to_bits())),
+            EvalValue::Imm(Immediate::F64(3.0f64.to_bits())),
+        ],
+    );
+    let expected =
+        [12.0f64, 6.0, 27.0, 3.0, 3.0].map(|value| EvalValue::Imm(Immediate::F64(value.to_bits())));
+    assert_eq!(results.as_slice(), expected);
+    let nan = EvalValue::Imm(Immediate::F32(f32::NAN.to_bits()));
+    assert_eq!(
+        machine
+            .run_results(ordered, vec![nan.clone(), nan])
+            .as_slice(),
+        &[
+            EvalValue::Imm(Immediate::I1(false)),
+            EvalValue::Imm(Immediate::I1(false)),
+            EvalValue::Imm(Immediate::I1(false)),
+        ]
+    );
+}
+
+#[test]
+fn interpreter_roundtrips_float_memory_bits() {
+    let source = r#"
+target = "x86_64-unknown-native"
+
+func public %f32_memory(v0.f32) -> f32 {
+block0:
+    v1.*f32 = alloca f32;
+    mstore v1 v0 f32;
+    v2.f32 = mload v1 f32;
+    return v2;
+}
+
+func public %f64_memory(v0.f64) -> f64 {
+block0:
+    v1.*f64 = alloca f64;
+    mstore v1 v0 f64;
+    v2.f64 = mload v1 f64;
+    return v2;
+}
+"#;
+    let parsed = sonatina_parser::parse_module(source).unwrap();
+    let find = |name: &str| {
+        parsed
+            .module
+            .ctx
+            .declared_funcs
+            .iter()
+            .find_map(|entry| (entry.value().name() == name).then(|| *entry.key()))
+            .unwrap()
+    };
+    let f32_memory = find("f32_memory");
+    let f64_memory = find("f64_memory");
+    let mut machine = Machine::new(parsed.module);
+    for bits in [0x8000_0000u32, 0x7fc0_1234] {
+        let value = EvalValue::Imm(Immediate::F32(bits));
+        assert_eq!(
+            machine
+                .run_results(f32_memory, vec![value.clone()])
+                .as_slice(),
+            &[value]
+        );
+    }
+    for bits in [0x8000_0000_0000_0000u64, 0x7ff8_0000_0000_1234] {
+        let value = EvalValue::Imm(Immediate::F64(bits));
+        assert_eq!(
+            machine
+                .run_results(f64_memory, vec![value.clone()])
+                .as_slice(),
+            &[value]
+        );
+    }
+}
+
+#[test]
+fn bitcasts_use_the_target_layout_for_aggregates_and_pointers() {
+    let source = r#"
+target = "x86_64-unknown-native"
+type @Pair = {i16, i16};
+func public %bits() -> (i32, i16, i32, i64, f64) {
+block0:
+    v0.[i8; 4] = bitcast 0x7fc01234.f32 [i8; 4];
+    v1.i32 = bitcast v0 i32;
+    v2.@Pair = bitcast v0 @Pair;
+    v3.i16 = extract_value v2 0.i64;
+    v4.[i8; 4] = bitcast 0x80000000.i32 [i8; 4];
+    v5.f32 = bitcast v4 f32;
+    v6.i32 = bitcast v5 i32;
+    v7.*i8 = bitcast -0.0.f64 *i8;
+    v8.i64 = ptr_to_int v7 i64;
+    v9.f64 = bitcast v7 f64;
+    return (v1, v3, v6, v8, v9);
+}
+"#;
+    let module = sonatina_parser::parse_module(source).unwrap().module;
+    let bits = module.funcs()[0];
+    let mut machine = Machine::new(module);
+    let expected = [
+        Immediate::I32(0x7fc0_1234),
+        Immediate::I16(0x1234),
+        Immediate::I32(i32::MIN),
+        Immediate::I64(i64::MIN),
+        Immediate::F64((-0.0f64).to_bits()),
+    ]
+    .map(EvalValue::Imm);
+    assert_eq!(machine.run_results(bits, vec![]).as_slice(), expected);
+}

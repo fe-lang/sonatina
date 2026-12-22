@@ -1370,7 +1370,7 @@ fn scalar_bits(ty: Type) -> Option<u16> {
         Type::I64 => Some(64),
         Type::I128 => Some(128),
         Type::I256 | Type::EnumTag(_) => Some(256),
-        Type::Unit | Type::Compound(_) => None,
+        Type::F32 | Type::F64 | Type::Unit | Type::Compound(_) => None,
     }
 }
 

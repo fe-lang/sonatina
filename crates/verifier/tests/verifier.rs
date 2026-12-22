@@ -80,6 +80,98 @@ fn parse_and_verify_module_reports_parse_errors() {
 }
 
 #[test]
+fn native_float_ops_require_matching_float_operands_and_results() {
+    let cfg = VerifierConfig::for_level(VerificationLevel::Full);
+    for (body, code) in [
+        ("v2.i32 = fadd v0 v1;\n    return v2;", "IR0600"),
+        ("v2.f32 = fadd v0 v1;\n    return v2;", "IR0600"),
+        ("v2.f32 = feq v0 v1;\n    return v2;", "IR0601"),
+    ] {
+        let (params, ret) = if body.contains("v2.i32") {
+            ("v0.i32, v1.i32", "i32")
+        } else if body.contains("v1") && body.contains("fadd") {
+            ("v0.f32, v1.f64", "f32")
+        } else {
+            ("v0.f32, v1.f32", "f32")
+        };
+        let src = format!(
+            "target = \"x86_64-unknown-native\"\nfunc public %bad({params}) -> {ret} {{\nblock0:\n    {body}\n}}\n"
+        );
+        let parsed = parse_module(&src).expect("invalid float instruction should parse");
+        let report = verify_module(&parsed.module, &cfg);
+        assert!(has_code(&report, code), "expected {code}: {report}");
+    }
+}
+
+#[test]
+fn evm_float_types_are_rejected_by_target_layout() {
+    let parsed =
+        parse_module("target = \"evm-ethereum-london\"\ntype @float_pair = {f32, f64};\n").unwrap();
+    let report = verify_module(
+        &parsed.module,
+        &VerifierConfig::for_level(VerificationLevel::Full),
+    );
+    assert!(
+        has_message(
+            &report,
+            "floating-point types are unsupported by the EVM target"
+        ),
+        "{report}"
+    );
+}
+
+#[test]
+fn evm_primitive_float_signatures_and_values_are_rejected() {
+    let sources = [
+        "target = \"evm-ethereum-london\"\nfunc public %identity(v0.f32) -> f32 {\nblock0:\n    return v0;\n}\n",
+        "target = \"evm-ethereum-london\"\nfunc public %value() -> i32 {\nblock0:\n    v0.f32 = bitcast 0.i32 f32;\n    return 0.i32;\n}\n",
+    ];
+    for source in sources {
+        let parsed = parse_module(source).unwrap();
+        let report = verify_module(
+            &parsed.module,
+            &VerifierConfig::for_level(VerificationLevel::Full),
+        );
+        assert!(
+            has_message(
+                &report,
+                "floating-point types are unsupported by the EVM target"
+            ),
+            "{report}"
+        );
+    }
+}
+
+#[test]
+fn targets_without_float_support_reject_all_float_storage() {
+    let cfg = VerifierConfig::for_level(VerificationLevel::Full);
+    for target in [
+        "evm-ethereum-london",
+        "wasm32-unknown-native",
+        "riscv64im-succinct-zkvm-elf",
+    ] {
+        for source in [
+            "global private const f32 $x = 1.5;",
+            "global private f64 $x;",
+            "type @Nested = { [f32; 2] };",
+            "func public %f(v0.*f32) {\nblock0:\n    return;\n}",
+            "func public %f(v0.f64) -> f64 {\nblock0:\n    return v0;\n}",
+            "func public %f(v0.i32) -> i32 {\nblock0:\n    v1.f32 = bitcast v0 f32;\n    return v0;\n}",
+        ] {
+            let src = format!("target = \"{target}\"\n{source}\n");
+            let parsed = parse_module(&src).unwrap();
+            let report = verify_module(&parsed.module, &cfg);
+            assert!(
+                report
+                    .errors()
+                    .any(|err| err.message.contains("floating-point types are unsupported")),
+                "{src}\n{report}"
+            );
+        }
+    }
+}
+
+#[test]
 fn sparse_block_ids_parse_verify_and_roundtrip() {
     let source = include_str!("fixtures/sparse_blocks.sntn");
     for target in ["evm-ethereum-london", "aarch64-unknown-native"] {

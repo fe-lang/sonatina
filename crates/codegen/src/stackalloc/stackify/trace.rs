@@ -417,6 +417,8 @@ fn fmt_immediate(imm: sonatina_ir::Immediate) -> String {
         I64(v) => format!("{v}"),
         I128(v) => format!("{v}"),
         I256(v) => format!("{v}"),
+        F32(bits) => format!("0x{bits:08x}.f32"),
+        F64(bits) => format!("0x{bits:016x}.f64"),
         EnumTag { value, .. } => format!("{value}"),
     }
 }

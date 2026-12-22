@@ -605,7 +605,53 @@ impl BuildCtx {
         };
 
         match &init.kind {
-            ast::GvInitializerKind::Immediate(imm) => {
+            ast::GvInitializerKind::FloatDecimal(text) => {
+                let imm = match ty {
+                    Type::F32 => text
+                        .parse::<f32>()
+                        .ok()
+                        .map(|value| Immediate::F32(value.to_bits())),
+                    Type::F64 => text
+                        .parse::<f64>()
+                        .ok()
+                        .map(|value| Immediate::F64(value.to_bits())),
+                    _ => {
+                        type_error(ty);
+                        return None;
+                    }
+                };
+                match imm {
+                    Some(imm) => Some(GvInitializer::Immediate(imm)),
+                    None => {
+                        self.errors.push(Error::NumberOutOfBounds(init.span));
+                        None
+                    }
+                }
+            }
+            ast::GvInitializerKind::Hex(imm) if ty.is_float() => {
+                let bits = imm.as_i256().to_u256();
+                let float = match ty {
+                    Type::F32 if bits <= u32::MAX.into() => Some(Immediate::F32(bits.low_u32())),
+                    Type::F64 if bits <= u64::MAX.into() => Some(Immediate::F64(bits.low_u64())),
+                    Type::F32 | Type::F64 => None,
+                    _ => unreachable!(),
+                };
+                match float {
+                    Some(imm) => Some(GvInitializer::Immediate(imm)),
+                    None => {
+                        self.errors.push(Error::ImmediateOutOfRange {
+                            ty: ty.dump_string(&mb.ctx),
+                            span: init.span,
+                        });
+                        None
+                    }
+                }
+            }
+            ast::GvInitializerKind::Immediate(imm) | ast::GvInitializerKind::Hex(imm) => {
+                if ty.is_float() {
+                    type_error(ty);
+                    return None;
+                }
                 let ty = if ty.is_integral() {
                     ty
                 } else if ty.is_pointer(&mb.ctx) {

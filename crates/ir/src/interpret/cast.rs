@@ -1,4 +1,4 @@
-use super::{Action, Interpret, State, single_result};
+use super::{Action, EvalValue, Interpret, State, imm_ty, single_result};
 use crate::inst::cast::*;
 
 impl Interpret for Sext {
@@ -46,11 +46,20 @@ impl Interpret for TruncNuw {
 impl Interpret for Bitcast {
     fn interpret(&self, state: &mut dyn State) -> super::EvalResults {
         state.set_action(Action::Continue);
-        single_result(
-            state
-                .lookup_val(*self.from())
-                .with_imm(|value| value.bitcast(*self.ty())),
-        )
+        let value = state.lookup_val(*self.from());
+        let from = state.dfg().value_ty(*self.from());
+        let to = *self.ty();
+        if value.is_unknown() || from == to {
+            return single_result(value);
+        }
+        let repr = imm_ty(&state.dfg().ctx, to);
+        if let EvalValue::Imm(imm) = value
+            && repr.is_immediate()
+        {
+            single_result(imm.bitcast(repr).into())
+        } else {
+            single_result(state.bitcast_aggregate(value, from, to))
+        }
     }
 }
 

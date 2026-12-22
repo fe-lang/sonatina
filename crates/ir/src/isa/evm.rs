@@ -156,6 +156,7 @@ impl TypeLayout for EvmTypeLayout {
     ) -> Result<(usize, usize), TypeLayoutError> {
         let size = match ty {
             Type::Unit => 0,
+            Type::F32 | Type::F64 => return Err(TypeLayoutError::UnsupportedType(ty)),
             // EVM memory is word-addressed by the MLOAD/MSTORE family. For now we model all
             // scalar/pointer values as occupying one full 32-byte slot.
             Type::I1

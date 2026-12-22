@@ -62,6 +62,7 @@ signless; individual instructions select signed or unsigned semantics.
 | --- | --- | --- |
 | `i1` | 1 / 1; low bit, canonical 0 or 1 | Cranelift `I8` scalar |
 | `i8`, `i16`, `i32`, `i64` | 1/1, 2/2, 4/4, 8/8 | Corresponding scalar |
+| `f32`, `f64` (x86-64 and AArch64) | 4/4, 8/8 | Corresponding floating-point scalar |
 | `i128` | 16 / 16 | Cranelift `I128` scalar |
 | `*T` | 8 / 8 | Native pointer |
 | `i256` | 32 / 16 | Pointer to value / hidden return buffer |
@@ -144,8 +145,9 @@ constant bytes is inline; any other calls `memmove`. `memzero` calls `memset`.
 ## Calling from C or a JIT host
 
 The supported C interop subset is fixed, non-variadic signatures using
-`i32`/`i64`, native pointers and either no result or one scalar/pointer
-result. Use matching fixed-width C integer types. Raw pointers carry no
+`i32`/`i64`, `f32`/`f64`, native pointers and either no result or one scalar/pointer
+result. Use matching fixed-width C integer types, `float` for `f32` and
+`double` for `f64`. Raw pointers carry no
 bounds or ownership checks: the caller must provide valid storage for all
 accesses and keep it alive for the call.
 
@@ -197,6 +199,18 @@ floating point, so a callee that reads it at most saves registers it need
 not. A variadic function has no address in Sonatina: `get_function_ptr`
 and `sym_addr` reject it.
 
+On x86-64 and AArch64, `f32` and `f64` support `fneg`, `fsqrt`, `fadd`, `fsub`,
+`fmul` and `fdiv`. The ordered comparisons `feq`, `flt` and `fle` return false
+if either operand is NaN. Both signs of zero compare equal. Floating-point
+division follows IEEE 754, including division by zero. SP1 rejects float
+types before lowering to RV64IM.
+
+Use `bitcast` to reinterpret equal-sized values. For example, casting
+`-0.0.f32` to `i32` gives `0x80000000`. Raw pointers use the target's integer
+representation. Casts through arrays and structs use their memory layout.
+Signed zeros and NaN payloads survive bitcasts and storage. Arithmetic can
+change NaN payloads.
+
 `zero.T` constants are materialized as zero, null or zero-filled aggregate
 storage. Unresolved SSA values are compilation errors.
 
@@ -216,8 +230,8 @@ unsupported; `sym_addr` of a global is its address. Dynamic
 allocation and object materialization use the allocation and lifetime rules
 above.
 There are no first-class function values, indirect calls, variadic
-definitions, floating point operations or EVM-specific runtime services in
-this slice. Division
+definitions or EVM-specific runtime services in
+this slice. Integer division
 by zero is undefined behavior in the IR (U5 in `docs/memory.md`): it traps up
 to 128 bits, and at 256 bits gives an all-ones quotient and the dividend as
 remainder. `i128` and `i256`

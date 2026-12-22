@@ -54,6 +54,76 @@ impl_unary_integral_same_rule!(
     data::BlackBox => "black_box",
 );
 
+fn verify_unary_float(
+    verifier: &mut FunctionVerifier<'_>,
+    inst_id: InstId,
+    arg: ValueId,
+    opname: &str,
+) {
+    let location = verifier.inst_location(inst_id);
+    let Some(arg_ty) = verifier.value_ty(arg) else {
+        return;
+    };
+    if !arg_ty.is_float() {
+        verifier.emit(Diagnostic::error(
+            DiagnosticCode::InstOperandTypeMismatch,
+            format!("{opname} operand must be f32 or f64, found {arg_ty:?}"),
+            location.clone(),
+        ));
+    }
+    verifier.expect_result_ty(inst_id, arg_ty, location);
+}
+
+fn verify_binary_float(
+    verifier: &mut FunctionVerifier<'_>,
+    inst_id: InstId,
+    lhs: ValueId,
+    rhs: ValueId,
+    comparison: bool,
+    opname: &str,
+) {
+    let location = verifier.inst_location(inst_id);
+    let (Some(lhs_ty), Some(rhs_ty)) = (verifier.value_ty(lhs), verifier.value_ty(rhs)) else {
+        return;
+    };
+    if !lhs_ty.is_float() || lhs_ty != rhs_ty {
+        verifier.emit(Diagnostic::error(
+            DiagnosticCode::InstOperandTypeMismatch,
+            format!("{opname} operands must have the same f32 or f64 type, found {lhs_ty:?} and {rhs_ty:?}"),
+            location.clone(),
+        ));
+    }
+    verifier.expect_result_ty(
+        inst_id,
+        if comparison { Type::I1 } else { lhs_ty },
+        location,
+    );
+}
+
+macro_rules! impl_unary_float_rule {
+    ($($ty:ty => $name:literal),+ $(,)?) => {$ (
+        impl VerifyInst for $ty {
+            fn verify_inst(&self, verifier: &mut FunctionVerifier<'_>, inst_id: InstId) {
+                verify_unary_float(verifier, inst_id, *self.arg(), $name);
+            }
+        }
+    )+ };
+}
+
+macro_rules! impl_binary_float_rule {
+    ($comparison:expr; $($ty:ty => $name:literal),+ $(,)?) => {$ (
+        impl VerifyInst for $ty {
+            fn verify_inst(&self, verifier: &mut FunctionVerifier<'_>, inst_id: InstId) {
+                verify_binary_float(verifier, inst_id, *self.lhs(), *self.rhs(), $comparison, $name);
+            }
+        }
+    )+ };
+}
+
+impl_unary_float_rule!(arith::Fneg => "fneg", arith::Fsqrt => "fsqrt");
+impl_binary_float_rule!(false; arith::Fadd => "fadd", arith::Fsub => "fsub", arith::Fmul => "fmul", arith::Fdiv => "fdiv");
+impl_binary_float_rule!(true; cmp::Feq => "feq", cmp::Flt => "flt", cmp::Fle => "fle");
+
 impl VerifyInst for data::Sha256Compress {
     fn verify_inst(&self, verifier: &mut FunctionVerifier<'_>, inst_id: InstId) {
         let location = verifier.inst_location(inst_id);
@@ -776,7 +846,7 @@ fn validate_const_data_ty(
         ));
         return false;
     }
-    if ty.is_integral() {
+    if ty.is_integral() || ty.is_float() {
         return true;
     }
 

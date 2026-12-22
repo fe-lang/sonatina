@@ -271,6 +271,7 @@ impl Backend for CraneliftObjectBackend {
 }
 
 fn legalize_module(module: &Module) -> Result<(), String> {
+    sonatina_verifier::check_target_types(module)?;
     EnumTagLower.run(module);
     // Translation takes fresh aggregates spelled `agg.make`.
     fold_fresh_aggregates(module);
