@@ -151,6 +151,7 @@ pub const DEFAULT_STACK_BYTES: u32 = memory::DEFAULT_STACK_BYTES;
 /// are checked against the frame rule of `obj.alloc`: no reference outlives
 /// its frame.
 fn legalize_module(module: &Module) -> Result<(), WasmError> {
+    sonatina_verifier::check_target_types(module).map_err(WasmError::Unsupported)?;
     EnumTagLower.run(module);
     // Translation takes fresh aggregates spelled `agg.make`.
     fold_fresh_aggregates(module);

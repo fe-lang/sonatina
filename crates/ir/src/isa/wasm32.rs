@@ -1,8 +1,9 @@
 //! The `wasm32` ISA: 32-bit pointers into a single linear memory.
 //!
 //! It shares the instruction vocabulary, address space and little-endian type
-//! layout of the [native](super::native) ISA. The only difference is the width
-//! of a pointer or reference: 4 bytes, represented as an `i32`.
+//! layout of the [native] ISA. Pointers and references occupy four bytes
+//! and use the `i32` representation. The verifier and backend reject float
+//! types even though the shared instruction set includes float operations.
 
 use sonatina_triple::{Architecture, TargetTriple};
 

@@ -110,6 +110,16 @@ pub(super) fn collect_module_invariants(
             }
 
             for nested in iter_nested_types(cmpd) {
+                if let Some(message) = super::target::unsupported_type(&module.ctx, nested) {
+                    report.push(
+                        Diagnostic::error(
+                            DiagnosticCode::InvalidTypeRef,
+                            message,
+                            location.clone(),
+                        ),
+                        cfg.max_diagnostics,
+                    );
+                }
                 let nested_ref = match nested {
                     Type::Compound(nested_ref) | Type::EnumTag(nested_ref) => nested_ref,
                     _ => continue,
@@ -140,21 +150,23 @@ pub(super) fn collect_module_invariants(
             }
 
             let size_res = catch_unwind(AssertUnwindSafe(|| module.ctx.size_of(ty)));
+            if matches!(
+                &size_res,
+                Ok(Err(TypeLayoutError::UnsupportedType(Type::F32 | Type::F64)))
+            ) {
+                // Already reported at the declaration containing the float.
+                continue;
+            }
             if !matches!(
                 &size_res,
                 Ok(Ok(_)) | Ok(Err(TypeLayoutError::UnrepresentableType(_)))
             ) {
-                let message = if matches!(
-                    &size_res,
-                    Ok(Err(TypeLayoutError::UnsupportedType(Type::F32 | Type::F64)))
-                ) && matches!(module.ctx.triple.architecture, Architecture::Evm)
-                {
-                    "floating-point types are unsupported by the EVM target"
-                } else {
-                    "type layout computation failed"
-                };
                 report.push(
-                    Diagnostic::error(DiagnosticCode::InvalidTypeRef, message, location.clone()),
+                    Diagnostic::error(
+                        DiagnosticCode::InvalidTypeRef,
+                        "type layout computation failed",
+                        location.clone(),
+                    ),
                     cfg.max_diagnostics,
                 );
             }
@@ -189,6 +201,17 @@ pub(super) fn collect_module_invariants(
                 );
                 continue;
             };
+
+            if let Some(message) = super::target::unsupported_type(&module.ctx, gv_data.ty) {
+                report.push(
+                    Diagnostic::error(
+                        DiagnosticCode::InvalidTypeRef,
+                        message,
+                        Location::Global(gv_ref),
+                    ),
+                    cfg.max_diagnostics,
+                );
+            }
 
             if let Type::Compound(cmpd_ref) = gv_data.ty
                 && module
@@ -593,19 +616,13 @@ fn verify_signature_type(
         ty,
     };
 
-    if matches!(ctx.triple.architecture, Architecture::Evm) && matches!(ty, Type::F32 | Type::F64) {
+    if let Some(message) = super::target::unsupported_type(ctx, ty) {
         report.push(
-            Diagnostic::error(
-                DiagnosticCode::InvalidTypeRef,
-                "floating-point types are unsupported by the EVM target",
-                location,
-            )
-            .with_note(usage),
+            Diagnostic::error(DiagnosticCode::InvalidTypeRef, message, location).with_note(usage),
             cfg.max_diagnostics,
         );
         return;
     }
-
     let type_is_valid = is_type_valid(ctx, ty);
     if !type_is_valid {
         report.push(

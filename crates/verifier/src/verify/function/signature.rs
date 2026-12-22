@@ -5,7 +5,6 @@ use sonatina_ir::{
     module::ModuleCtx,
     types::{CompoundType, CompoundTypeRef},
 };
-use sonatina_triple::Architecture;
 
 use crate::{
     diagnostic::{Diagnostic, DiagnosticCode, Location},
@@ -157,13 +156,15 @@ impl FunctionVerifier<'_> {
         }
 
         for (value_id, value_data) in self.func.dfg.values_iter() {
-            if matches!(self.ctx.triple.architecture, Architecture::Evm)
-                && !matches!(value_data, Value::Arg { .. })
-                && matches!(self.value_ty(value_id), Some(Type::F32 | Type::F64))
+            if !matches!(value_data, Value::Arg { .. })
+                && let Some(message) = crate::verify::target::unsupported_type(
+                    self.ctx,
+                    self.func.dfg.value_ty(value_id),
+                )
             {
                 self.emit(Diagnostic::error(
                     DiagnosticCode::InvalidTypeRef,
-                    "floating-point types are unsupported by the EVM target",
+                    message,
                     Location::Value {
                         func: self.func_ref,
                         value: value_id,

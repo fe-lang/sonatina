@@ -143,6 +143,35 @@ fn evm_primitive_float_signatures_and_values_are_rejected() {
 }
 
 #[test]
+fn targets_without_float_support_reject_all_float_storage() {
+    let cfg = VerifierConfig::for_level(VerificationLevel::Full);
+    for target in [
+        "evm-ethereum-london",
+        "wasm32-unknown-native",
+        "riscv64im-succinct-zkvm-elf",
+    ] {
+        for source in [
+            "global private const f32 $x = 1.5;",
+            "global private f64 $x;",
+            "type @Nested = { [f32; 2] };",
+            "func public %f(v0.*f32) {\nblock0:\n    return;\n}",
+            "func public %f(v0.f64) -> f64 {\nblock0:\n    return v0;\n}",
+            "func public %f(v0.i32) -> i32 {\nblock0:\n    v1.f32 = bitcast v0 f32;\n    return v0;\n}",
+        ] {
+            let src = format!("target = \"{target}\"\n{source}\n");
+            let parsed = parse_module(&src).unwrap();
+            let report = verify_module(&parsed.module, &cfg);
+            assert!(
+                report
+                    .errors()
+                    .any(|err| err.message.contains("floating-point types are unsupported")),
+                "{src}\n{report}"
+            );
+        }
+    }
+}
+
+#[test]
 fn sparse_block_ids_parse_verify_and_roundtrip() {
     let source = include_str!("fixtures/sparse_blocks.sntn");
     for target in ["evm-ethereum-london", "aarch64-unknown-native"] {
