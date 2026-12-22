@@ -5191,7 +5191,13 @@ object @Contract {
         &ObjectName("Contract".into()),
         &[],
         &[],
-        &SectionName("runtime".into()),
+        (
+            &SectionName("runtime".into()),
+            crate::object::SectionId {
+                object: crate::object::ObjectId(0),
+                section: 0,
+            },
+        ),
         &CompileOptions {
             fixup_policy: PushWidthPolicy::Push4,
             emit_symtab: true,
@@ -5373,7 +5379,13 @@ block2:
         &sonatina_ir::object::ObjectName("test".into()),
         &[],
         &[],
-        &SectionName("runtime".into()),
+        (
+            &SectionName("runtime".into()),
+            crate::object::SectionId {
+                object: crate::object::ObjectId(0),
+                section: 0,
+            },
+        ),
         &CompileOptions {
             fixup_policy: PushWidthPolicy::Push4,
             emit_symtab: true,

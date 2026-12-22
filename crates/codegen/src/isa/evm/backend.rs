@@ -82,6 +82,7 @@ pub struct EvmBackend {
     pub(crate) max_runtime_bytes: Option<usize>,
     pub(crate) capture_stackify_trace: bool,
     pub(crate) record_lowering: bool,
+    pub(crate) structured_geas: bool,
 }
 
 impl EvmBackend {
@@ -107,6 +108,7 @@ impl EvmBackend {
             max_runtime_bytes: None,
             capture_stackify_trace: false,
             record_lowering: false,
+            structured_geas: false,
         }
     }
 
@@ -136,6 +138,11 @@ impl EvmBackend {
 
     pub fn with_stackify_trace_capture(mut self, enable: bool) -> Self {
         self.capture_stackify_trace = enable;
+        self
+    }
+
+    pub(crate) fn with_structured_geas(mut self, enable: bool) -> Self {
+        self.structured_geas = enable;
         self
     }
 

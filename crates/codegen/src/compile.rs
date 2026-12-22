@@ -386,13 +386,22 @@ impl<B: Backend> Compile<B> {
 /// Maximum Tier 2 pre-growth calibrated retries before falling back to Tier 3.
 const MAX_TIER2_GROWTH_RETRIES: usize = 2;
 
+/// Which byte-exact Geas listing to include in the section artifacts.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum GeasOutput {
+    #[default]
+    Off,
+    Flat,
+    Structured,
+}
+
 /// EVM backend adapter for the generic compilation pipeline.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct EvmCompiler {
     emit_symbol_table: bool,
     emit_observability: bool,
     emit_lowering: bool,
-    emit_geas: bool,
+    geas: GeasOutput,
     cost_policy: Option<EvmCostPolicy>,
     max_runtime_bytes_override: Option<Option<usize>>,
     #[cfg(test)]
@@ -415,8 +424,16 @@ impl EvmCompiler {
         self
     }
 
-    pub fn with_geas(mut self, on: bool) -> Self {
-        self.emit_geas = on;
+    pub fn with_geas(self, on: bool) -> Self {
+        self.with_geas_output(if on {
+            GeasOutput::Flat
+        } else {
+            GeasOutput::Off
+        })
+    }
+
+    pub fn with_geas_output(mut self, output: GeasOutput) -> Self {
+        self.geas = output;
         self
     }
 
@@ -677,12 +694,13 @@ impl Backend for EvmCompiler {
             None
         };
         let backend = evm_backend_for_module(module, options.opt_level, policy, max_runtime_bytes)?
-            .with_lowering_record(self.emit_lowering);
+            .with_lowering_record(self.emit_lowering)
+            .with_structured_geas(matches!(self.geas, GeasOutput::Structured));
         let opts = CompileOptions {
             emit_symtab: self.emit_symbol_table,
             emit_observability: self.emit_observability,
             emit_lowering: self.emit_lowering,
-            emit_geas: self.emit_geas,
+            emit_geas: !matches!(self.geas, GeasOutput::Off),
             ..CompileOptions::default()
         };
         compile_all_objects(module, &backend, &opts)
@@ -696,12 +714,13 @@ impl Backend for EvmCompiler {
         let fallback_policy = EvmCostPolicy::min_size().with_max_runtime_bytes(None);
         let backend =
             evm_backend_for_module(module, options.opt_level, Some(fallback_policy), None)?
-                .with_lowering_record(self.emit_lowering);
+                .with_lowering_record(self.emit_lowering)
+                .with_structured_geas(matches!(self.geas, GeasOutput::Structured));
         let opts = CompileOptions {
             emit_symtab: self.emit_symbol_table,
             emit_observability: self.emit_observability,
             emit_lowering: self.emit_lowering,
-            emit_geas: self.emit_geas,
+            emit_geas: !matches!(self.geas, GeasOutput::Off),
             ..CompileOptions::default()
         };
         compile_all_objects(module, &backend, &opts)
@@ -811,6 +830,12 @@ impl EvmCompile {
     /// Include geas source in each compiled section without changing its bytes.
     pub fn with_geas(mut self, on: bool) -> Self {
         self.inner.backend = self.inner.backend.with_geas(on);
+        self
+    }
+
+    /// Select a flat or structured listing without changing the linked code.
+    pub fn with_geas_output(mut self, output: GeasOutput) -> Self {
+        self.inner.backend = self.inner.backend.with_geas_output(output);
         self
     }
 

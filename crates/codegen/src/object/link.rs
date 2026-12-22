@@ -240,7 +240,7 @@ pub(crate) fn link_section(
     object: &ObjectName,
     data: &[(GlobalVariableRef, Vec<u8>)],
     embeds: &[SectionEmbed<'_>],
-    section: &SectionName,
+    (section, section_id): (&SectionName, SectionId),
     opts: &CompileOptions,
 ) -> Result<SectionArtifact, LinkSectionError> {
     const MAX_ITERS: usize = 64;
@@ -426,9 +426,16 @@ pub(crate) fn link_section(
             } else {
                 None
             };
-            let geas = opts
-                .emit_geas
-                .then(|| geas::render_section(module, &layout, &symtab, &data_plan.blobs, embeds));
+            let geas = opts.emit_geas.then(|| {
+                geas::render_section(
+                    module,
+                    &layout,
+                    &symtab,
+                    &data_plan.blobs,
+                    embeds,
+                    backend.structured_geas.then_some((prepared, section_id)),
+                )
+            });
             return Ok(SectionArtifact {
                 bytes,
                 symtab: if opts.emit_symtab {

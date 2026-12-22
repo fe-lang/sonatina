@@ -1,5 +1,5 @@
 use sonatina_codegen::{
-    EvmCompile, EvmCompiler, OptLevel,
+    EvmCompile, EvmCompiler, GeasOutput, OptLevel,
     backend::{Backend, BackendOptions},
     isa::evm::{EvmBackend, PushWidthPolicy},
     object::{CompileOptions, compile_object},
@@ -110,33 +110,35 @@ fn geas_round_trips_additional_object_fixtures() {
             include_str!("../../test_files/object_abi/returned_pair_helper_chain.sntn"),
         ),
     ] {
-        let artifacts = EvmCompile::new(parse_module(source).expect("fixture parses").module)
-            .with_opt_level(OptLevel::O2)
-            .with_geas(true)
-            .compile()
-            .unwrap_or_else(|errors| panic!("{name}: {errors:?}"));
         let plain = EvmCompile::new(parse_module(source).expect("fixture parses").module)
             .with_opt_level(OptLevel::O2)
             .compile()
             .unwrap_or_else(|errors| panic!("{name}: {errors:?}"));
-        assert_eq!(plain.len(), artifacts.len(), "{name}");
-        for (plain, with_geas) in plain.iter().zip(&artifacts) {
-            assert_eq!(plain.object, with_geas.object, "{name}");
-            assert_eq!(plain.sections.len(), with_geas.sections.len(), "{name}");
-            for (section, plain) in &plain.sections {
-                let with_geas = &with_geas.sections[section];
-                assert!(plain.geas.is_none(), "{name}");
-                assert!(with_geas.geas.is_some(), "{name}");
-                assert_eq!(plain.bytes, with_geas.bytes, "{name} {section:?}");
+        for mode in [GeasOutput::Flat, GeasOutput::Structured] {
+            let artifacts = EvmCompile::new(parse_module(source).expect("fixture parses").module)
+                .with_opt_level(OptLevel::O2)
+                .with_geas_output(mode)
+                .compile()
+                .unwrap_or_else(|errors| panic!("{name}: {errors:?}"));
+            assert_eq!(plain.len(), artifacts.len(), "{name}");
+            for (plain, with_geas) in plain.iter().zip(&artifacts) {
+                assert_eq!(plain.object, with_geas.object, "{name}");
+                assert_eq!(plain.sections.len(), with_geas.sections.len(), "{name}");
+                for (section, plain) in &plain.sections {
+                    let with_geas = &with_geas.sections[section];
+                    assert!(plain.geas.is_none(), "{name}");
+                    assert!(with_geas.geas.is_some(), "{name}");
+                    assert_eq!(plain.bytes, with_geas.bytes, "{name} {section:?}");
+                }
             }
+            assert!(
+                artifacts
+                    .iter()
+                    .any(|artifact| !artifact.sections.is_empty()),
+                "{name}"
+            );
+            check_artifacts(name, &artifacts);
         }
-        assert!(
-            artifacts
-                .iter()
-                .any(|artifact| !artifact.sections.is_empty()),
-            "{name}"
-        );
-        check_artifacts(name, &artifacts);
     }
 }
 
@@ -216,4 +218,90 @@ object @Contract {
     let leaf = sections[2].geas.as_ref().unwrap().to_string();
     assert!(leaf.contains("#pragma target \"osaka\"\n\n;; function"));
     check_artifacts("nested embeds and data relocations", &artifacts);
+    let structured = EvmCompiler::default()
+        .with_geas_output(GeasOutput::Structured)
+        .compile_module(&module, &BackendOptions::default())
+        .unwrap();
+    for (name, section) in &structured[0].sections {
+        assert_eq!(section.bytes, artifacts[0].sections[name].bytes);
+    }
+    check_artifacts("structured nested embeds and data relocations", &structured);
+}
+
+#[test]
+fn structured_geas_preserves_loop_stacks_and_embedded_macros() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+
+func public %init() {
+    block0:
+        v0.i256 = sym_addr &runtime;
+        v1.i256 = sym_size &runtime;
+        evm_code_copy 0.i256 v0 v1;
+        evm_return 0.i256 v1;
+}
+
+func public %runtime() {
+    block0:
+        v0.i256 = evm_calldata_size;
+        jump block1;
+
+    block1:
+        v1.i256 = phi (v0 block0) (v3 block2);
+        v2.i1 = is_zero v1;
+        br v2 block3 block2;
+
+    block2:
+        evm_mstore 32.i256 1.i256;
+        evm_mstore 64.i256 2.i256;
+        evm_mstore 32.i256 3.i256;
+        evm_mstore 64.i256 4.i256;
+        v3.i256 = sub v1 1.i256;
+        jump block1;
+
+    block3:
+        evm_stop;
+}
+
+object @Contract {
+    section init {
+        entry %init;
+        embed .runtime as &runtime;
+        embed .runtime as &again;
+    }
+    section runtime {
+        entry %runtime;
+    }
+}
+"#;
+    let compile = |mode| {
+        EvmCompile::new(parse_module(source).unwrap().module)
+            .with_opt_level(OptLevel::O0)
+            .with_geas_output(mode)
+            .compile()
+            .unwrap()
+    };
+    let flat = compile(GeasOutput::Flat);
+    let structured = compile(GeasOutput::Structured);
+    for (name, section) in &structured[0].sections {
+        let listing = section.geas.as_ref().unwrap().to_string();
+        let old = &flat[0].sections[name];
+        assert_eq!(old.bytes, section.bytes);
+        assert!(section.lowering.is_none());
+        assert!(
+            !old.geas
+                .as_ref()
+                .unwrap()
+                .to_string()
+                .contains("loop header")
+        );
+        assert!(listing.contains("@loop"), "{listing}");
+        assert!(listing.contains("(loop header)"), "{listing}");
+        assert!(listing.contains("Entry stack, top first: [v"), "{listing}");
+        assert_eq!(listing.matches("#define %mstore_").count(), 1, "{listing}");
+        assert_eq!(listing.matches("    %mstore_").count(), 2, "{listing}");
+        assert!(listing.contains("push1 $arg0"), "{listing}");
+        assert!(listing.contains("push1 0x20"), "{listing}");
+    }
+    check_artifacts("structured loop with repeated embeds", &structured);
 }

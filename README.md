@@ -102,6 +102,24 @@ The CLI includes the Sonatina checkout revision when available. Set
 `SONATINA_BUILD_REV` during the build to override it, or set it to an empty
 string for a listing without a revision.
 
+For a structured listing, use `--emit-geas-structured` in place of
+`--emit-geas`, or `EvmCompile::with_geas_output(GeasOutput::Structured)`.
+The output uses the same path and assembles to the same bytes.
+
+```sh
+cargo run -p sonatina-cli -- build -O 2 --emit-geas-structured input.sntn
+geas -a -bin input.evm.geas > assembled.bin
+cmp input.evm.bin assembled.bin
+```
+
+Block comments give section-relative offsets and identify loop headers.
+Entry stacks show the compiler's planned values, top first. Names such as
+`v17` refer to the machine IR. The caller's stack below those values is
+omitted. Repeated instruction sequences within blocks can become macros
+with literal arguments. Macro names include the final opcode, object and
+section numbers, and the first occurrence's offset. Geas expands each
+call in place, so sharing a definition has no effect on gas or code size.
+
 ## Tests
 
 Set `SONATINA_GEAS` to the path of the geas executable to enable assembly

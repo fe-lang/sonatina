@@ -7,7 +7,7 @@ pub mod compile;
 
 pub use backend::{Backend, BackendOptions};
 pub use compile::{
-    Compile, EvmCompile, EvmCompiler, OptInstId, OptLevel, RuntimeSectionOverflow,
+    Compile, EvmCompile, EvmCompiler, GeasOutput, OptInstId, OptLevel, RuntimeSectionOverflow,
     runtime_section_overflows,
 };
 pub use isa::evm::{EvmCostPolicy, RunsTarget};

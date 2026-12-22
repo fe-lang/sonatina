@@ -217,7 +217,7 @@ fn prepare_machine_stackify_analysis(
     .with_search_profile(backend.stackify_search_profile)
     .with_hot_immediate_caching()
     .with_runs_target(runs_target)
-    .with_entry_stack_record(backend.record_lowering)
+    .with_entry_stack_record(backend.record_lowering || backend.structured_geas)
     .with_immediate_materialization_mode(backend.immediate_materialization_mode)
     .with_jump_tables(jump_table_mode);
     if !preserve_hot_zero_word {

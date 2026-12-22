@@ -11,7 +11,7 @@ use std::{
 
 use clap::{Parser, Subcommand};
 use sonatina_codegen::{
-    Compile, EvmCompile, OptLevel as CodegenOptLevel, RunsTarget,
+    Compile, EvmCompile, GeasOutput, OptLevel as CodegenOptLevel, RunsTarget,
     object::{ObjectArtifact, SectionArtifact},
     optim::pipeline::Pipeline,
     runtime_section_overflows,
@@ -79,9 +79,8 @@ enum Command {
         #[arg(long = "max-runtime-bytes", value_name = "BYTES|none", value_parser = parse_max_runtime_bytes)]
         max_runtime_bytes: Option<MaxRuntimeBytesArg>,
 
-        /// Also write the selected EVM section as <input>.evm.geas
-        #[arg(long)]
-        emit_geas: bool,
+        #[command(flatten)]
+        geas: GeasArgs,
 
         /// Input Sonatina IR file
         input: PathBuf,
@@ -122,6 +121,29 @@ impl BuildOptLevel {
     }
 }
 
+#[derive(clap::Args, Debug, Default)]
+struct GeasArgs {
+    /// Also write the selected EVM section as <input>.evm.geas
+    #[arg(long)]
+    emit_geas: bool,
+
+    /// Write <input>.evm.geas with block entry stacks, loop headers and reusable macros
+    #[arg(long, conflicts_with = "emit_geas")]
+    emit_geas_structured: bool,
+}
+
+impl GeasArgs {
+    fn output(&self) -> GeasOutput {
+        if self.emit_geas_structured {
+            GeasOutput::Structured
+        } else if self.emit_geas {
+            GeasOutput::Flat
+        } else {
+            GeasOutput::Off
+        }
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
     let exit_code = match cli.command {
@@ -131,14 +153,14 @@ fn main() {
             input,
             profile,
             opt_level,
-            emit_geas,
+            geas,
             optimize_runs,
             max_runtime_bytes,
         } => run_build(
             &input,
             profile,
             opt_level,
-            emit_geas,
+            geas,
             optimize_runs,
             max_runtime_bytes,
         ),
@@ -265,7 +287,7 @@ fn run_build(
     input: &Path,
     profile: bool,
     opt_level: Option<BuildOptLevel>,
-    emit_geas: bool,
+    geas: GeasArgs,
     optimize_runs: Option<RunsTarget>,
     max_runtime_bytes: Option<MaxRuntimeBytesArg>,
 ) -> i32 {
@@ -295,8 +317,8 @@ fn run_build(
     }
 
     if parsed.module.ctx.triple.architecture != Architecture::Evm {
-        if emit_geas {
-            eprintln!("error: --emit-geas requires an EVM target");
+        if geas.output() != GeasOutput::Off {
+            eprintln!("error: Geas output requires an EVM target");
             return 1;
         }
         if optimize_runs.is_some() {
@@ -341,7 +363,7 @@ fn run_build(
         compile_artifacts(
             parsed.module,
             opt_level,
-            emit_geas,
+            geas.output(),
             optimize_runs,
             max_runtime_bytes,
         )
@@ -382,11 +404,11 @@ fn run_build(
         section_name,
         section.bytes.len()
     );
-    if emit_geas {
+    if geas.output() != GeasOutput::Off {
         let source = section
             .geas
             .as_ref()
-            .expect("EvmCompile::with_geas(true) populates SectionArtifact::geas");
+            .expect("Geas output populates SectionArtifact::geas");
         let generator = geas_generator(env!("SONATINA_CLI_BUILD_REV"));
         let path = output_path(input, "evm.geas");
         if let Err(err) = measure_stage(&mut stages, "write_geas", || {
@@ -448,13 +470,13 @@ fn verify_or_report(module: &Module, level: VerificationLevel) -> Result<(), i32
 fn compile_artifacts(
     module: Module,
     opt_level: BuildOptLevel,
-    emit_geas: bool,
+    geas: GeasOutput,
     optimize_runs: Option<RunsTarget>,
     max_runtime_bytes: Option<MaxRuntimeBytesArg>,
 ) -> Result<Vec<ObjectArtifact>, i32> {
     let mut compile = EvmCompile::new(module)
         .with_opt_level(opt_level.codegen())
-        .with_geas(emit_geas)
+        .with_geas_output(geas)
         .with_optimize_runs(optimize_runs);
     if let Some(limit) = max_runtime_bytes {
         compile = compile.with_max_runtime_bytes(limit.into_option());
@@ -886,10 +908,10 @@ object @Contract {
 "#,
         )
         .unwrap();
-        let build = |input: &std::path::Path, emit| {
+        let build = |input: &std::path::Path, flag: Option<&str>| {
             let mut args = vec!["sonatina", "build", input.to_str().unwrap()];
-            if emit {
-                args.push("--emit-geas");
+            if let Some(flag) = flag {
+                args.push(flag);
             }
             let Cli {
                 command:
@@ -897,7 +919,7 @@ object @Contract {
                         input,
                         profile,
                         opt_level,
-                        emit_geas,
+                        geas,
                         optimize_runs,
                         max_runtime_bytes,
                     },
@@ -905,26 +927,45 @@ object @Contract {
             else {
                 panic!("expected build command")
             };
-            assert_eq!(emit_geas, emit);
+            assert_eq!(geas.emit_geas, flag == Some("--emit-geas"));
+            assert_eq!(
+                geas.emit_geas_structured,
+                flag == Some("--emit-geas-structured")
+            );
             run_build(
                 &input,
                 profile,
                 opt_level,
-                emit_geas,
+                geas,
                 optimize_runs,
                 max_runtime_bytes,
             )
         };
         let listing = dir.join("stop.evm.geas");
-        assert_eq!(build(&evm, false), 0);
+        assert_eq!(build(&evm, None), 0);
         assert!(!listing.exists());
         let bytecode = fs::read(dir.join("stop.evm.bin")).unwrap();
-        assert_eq!(build(&evm, true), 0);
+        assert_eq!(build(&evm, Some("--emit-geas")), 0);
         assert_eq!(fs::read(dir.join("stop.evm.bin")).unwrap(), bytecode);
-        let source = fs::read_to_string(listing).unwrap();
+        let source = fs::read_to_string(&listing).unwrap();
         assert!(source.starts_with(";; Generated by Sonatina"));
         assert!(source.contains("#pragma target \"osaka\"\n"));
         assert!(source.ends_with("    stop\n"));
+
+        assert!(!source.contains(";; block"));
+        assert_eq!(build(&evm, Some("--emit-geas-structured")), 0);
+        assert_eq!(fs::read(dir.join("stop.evm.bin")).unwrap(), bytecode);
+        assert!(fs::read_to_string(listing).unwrap().contains(";; block"));
+        assert!(
+            Cli::try_parse_from([
+                "sonatina",
+                "build",
+                "--emit-geas",
+                "--emit-geas-structured",
+                "stop.sntn"
+            ])
+            .is_err()
+        );
 
         let native = dir.join("native.sntn");
         fs::write(
@@ -932,7 +973,8 @@ object @Contract {
             "target = \"x86_64-unknown-native\"\n\nfunc public %entry() {\n    block0:\n        return;\n}\n",
         )
         .unwrap();
-        assert_eq!(build(&native, true), 1);
+        assert_eq!(build(&native, Some("--emit-geas")), 1);
+        assert_eq!(build(&native, Some("--emit-geas-structured")), 1);
         assert!(!dir.join("native.o").exists());
         assert!(!dir.join("native.evm.geas").exists());
     }
@@ -955,7 +997,14 @@ object @Contract {
         )
         .unwrap();
         assert_eq!(
-            run_build(&input, false, Some(BuildOptLevel::O2), false, None, None),
+            run_build(
+                &input,
+                false,
+                Some(BuildOptLevel::O2),
+                Default::default(),
+                None,
+                None
+            ),
             0
         );
         let bytes = fs::read(dir.join("add.o")).unwrap();
