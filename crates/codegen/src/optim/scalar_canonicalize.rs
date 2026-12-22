@@ -350,6 +350,14 @@ fn canonicalize_binary_inst(
     if let Some(rewrite) = fold_dynamic_pow2_division(func, inst, kind, lhs, rhs) {
         return Some(rewrite);
     }
+    // Combine shifts before an EVM top-byte read becomes BYTE.
+    if matches!(
+        kind,
+        BinaryInstKind::Shl | BinaryInstKind::Shr | BinaryInstKind::Sar
+    ) && let Some(rewrite) = merge_shifts(func, kind, lhs, rhs)
+    {
+        return Some(rewrite);
+    }
     if let Some(rewrite) = canonicalize_evm_byte(func, inst, kind, lhs, rhs) {
         return Some(rewrite);
     }
@@ -430,9 +438,6 @@ fn canonicalize_binary_inst(
             })
         }
         BinaryInstKind::Mul => mul_pow2_rewrite(func, lhs, rhs),
-        BinaryInstKind::Shl | BinaryInstKind::Shr | BinaryInstKind::Sar => {
-            merge_shifts(func, kind, lhs, rhs)
-        }
         BinaryInstKind::Udiv
         | BinaryInstKind::EvmUdiv
         | BinaryInstKind::Umod
@@ -1109,35 +1114,52 @@ fn merge_unsigned_divisions(
     })
 }
 
-/// `shr a (shr b x)` is `shr (a + b) x`, and likewise for `shl` and `sar`. A
-/// total past the width becomes the width, or `width - 1` for `sar`, which
-/// shifts the same way: every bit out, or the sign into every bit.
+/// Add counts for shifts of the same kind. For `shr a (shl b (zext x))`,
+/// subtract the counts if the left shift discards only extension bits.
 fn merge_shifts(
     func: &Function,
     kind: BinaryInstKind,
     count: ValueId,
     value: ValueId,
 ) -> Option<InstSpec> {
-    let outer = imm_to_u256(func.dfg.value_imm(count)?);
-    let inner = func.dfg.value_inst(value)?;
-    if func.dfg.inst(inner).kind() != InstClassKind::Binary(kind) {
-        return None;
-    }
-    let [inner_count, x] = func.dfg.inst(inner).collect_values()[..] else {
-        return None;
-    };
-    let inner = imm_to_u256(func.dfg.value_imm(inner_count)?);
+    use BinaryInstKind::{Sar, Shl, Shr};
+
     let ty = func.dfg.value_ty(count);
-    let width = U256::from(integral_bit_width(ty)?);
-    let limit = if kind == BinaryInstKind::Sar {
-        width - U256::one()
-    } else {
-        width
+    let width = integral_bit_width(ty)?;
+    // Clamp before narrowing. Even a negative immediate denotes an unsigned count.
+    let amount = |v| {
+        let n = imm_to_u256(func.dfg.value_imm(v)?);
+        Some(n.min(U256::from(width)).as_usize())
     };
-    let total = (outer.min(width) + inner.min(width)).min(limit);
+    let outer = amount(count)?;
+    let producer = func.dfg.value_inst(value)?;
+    let InstClassKind::Binary(inner_kind @ (Shl | Shr | Sar)) = func.dfg.inst(producer).kind()
+    else {
+        return None;
+    };
+    let [inner_count, x] = func.dfg.inst(producer).collect_values()[..] else {
+        return None;
+    };
+    let inner = amount(inner_count)?;
+    let (kind, total) = match (kind, inner_kind) {
+        (a, b) if a == b => {
+            let limit = if kind == Sar { width - 1 } else { width };
+            (kind, (outer + inner).min(limit))
+        }
+        // A writer left-aligns a field and then places it in the output word.
+        // Keep shared shifts. The inverse-shift simplifier handles equal counts.
+        (Shr, Shl) if outer < width && outer != inner && func.dfg.users_num(value) == 1 => {
+            let ext = func.dfg.downcast::<&cast::Zext>(func.dfg.value_inst(x)?)?;
+            if integral_bit_width(func.dfg.value_ty(*ext.from()))? > width - inner {
+                return None;
+            }
+            (if inner > outer { Shl } else { Shr }, inner.abs_diff(outer))
+        }
+        _ => return None,
+    };
     Some(InstSpec::Binary {
         kind,
-        lhs: Operand::Imm(Immediate::from_i256(I256::from(total.as_usize()), ty)),
+        lhs: Operand::Imm(Immediate::from_i256(I256::from(total), ty)),
         rhs: Operand::Value(x),
     })
 }
@@ -1791,6 +1813,83 @@ block0:
         assert!(dumped.contains(" = shr 64.i64 v0;"), "{dumped}");
         assert!(dumped.contains(" = sar 63.i64 v0;"), "{dumped}");
         assert!(dumped.contains(" = shl 8.i8 v1;"), "{dumped}");
+    }
+
+    #[test]
+    fn places_a_zero_extended_field_in_one_shift() {
+        // A field may fit in one output word or straddle two words.
+        for (left, right, expected) in [
+            (192, 8, "shl 184"),
+            (192, 200, "shr 8"),
+            (192, 248, "shr 56"),
+            (191, 248, "shr 57"),
+            (176, 16, "shl 160"),
+        ] {
+            let (module, func_ref) = parse_test_module(&format!(
+                r#"
+target = "evm-ethereum-osaka"
+func public %f(v0.i64) -> i256 {{
+block0:
+    v1.i256 = zext v0 i256;
+    v2.i256 = shl {left}.i256 v1;
+    v3.i256 = shr {right}.i256 v2;
+    return v3;
+}}
+"#
+            ));
+            module.func_store.modify(func_ref, |func| {
+                assert!(ScalarCanonicalize::new().run(func));
+                assert!(!ScalarCanonicalize::new().run(func));
+            });
+            let dumped = dump_func(&module, func_ref);
+            assert!(
+                dumped.contains(&format!(" = {expected}.i256 v1;")),
+                "{dumped}"
+            );
+            assert!(!dumped.contains(&format!("shl {left}.i256")), "{dumped}");
+        }
+    }
+
+    #[test]
+    fn keeps_lossy_or_shared_field_shifts() {
+        for (extension, left, right, result) in [
+            ("zext", "25.i32", "shr 8.i32", "v4"),
+            ("zext", "24.i32", "shr 24.i32", "v4"),
+            ("zext", "32.i32", "shr 8.i32", "v4"),
+            ("zext", "24.i32", "shr 32.i32", "v4"),
+            ("sext", "24.i32", "shr 8.i32", "v4"),
+            ("zext", "24.i32", "sar 8.i32", "v4"),
+            ("zext", "24.i32", "shr 8.i32", "v5"),
+            ("zext", "24.i32", "shr v1", "v4"),
+            ("zext", "v1", "shr 8.i32", "v4"),
+            ("zext", "-1.i32", "shr 8.i32", "v4"),
+            ("zext", "24.i32", "shr -1.i32", "v4"),
+        ] {
+            let extra = if result == "v5" {
+                "v5.i32 = add v3 v4;"
+            } else {
+                ""
+            };
+            let (module, func_ref) = parse_test_module(&format!(
+                r#"
+target = "x86_64-unknown-native"
+func public %f(v0.i8, v1.i32) -> i32 {{
+block0:
+    v2.i32 = {extension} v0 i32;
+    v3.i32 = shl {left} v2;
+    v4.i32 = {right} v3;
+    {extra}
+    return {result};
+}}
+"#
+            ));
+            module.func_store.modify(func_ref, |func| {
+                assert!(
+                    !ScalarCanonicalize::new().run(func),
+                    "{extension} {left} {right} {result}"
+                );
+            });
+        }
     }
 
     #[test]
