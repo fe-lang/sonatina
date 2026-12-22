@@ -1,0 +1,27 @@
+---
+source: crates/codegen/tests/evm.rs
+expression: opt_ir_snapshot
+input_file: test_files/evm/packed_field_shifts.sntn
+---
+target = "evm-ethereum-osaka"
+
+func public %entry() {
+    block0:
+        v0.i64 = evm_calldata_load 0.i256;
+        v1.i256 = zext v0 i256;
+        v3.i256 = shl 184.i256 v1;
+        mstore 0.i256 v3 i256;
+        v5.i256 = shr 24.i256 v1;
+        mstore 32.i256 v5 i256;
+        v6.i256 = shl 193.i256 v1;
+        v7.i256 = shr 8.i256 v6;
+        mstore 64.i256 v7 i256;
+        evm_return 0.i256 96.i256;
+}
+
+
+object @Contract {
+    section runtime {
+        entry %entry;
+    }
+}

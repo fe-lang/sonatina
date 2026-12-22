@@ -1,0 +1,52 @@
+---
+source: crates/codegen/tests/evm.rs
+expression: "String::from_utf8(out).unwrap()"
+input_file: test_files/evm/packed_field_shifts.sntn
+---
+evm.config: stack_reach=16 vcode=true bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false opt=2
+
+object: Contract
+  section runtime: 34 bytes
+  total: 34 bytes
+
+functions:
+  mem: global_dyn_base=0x0 arena_base=0x0 scratch_peak_words=0 stable_chain_peak_words=0
+  entry: ir_blocks=1 ir_insts=10 vcode_ops=26 fixups=0 imm_bytes=8
+    mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
+
+evm:
+  case high_bit: calldata_len=32 success reason=Return gas_used=21232 gas_refunded=0 logs=0 output=call len=96 tx_gas=21152 runtime_gas=80
+  case dirty_upper_bits: calldata_len=32 success reason=Return gas_used=21328 gas_refunded=0 logs=0 output=call len=96 tx_gas=21248 runtime_gas=80
+
+
+--------------- DEBUG ---------------
+
+// func public %entry()
+entry:
+  block0:
+    PUSH0  // v1.i256 = evm_calldata_load v0;
+    CALLDATALOAD
+    PUSH0  // v3.i256 = and v1 v2;
+    NOT
+    PUSH1 0xc0 (192)
+    SHR
+    AND
+    DUP1  // v5.i256 = shl v4 v3;
+    PUSH1 0xb8 (184)
+    SHL
+    PUSH0  // evm_mstore v0 v5;
+    MSTORE
+    DUP1  // v7.i256 = shr v6 v3;
+    PUSH1 0x18 (24)
+    SHR
+    PUSH1 0x20 (32)  // evm_mstore 32.i256 v7;
+    MSTORE
+    PUSH1 0xc1 (193)  // v10.i256 = shl 193.i256 v3;
+    SHL
+    PUSH1 0x8 (8)  // v12.i256 = shr 8.i256 v10;
+    SHR
+    PUSH1 0x40 (64)  // evm_mstore 64.i256 v12;
+    MSTORE
+    PUSH1 0x60 (96)  // evm_return v0 96.i256;
+    PUSH0
+    RETURN

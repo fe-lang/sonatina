@@ -2557,7 +2557,11 @@ func public %shifted_high(v0.i64, v1.i64) -> i64 {{
         assert!(high.contains("return v1;"), "{target}\n{optimized}");
         let shifted = optimized.split("func public %shifted_high").nth(1).unwrap();
         assert!(!shifted.contains(" or "), "{target}\n{optimized}");
-        assert!(!shifted.contains("13."), "{target}\n{optimized}");
+        // The low word falls out and the two remaining shifts, 64 left
+        // and 77 right, become one right shift of the high word.
+        assert!(!shifted.contains(" shl "), "{target}\n{optimized}");
+        assert_eq!(shifted.matches(" shr ").count(), 1, "{target}\n{optimized}");
+        assert!(shifted.contains(" = shr 13."), "{target}\n{optimized}");
     }
 }
 
