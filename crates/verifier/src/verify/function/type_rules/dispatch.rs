@@ -846,7 +846,7 @@ fn validate_const_data_ty(
         ));
         return false;
     }
-    if ty.is_integral() {
+    if ty.is_integral() || ty.is_float() {
         return true;
     }
 

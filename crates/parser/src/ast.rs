@@ -309,6 +309,7 @@ impl FromSyntax<Error> for GvInitializer {
 #[derive(Debug)]
 pub enum GvInitializerKind {
     Immediate(Immediate),
+    Hex(Immediate),
     FloatDecimal(String),
     Array(Vec<GvInitializer>),
     Struct(Vec<GvInitializer>),
@@ -1151,7 +1152,7 @@ fn parse_i256_gv_value(node: &mut Node<Error>, mut txt: &str, is_hex: bool) -> G
             if is_negative {
                 i256 = I256::zero().overflowing_sub(i256).0;
             }
-            GvInitializerKind::Immediate(Immediate::I256(i256))
+            GvInitializerKind::Hex(Immediate::I256(i256))
         } else {
             node.error(Error::NumberOutOfBounds(node.span));
             GvInitializerKind::Error

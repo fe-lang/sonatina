@@ -321,6 +321,8 @@ fn is_zero_constant(function: &Function, value: ValueId) -> bool {
 fn is_zero_initializer(init: &GvInitializer) -> bool {
     match init {
         GvInitializer::Immediate(Immediate::EnumTag { .. }) => false,
+        GvInitializer::Immediate(Immediate::F32(bits)) => *bits == 0,
+        GvInitializer::Immediate(Immediate::F64(bits)) => *bits == 0,
         GvInitializer::Immediate(imm) => imm.as_i256().is_zero(),
         GvInitializer::Array(elements) | GvInitializer::Struct(elements) => {
             elements.iter().all(is_zero_initializer)

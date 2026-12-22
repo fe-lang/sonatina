@@ -81,13 +81,12 @@ fn fold_branch(func: &mut Function, cfg: &ControlFlowGraph, block: BlockId) -> O
             };
             let (on_nz, on_z) = (incoming(nz_from)?, incoming(z_from)?);
             let result = func.dfg.inst_result(phi)?;
+            if !func.dfg.value_ty(result).is_integral() {
+                return None;
+            }
             let one = |imm: Immediate| imm.is_one() || imm == Immediate::I1(true);
             let boolean = one(on_nz) && on_z.is_zero() || on_nz.is_zero() && one(on_z);
-            (boolean && func.dfg.value_ty(result).is_integral()).then_some((
-                phi,
-                result,
-                on_nz.is_zero(),
-            ))
+            boolean.then_some((phi, result, on_nz.is_zero()))
         })
         .collect();
     if folds.is_empty() {

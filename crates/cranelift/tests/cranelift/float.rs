@@ -279,3 +279,75 @@ block0:
         );
     }
 }
+
+#[test]
+fn native_float_phi_survives_optimized_boolean_folding() {
+    let source = r#"
+func public %choose(v0.i1) -> f64 {
+block0:
+    br v0 block1 block2;
+block1:
+    jump block3;
+block2:
+    jump block3;
+block3:
+    v1.f64 = phi (1.0.f64 block1) (2.0.f64 block2);
+    return v1;
+}
+"#;
+    for level in [OptLevel::O1, OptLevel::O2, OptLevel::Os] {
+        let artifact = Compile::new(
+            parse_verified_native_module(source),
+            CraneliftJitBackend::new(),
+        )
+        .with_opt_level(level)
+        .compile()
+        .expect("float phi should survive optimized pipelines");
+        let choose: unsafe extern "C" fn(bool) -> f64 =
+            unsafe { std::mem::transmute(artifact.function_address("choose").unwrap()) };
+        assert_eq!(unsafe { choose(true) }, 1.0, "{level:?}");
+        assert_eq!(unsafe { choose(false) }, 2.0, "{level:?}");
+    }
+}
+
+#[test]
+fn native_float_constant_copy_preserves_nonzero_and_negative_zero() {
+    let source = r#"
+global private const [f32; 1] $positive = [1.5];
+global private const [f32; 1] $negative_zero = [-0.0];
+
+func public %copy_positive(v0.*[f32; 1]) {
+block0:
+    v1.constref<[f32; 1]> = const.ref $positive;
+    v2.[f32; 1] = const.load v1;
+    mstore v0 v2 [f32; 1];
+    return;
+}
+func public %copy_negative_zero(v0.*[f32; 1]) {
+block0:
+    v1.constref<[f32; 1]> = const.ref $negative_zero;
+    v2.[f32; 1] = const.load v1;
+    mstore v0 v2 [f32; 1];
+    return;
+}
+"#;
+    for level in [OptLevel::O0, OptLevel::O2] {
+        let artifact = Compile::new(
+            parse_verified_native_module(source),
+            CraneliftJitBackend::new(),
+        )
+        .with_opt_level(level)
+        .compile()
+        .expect("float aggregate constants should copy");
+        for (name, bits) in [
+            ("copy_positive", 1.5f32.to_bits()),
+            ("copy_negative_zero", (-0.0f32).to_bits()),
+        ] {
+            let copy: unsafe extern "C" fn(*mut f32) =
+                unsafe { std::mem::transmute(artifact.function_address(name).unwrap()) };
+            let mut value = 0.0f32;
+            unsafe { copy(&mut value) };
+            assert_eq!(value.to_bits(), bits, "{name} {level:?}");
+        }
+    }
+}
