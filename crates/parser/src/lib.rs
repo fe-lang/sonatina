@@ -605,7 +605,34 @@ impl BuildCtx {
         };
 
         match &init.kind {
+            ast::GvInitializerKind::FloatDecimal(text) => {
+                let imm = match ty {
+                    Type::F32 => text
+                        .parse::<f32>()
+                        .ok()
+                        .map(|value| Immediate::F32(value.to_bits())),
+                    Type::F64 => text
+                        .parse::<f64>()
+                        .ok()
+                        .map(|value| Immediate::F64(value.to_bits())),
+                    _ => {
+                        type_error(ty);
+                        return None;
+                    }
+                };
+                match imm {
+                    Some(imm) => Some(GvInitializer::Immediate(imm)),
+                    None => {
+                        self.errors.push(Error::NumberOutOfBounds(init.span));
+                        None
+                    }
+                }
+            }
             ast::GvInitializerKind::Immediate(imm) => {
+                if ty.is_float() {
+                    type_error(ty);
+                    return None;
+                }
                 let ty = if ty.is_integral() {
                     ty
                 } else if ty.is_pointer(&mb.ctx) {

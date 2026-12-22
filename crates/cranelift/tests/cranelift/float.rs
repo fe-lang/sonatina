@@ -186,3 +186,96 @@ block0:
         }
     }
 }
+
+#[test]
+fn native_float_globals_enum_payloads_and_masked_unary_use() {
+    let source = r#"
+type @Pair = { f32, f64 };
+type @Mixed = enum { #Small(f32), #Large(f64) };
+global private const f32 $scalar = 1.5;
+global private const @Pair $pair = {-0.0, -2.25};
+
+func public %global_scalar() -> f32 {
+block0:
+    v0.i64 = sym_addr $scalar;
+    v1.*f32 = int_to_ptr v0 *f32;
+    v2.f32 = mload v1 f32;
+    return v2;
+}
+
+func public %global_pair() -> f64 {
+block0:
+    v0.i64 = sym_addr $pair;
+    v1.i64 = add v0 8.i64;
+    v2.*f64 = int_to_ptr v1 *f64;
+    v3.f64 = mload v2 f64;
+    return v3;
+}
+
+func public %global_pair_first() -> f32 {
+block0:
+    v0.i64 = sym_addr $pair;
+    v1.*f32 = int_to_ptr v0 *f32;
+    v2.f32 = mload v1 f32;
+    return v2;
+}
+
+func public %small_enum(v0.f32) -> f32 {
+block0:
+    v1.@Mixed = enum.make @Mixed #Small (v0);
+    enum.assert_variant v1 #Small;
+    v2.f32 = enum.extract v1 #Small 0.i8;
+    return v2;
+}
+
+func public %masked_neg(v0.i32) -> f32 {
+block0:
+    v1.i32 = and v0 0x7fffffff.i32;
+    v2.f32 = bitcast v1 f32;
+    v3.f32 = fneg v2;
+    return v3;
+}
+"#;
+    for level in [OptLevel::O0, OptLevel::O2] {
+        let artifact = Compile::new(
+            parse_verified_native_module(source),
+            CraneliftJitBackend::new(),
+        )
+        .with_opt_level(level)
+        .compile()
+        .expect("native float globals, enums and masks should compile");
+        let scalar: unsafe extern "C" fn() -> f32 =
+            unsafe { std::mem::transmute(artifact.function_address("global_scalar").unwrap()) };
+        let pair: unsafe extern "C" fn() -> f64 =
+            unsafe { std::mem::transmute(artifact.function_address("global_pair").unwrap()) };
+        let pair_first: unsafe extern "C" fn() -> f32 =
+            unsafe { std::mem::transmute(artifact.function_address("global_pair_first").unwrap()) };
+        let small: unsafe extern "C" fn(f32) -> f32 =
+            unsafe { std::mem::transmute(artifact.function_address("small_enum").unwrap()) };
+        let masked: unsafe extern "C" fn(u32) -> f32 =
+            unsafe { std::mem::transmute(artifact.function_address("masked_neg").unwrap()) };
+        assert_eq!(unsafe { scalar() }.to_bits(), 1.5f32.to_bits(), "{level:?}");
+        assert_eq!(
+            unsafe { pair() }.to_bits(),
+            (-2.25f64).to_bits(),
+            "{level:?}"
+        );
+        assert_eq!(
+            unsafe { pair_first() }.to_bits(),
+            (-0.0f32).to_bits(),
+            "{level:?}"
+        );
+        for bits in [0x8000_0000, 0x7fc0_1234] {
+            assert_eq!(
+                unsafe { small(f32::from_bits(bits)) }.to_bits(),
+                bits,
+                "{level:?}"
+            );
+        }
+        assert_eq!(
+            unsafe { masked((-1.0f32).to_bits()) }.to_bits(),
+            (-1.0f32).to_bits(),
+            "{level:?}"
+        );
+    }
+}

@@ -289,6 +289,7 @@ impl FromSyntax<Error> for GvInitializer {
                 match node.rule {
                     Rule::decimal => parse_i256_gv_value(node, node.txt, false),
                     Rule::hex => parse_i256_gv_value(node, node.txt, true),
+                    Rule::float_decimal => GvInitializerKind::FloatDecimal(node.txt.to_string()),
                     _ => unreachable!(),
                 }
             }
@@ -308,6 +309,7 @@ impl FromSyntax<Error> for GvInitializer {
 #[derive(Debug)]
 pub enum GvInitializerKind {
     Immediate(Immediate),
+    FloatDecimal(String),
     Array(Vec<GvInitializer>),
     Struct(Vec<GvInitializer>),
     Error,

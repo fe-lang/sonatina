@@ -593,6 +593,19 @@ fn verify_signature_type(
         ty,
     };
 
+    if matches!(ctx.triple.architecture, Architecture::Evm) && matches!(ty, Type::F32 | Type::F64) {
+        report.push(
+            Diagnostic::error(
+                DiagnosticCode::InvalidTypeRef,
+                "floating-point types are unsupported by the EVM target",
+                location,
+            )
+            .with_note(usage),
+            cfg.max_diagnostics,
+        );
+        return;
+    }
+
     let type_is_valid = is_type_valid(ctx, ty);
     if !type_is_valid {
         report.push(

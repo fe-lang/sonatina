@@ -90,6 +90,15 @@ pub(super) fn store_variant(
             && !indirect
             && let [scalar] = field_part_values(function, value, value_map, builder)?[..]
         {
+            let scalar = match ty {
+                Type::F32 => builder
+                    .ins()
+                    .bitcast(clif::types::I32, MemFlagsData::new(), scalar),
+                Type::F64 => builder
+                    .ins()
+                    .bitcast(clif::types::I64, MemFlagsData::new(), scalar),
+                _ => scalar,
+            };
             let wide = builder.ins().uextend(piece_ty, scalar);
             builder.ins().store(MemFlagsData::new(), wide, dst, offset);
         } else {

@@ -214,7 +214,7 @@ impl State for Machine {
         let size = self.module_ctx.size_of_unchecked(ty);
 
         // Load a value of aggregate type.
-        if !(ty.is_integral() || ty.is_pointer(&self.module_ctx)) {
+        if !(ty.is_integral() || ty.is_float() || ty.is_pointer(&self.module_ctx)) {
             let mut fields = Vec::new();
 
             match ty.resolve_compound(&self.module_ctx).unwrap() {
@@ -270,7 +270,11 @@ impl State for Machine {
             Endian::Le => I256::from_le_bytes(&bytes),
         };
 
-        let imm = Immediate::from_i256(value_i256, imm_ty(&self.module_ctx, ty));
+        let imm = match ty {
+            Type::F32 => Immediate::from_i256(value_i256, Type::I32).bitcast(Type::F32),
+            Type::F64 => Immediate::from_i256(value_i256, Type::I64).bitcast(Type::F64),
+            _ => Immediate::from_i256(value_i256, imm_ty(&self.module_ctx, ty)),
+        };
         EvalValue::Imm(imm)
     }
 
@@ -291,7 +295,7 @@ impl State for Machine {
         }
 
         // Store a value of aggregate type.
-        if !(ty.is_integral() || ty.is_pointer(&self.module_ctx)) {
+        if !(ty.is_integral() || ty.is_float() || ty.is_pointer(&self.module_ctx)) {
             let EvalValue::Aggregate {
                 fields,
                 ty: value_ty,
@@ -354,6 +358,11 @@ impl State for Machine {
         // Store a value of integer/pointer type.
         let Some(value) = value.as_imm() else {
             panic!("non-immediate value in a scalar store");
+        };
+        let value = match value {
+            Immediate::F32(_) => value.bitcast(Type::I32),
+            Immediate::F64(_) => value.bitcast(Type::I64),
+            _ => value,
         };
 
         match self.module_ctx.endian() {

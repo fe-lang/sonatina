@@ -295,3 +295,57 @@ block0:
         ]
     );
 }
+
+#[test]
+fn interpreter_roundtrips_float_memory_bits() {
+    let source = r#"
+target = "x86_64-unknown-native"
+
+func public %f32_memory(v0.f32) -> f32 {
+block0:
+    v1.*f32 = alloca f32;
+    mstore v1 v0 f32;
+    v2.f32 = mload v1 f32;
+    return v2;
+}
+
+func public %f64_memory(v0.f64) -> f64 {
+block0:
+    v1.*f64 = alloca f64;
+    mstore v1 v0 f64;
+    v2.f64 = mload v1 f64;
+    return v2;
+}
+"#;
+    let parsed = sonatina_parser::parse_module(source).unwrap();
+    let find = |name: &str| {
+        parsed
+            .module
+            .ctx
+            .declared_funcs
+            .iter()
+            .find_map(|entry| (entry.value().name() == name).then(|| *entry.key()))
+            .unwrap()
+    };
+    let f32_memory = find("f32_memory");
+    let f64_memory = find("f64_memory");
+    let mut machine = Machine::new(parsed.module);
+    for bits in [0x8000_0000u32, 0x7fc0_1234] {
+        let value = EvalValue::Imm(Immediate::F32(bits));
+        assert_eq!(
+            machine
+                .run_results(f32_memory, vec![value.clone()])
+                .as_slice(),
+            &[value]
+        );
+    }
+    for bits in [0x8000_0000_0000_0000u64, 0x7ff8_0000_0000_1234] {
+        let value = EvalValue::Imm(Immediate::F64(bits));
+        assert_eq!(
+            machine
+                .run_results(f64_memory, vec![value.clone()])
+                .as_slice(),
+            &[value]
+        );
+    }
+}

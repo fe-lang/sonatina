@@ -121,6 +121,28 @@ fn evm_float_types_are_rejected_by_target_layout() {
 }
 
 #[test]
+fn evm_primitive_float_signatures_and_values_are_rejected() {
+    let sources = [
+        "target = \"evm-ethereum-london\"\nfunc public %identity(v0.f32) -> f32 {\nblock0:\n    return v0;\n}\n",
+        "target = \"evm-ethereum-london\"\nfunc public %value() -> i32 {\nblock0:\n    v0.f32 = bitcast 0.i32 f32;\n    return 0.i32;\n}\n",
+    ];
+    for source in sources {
+        let parsed = parse_module(source).unwrap();
+        let report = verify_module(
+            &parsed.module,
+            &VerifierConfig::for_level(VerificationLevel::Full),
+        );
+        assert!(
+            has_message(
+                &report,
+                "floating-point types are unsupported by the EVM target"
+            ),
+            "{report}"
+        );
+    }
+}
+
+#[test]
 fn sparse_block_ids_parse_verify_and_roundtrip() {
     let source = include_str!("fixtures/sparse_blocks.sntn");
     for target in ["evm-ethereum-london", "aarch64-unknown-native"] {

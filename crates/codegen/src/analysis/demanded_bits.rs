@@ -162,7 +162,9 @@ impl<'a> DemandedBitsQuery<'a> {
         };
 
         match kind {
-            UnaryInstKind::Fneg | UnaryInstKind::Fsqrt => {}
+            UnaryInstKind::Fneg | UnaryInstKind::Fsqrt => {
+                self.add_demand(*arg, type_mask_or_zero(self.func, *arg), worklist, queued);
+            }
             UnaryInstKind::Not => self.add_demand(*arg, demand, worklist, queued),
             UnaryInstKind::Bswap => {
                 let demand = bswap_bits(self.func.dfg.value_ty(*arg), demand);
