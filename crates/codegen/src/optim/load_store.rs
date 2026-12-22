@@ -781,15 +781,11 @@ fn transfer_forward(
 ) -> bool {
     let effects = memory_effects(func, inst, objects);
 
-    if let Some(key) = forwardable_read_key(func, inst, analysis, &effects) {
+    if let Some((key, result)) = forwardable_read(func, inst, analysis, &effects) {
         if let Some(&known) = state.exact.get(&key)
             && func.dfg.has_value(known)
         {
             if rewrite {
-                let result = func
-                    .dfg
-                    .inst_result(inst)
-                    .expect("forwardable reads must produce a result");
                 func.dfg.change_to_alias(result, known);
                 remove_inst(func, inst);
                 analysis.clear();
@@ -798,10 +794,6 @@ fn transfer_forward(
             return false;
         }
 
-        let result = func
-            .dfg
-            .inst_result(inst)
-            .expect("forwardable reads must produce a result");
         if is_storage_key(&key) {
             state.loaded.insert(key.clone());
         }
@@ -1299,12 +1291,12 @@ fn expected_loaded_value_type(key: &TrackedLocKey) -> Type {
     }
 }
 
-fn forwardable_read_key(
+fn forwardable_read(
     func: &Function,
     inst: InstId,
     analysis: &mut MemoryAccessAnalysis,
     effects: &sonatina_ir::InstEffects,
-) -> Option<TrackedLocKey> {
+) -> Option<(TrackedLocKey, ValueId)> {
     let inst_data = func.dfg.inst(inst);
     let is = func.inst_set();
 
@@ -1318,11 +1310,15 @@ fn forwardable_read_key(
         return None;
     }
 
-    effects
+    let access = effects
         .accesses
         .iter()
-        .find(|access| access.kind == AccessKind::Read && access.must_happen)
-        .and_then(|access| analysis.trackable_exact_loc(func, access))
+        .find(|access| access.kind == AccessKind::Read && access.must_happen)?;
+    let key = analysis.trackable_exact_loc(func, access)?;
+    let result = func.dfg.inst_result(inst)?;
+    // A narrow EVM load truncates a whole word. It can neither reuse
+    // the word as its result nor supply the word to a subsequent load.
+    (func.dfg.value_ty(result) == expected_loaded_value_type(&key)).then_some((key, result))
 }
 
 /// Whether `inst` may be removed when it is dead or writes the value already
@@ -1659,7 +1655,7 @@ block0:
             .expect("live load should come from an instruction");
         let mut analysis = MemoryAccessAnalysis::new();
         let effects = builder.func.dfg.effects(live_inst);
-        let key = forwardable_read_key(&builder.func, live_inst, &mut analysis, &effects)
+        let (key, _) = forwardable_read(&builder.func, live_inst, &mut analysis, &effects)
             .expect("live load should be forwardable");
 
         let mut state = AvailState::default();
@@ -1777,6 +1773,58 @@ block0:
     fn removes_a_storage_write_before_a_call_that_always_returns() {
         let dumped = write_call_write("block0:\n    return;");
         assert_eq!(dumped.matches("evm_sstore").count(), 1, "{dumped}");
+    }
+
+    #[test]
+    fn narrow_reads_neither_use_nor_replace_a_full_storage_word() {
+        for (load, store) in [("evm_sload", "evm_sstore"), ("evm_tload", "evm_tstore")] {
+            for initial in ["".to_owned(), format!("{store} 0.i256 511.i256;")] {
+                let dumped = solve(&format!(
+                    r#"func public %f() -> i256 {{
+block0:
+    {initial}
+    v0.i8 = {load} 0.i256;
+    v1.i256 = zext v0 i256;
+    v2.i256 = {load} 0.i256;
+    v3.i256 = add v1 v2;
+    return v3;
+}}"#
+                ));
+                assert!(dumped.contains(&format!(".i8 = {load}")), "{dumped}");
+                assert_eq!(
+                    dumped.contains(&format!(".i256 = {load}")),
+                    initial.is_empty(),
+                    "{dumped}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn calldata_loads_still_forward_at_the_same_width() {
+        // Unlike a storage key, a calldata location includes the result type.
+        let dumped = solve(
+            r#"func public %f() -> i256 {
+block0:
+    v0.i8 = evm_calldata_load 0.i256;
+    v1.i256 = evm_calldata_load 0.i256;
+    v2.i8 = evm_calldata_load 0.i256;
+    v3.i8 = add v0 v2;
+    v4.i256 = zext v3 i256;
+    v5.i256 = add v1 v4;
+    return v5;
+}"#,
+        );
+        assert_eq!(
+            dumped.matches(".i8 = evm_calldata_load").count(),
+            1,
+            "{dumped}"
+        );
+        assert_eq!(
+            dumped.matches(".i256 = evm_calldata_load").count(),
+            1,
+            "{dumped}"
+        );
     }
 
     #[test]
