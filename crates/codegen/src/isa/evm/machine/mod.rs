@@ -1,3 +1,4 @@
+mod bit_field;
 pub(crate) mod branch;
 pub(crate) mod copy;
 pub(crate) mod final_spills;

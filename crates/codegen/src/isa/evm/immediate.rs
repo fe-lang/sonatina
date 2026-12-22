@@ -375,7 +375,7 @@ fn trailing_zero_bits(value: U256) -> u32 {
     bits
 }
 
-fn low_mask_bit_width(value: U256) -> Option<u32> {
+pub(super) fn low_mask_bit_width(value: U256) -> Option<u32> {
     let bytes = value.to_big_endian();
     let mut bits = 0u32;
 
