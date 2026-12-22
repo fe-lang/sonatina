@@ -39,14 +39,14 @@ main_root:
   block3:
     PUSH1 0xff (255)  // v11.i256 = and v7 255.i256;
     AND
-    PUSH1 0x1 (1)  // v14.i256 = lt v11 1.i256;
     PUSH1 0x1 (1)  // v12.i256 = sub v11 1.i256;
-    DUP3
+    DUP2
     SUB
     PUSH1 0xff (255)  // v13.i256 = and v12 255.i256;
     AND
-    SWAP2  // v14.i256 = lt v11 1.i256;
-    LT
+    SWAP1  // v14.i256 = lt v11 1.i256;
+    PUSH1 0x1 (1)
+    GT
     PUSH1 block6  // br v14 block26 block7;
     JUMPI
   block7:

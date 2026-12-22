@@ -547,14 +547,14 @@ path_clear_file:
     MLOAD
     PUSH1 0xff (255)  // v73.i256 = and v72 v29;
     AND
-    PUSH1 0x1 (1)  // v61.i256 = lt v73 v14;
     PUSH1 0x1 (1)  // v74.i256 = sub v73 v14;
-    DUP3
+    DUP2
     SUB
     PUSH1 0xff (255)  // v82.i256 = and v74 v29;
     AND
-    SWAP2  // v61.i256 = lt v73 v14;
-    LT
+    SWAP1  // v61.i256 = lt v73 v14;
+    PUSH1 0x1 (1)
+    GT
     PUSH1 block24  // br v61 block38 block30;
     JUMPI
   block30:
