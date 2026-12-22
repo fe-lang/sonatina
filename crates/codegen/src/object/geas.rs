@@ -10,6 +10,8 @@
 //! a terminator, we print that terminator's byte. This can hide a control-flow
 //! boundary from its stack checker, as can raw opcodes and indirect jumps.
 
+mod structured;
+
 use std::{
     collections::BTreeSet,
     fmt::{self, Write},
@@ -41,6 +43,7 @@ pub struct GeasSource(Arc<SectionSource>);
 struct SectionSource {
     target: TargetTriple,
     body: String,
+    definitions: String,
     macro_terminator: Option<(Range<usize>, OpCode)>,
     embeds: Vec<(SectionId, GeasSource)>,
 }
@@ -75,6 +78,7 @@ impl GeasSource {
             let mut raw_tails = FxHashSet::default();
             self.collect_raw_tails(false, &mut FxHashSet::default(), &mut raw_tails);
             self.write_embeds(out, &raw_tails, &mut FxHashSet::default())?;
+            out.write_str(&self.0.definitions)?;
             out.write_str(&self.0.body)
         })
     }
@@ -108,6 +112,7 @@ impl GeasSource {
         for (id, source) in &self.0.embeds {
             if written.insert(*id) {
                 source.write_embeds(out, raw_tails, written)?;
+                out.write_str(&source.0.definitions)?;
                 writeln!(out, "#define %{}() {{", macro_name(*id))?;
                 let body = &source.0.body;
                 if raw_tails.contains(id)
@@ -136,6 +141,7 @@ pub(super) fn render_section(
     symtab: &FxHashMap<SymbolId, SymbolDef>,
     blobs: &[Vec<u8>],
     embeds: &[SectionEmbed<'_>],
+    structured: Option<(&crate::isa::evm::EvmPreparedSection, SectionId)>,
 ) -> GeasSource {
     let target = module.ctx.triple;
     let fork = geas_fork(&target.operating_system.to_string()).1;
@@ -201,6 +207,9 @@ pub(super) fn render_section(
 
     // Geas instruction macros have local labels. Subtracting their start
     // address keeps embedded code offsets relative to the embedded section.
+    let structure = structured
+        .map(|(prepared, id)| structured::Structure::build(prepared, id, layout, &labels, fork))
+        .unwrap_or_default();
     let mut body = String::new();
     if has_address {
         body.push_str(".section_start:\n");
@@ -214,9 +223,16 @@ pub(super) fn render_section(
             let pc = unit.insn_offset(inst);
             let vcode = unit.vcode();
             let op = vcode.insts[inst];
+            if let Some(heading) = structure.headings.get(&pc) {
+                writeln!(body, "{heading}").unwrap();
+            }
+            if let Some(replacement) = structure.replacements.get(&pc) {
+                body.push_str(replacement);
+                continue;
+            }
             if labels.contains(&pc) {
                 if matches!(op, OpCode::JUMPDEST) {
-                    writeln!(body, "l{pc:x}:").unwrap();
+                    writeln!(body, "{}:", structure.label(pc)).unwrap();
                     continue;
                 }
                 writeln!(body, ".l{pc:x}:").unwrap();
@@ -251,7 +267,18 @@ pub(super) fn render_section(
                         }
                     }
                 } else {
-                    write!(body, " {relocation}").unwrap();
+                    match relocation {
+                        Relocation::Address(pc) => {
+                            write!(body, " @{} - @section_start", structure.label(pc))
+                        }
+                        Relocation::Size { start, end } => write!(
+                            body,
+                            " @{} - @{}",
+                            structure.label(end),
+                            structure.label(start)
+                        ),
+                    }
+                    .unwrap();
                 }
             } else if !immediate.is_empty() {
                 body.push_str(" 0x");
@@ -298,6 +325,7 @@ pub(super) fn render_section(
         target,
         body,
         macro_terminator,
+        definitions: structure.definitions,
         embeds: embeds
             .iter()
             .map(|embed| {
@@ -319,15 +347,6 @@ fn instructions(unit: &FuncLayout<OpCode>) -> impl Iterator<Item = VCodeInst> + 
 enum Relocation {
     Address(u32),
     Size { start: u32, end: u32 },
-}
-
-impl fmt::Display for Relocation {
-    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            Self::Address(offset) => write!(out, "@l{offset:x} - @section_start"),
-            Self::Size { start, end } => write!(out, "@l{end:x} - @l{start:x}"),
-        }
-    }
 }
 
 fn relocation(
@@ -699,7 +718,8 @@ mod tests {
         layout
             .resize(&mut |_, _| SmallVec::new(), &mut |_, _| {}, 0)
             .unwrap();
-        let listing = render_section(&module, &layout, &FxHashMap::default(), &[], &[]).to_string();
+        let listing =
+            render_section(&module, &layout, &FxHashMap::default(), &[], &[], None).to_string();
         assert!(
             listing.contains("    #bytes 0xfe0011 ; INVALID\n"),
             "{listing}"

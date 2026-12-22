@@ -619,7 +619,7 @@ fn compile_section(
             object_name,
             &data,
             &embeds,
-            section_name,
+            (section_name, section_id),
             opts,
         )
         .map_err(|e| match e {
