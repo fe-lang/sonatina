@@ -15,7 +15,10 @@ use sonatina_ir::{
 
 use super::{
     EvmBackend, EvmPreparedSection, LateCleanupProfile, OpCode, RunsTarget,
-    emit::{dup_op, prune_redundant_opcode_sequences_post_jump_tables},
+    emit::{
+        MAX_SWAP1_HOIST_WINDOW, dup_op, prune_redundant_opcode_sequences_post_jump_tables,
+        pure_hoistable_stack_effect,
+    },
     late_block_merge::{
         create_inst, is_non_fallthrough_terminal, opcode_stack_summary, replace_block_insts,
     },
@@ -314,6 +317,49 @@ impl<'a> Scan<'a> {
         table
     }
 
+    // Replacing a final-use SWAP1 by a DUP can make the selector a
+    // self-contained expression. The post-table peephole then moves the
+    // table ahead of that expression and drops the dispatch SWAP1. Only
+    // price same-block expressions built on this one input. DUPs of
+    // other incoming words may depend on which literals are retained.
+    fn hoists_table(&self, input: usize) -> bool {
+        let block = self.sites[input].0;
+        let mut height = 1usize;
+        for pair in self.sites[input + 1..]
+            .windows(2)
+            .take(MAX_SWAP1_HOIST_WINDOW)
+        {
+            let (here, i) = pair[0];
+            if here != block {
+                return false;
+            }
+            if relative(self.code, i).is_some() {
+                return height == 1
+                    && pair[1].0 == block
+                    && matches!(self.code.insts[pair[1].1], OpCode::SWAP1);
+            }
+            let Some((pops, pushes, dup)) =
+                pure_hoistable_stack_effect(self.code, &self.protected, i, false)
+            else {
+                return false;
+            };
+            if height < pops || dup.is_some_and(|depth| usize::from(depth) > height) {
+                return false;
+            }
+            // A cached PUSH1 must stay reachable below the expression,
+            // the threaded accumulator and the hoisted table. Outlining
+            // adds a return PC but needs one cache slot for the table.
+            if matches!(self.code.insts[i], OpCode::PUSH1) && height + LIMIT + 2 > 16 {
+                return false;
+            }
+            height = height - pops + pushes;
+            if height == 0 {
+                return false;
+            }
+        }
+        false
+    }
+
     // Walk one complete switch, from its input setup through consumption
     // of its result. All targets must be in layout order, with no side entry.
     fn switch(&self, start: usize, table: usize, mut deferred: usize) -> Option<(usize, usize)> {
@@ -454,7 +500,10 @@ fn shared_table(code: &Code, sites: &[Site], cached: &[u8]) -> Option<(VCodeInst
     Some((first?, 32 * count - 34))
 }
 
-fn plan(code: &Code, sites: &[Site], start: usize, end: usize, runs: RunsTarget) -> Option<Plan> {
+fn plan(scan: &Scan<'_>, start: usize, end: usize, runs: RunsTarget) -> Option<Plan> {
+    let code = scan.code;
+    let sites = &scan.sites;
+    let mut hoisted = 0;
     // Limit ordinary candidates to PUSH1 so counting and ranking need at
     // most 256 entries. PUSH0 already takes one byte and costs less than DUP.
     let mut uses = FxHashMap::default();
@@ -462,7 +511,7 @@ fn plan(code: &Code, sites: &[Site], start: usize, end: usize, runs: RunsTarget)
     let mut room = LIMIT;
     let mut prefixes = Vec::new();
     let mut outer_dups = Vec::new();
-    for &(block, i) in &sites[start..end] {
+    for (offset, &(block, i)) in sites[start..end].iter().enumerate() {
         let op = local_op(code.insts[i], height);
         if matches!(op, OpCode::PUSH1) {
             let value = code.inst_imm_bytes.get(i)?.1[0];
@@ -477,6 +526,7 @@ fn plan(code: &Code, sites: &[Site], start: usize, end: usize, runs: RunsTarget)
                 outer_dups.push((i, adjusted));
                 if matches!(code.insts[i], OpCode::SWAP1) {
                     prefixes.push(block);
+                    hoisted += i64::from(scan.hoists_table(start + offset));
                 }
             }
         }
@@ -503,14 +553,19 @@ fn plan(code: &Code, sites: &[Site], start: usize, end: usize, runs: RunsTarget)
         let mut table = None;
         if n < room
             && let Some((inst, saving)) = shared_table(code, &sites[start..end], &cached)
-            && runs.pays(-5, -saving)
+            // The first retained item also unlocks the selector rewrite.
+            && (n == 0 || runs.pays(-5, -saving))
         {
             table = Some(inst);
             bytes += saving;
         }
-        // Charge the POPs even if a subsequent SWAP peephole recovers gas.
-        bytes -= deferred;
-        let gas = 5 * (n as i64 + i64::from(table.is_some())) + 2 * deferred;
+        if n == 0 && table.is_none() {
+            continue;
+        }
+        // Every retained plan defers the same inputs. Charge the extra
+        // POPs and credit the SWAP1s eliminated by the later peephole.
+        bytes += hoisted - deferred;
+        let gas = 5 * (n as i64 + i64::from(table.is_some())) + 2 * deferred - 3 * hoisted;
         if runs.pays(best_gas - gas, best_bytes - bytes) {
             best = (n, table);
             (best_gas, best_bytes) = (gas, bytes);
@@ -576,7 +631,7 @@ fn retain_region(
             continue;
         }
         if let Some((start, end, _)) = region.take()
-            && let Some(p) = plan(code, &scan.sites, start, end, runs)
+            && let Some(p) = plan(&scan, start, end, runs)
         {
             plans.push(p);
         }
@@ -586,7 +641,7 @@ fn retain_region(
         }
     }
     if let Some((start, end, _)) = region
-        && let Some(p) = plan(code, &scan.sites, start, end, runs)
+        && let Some(p) = plan(&scan, start, end, runs)
     {
         plans.push(p);
     }
@@ -676,6 +731,10 @@ mod tests {
     }
 
     fn switches(consumed: usize) -> (Code, Vec<BlockId>) {
+        switches_with_mask(consumed, 255)
+    }
+
+    fn switches_with_mask(consumed: usize, mask: u8) -> (Code, Vec<BlockId>) {
         use OpCode::*;
         let consume = consumed > 0;
         let mut v = Code::default();
@@ -710,7 +769,7 @@ mod tests {
             }
             if last_use {
                 v.add_inst_to_block(SWAP1, None, b);
-                push_byte(&mut v, b, 255);
+                push_byte(&mut v, b, mask);
                 v.add_inst_to_block(AND, None, b);
             }
             let push = v.add_inst_to_block(PUSH32, None, b);
@@ -779,6 +838,10 @@ mod tests {
     }
 
     fn execute(code: &[u8], digit: u8) -> Vec<u8> {
+        execute_with_gas(code, digit).0
+    }
+
+    fn execute_with_gas(code: &[u8], digit: u8) -> (Vec<u8>, u64) {
         let addr = Address::repeat_byte(0x12);
         let mut db = revm::InMemoryDB::default();
         let bytecode = Bytecode::new_raw(Bytes::copy_from_slice(code));
@@ -801,7 +864,7 @@ mod tests {
             .build();
         let result = vm.transact().unwrap().result;
         assert!(result.is_success(), "{result:?}");
-        result.output().unwrap().to_vec()
+        (result.output().unwrap().to_vec(), result.gas_used())
     }
 
     #[test]
@@ -850,6 +913,114 @@ mod tests {
             assert_eq!(v.insts.len(), before, "case {case}");
         }
     }
+
+    #[test]
+    fn price_counts_the_swaps_removed_by_selector_hoisting() {
+        // Each hoist replaces a dispatch SWAP1 with a deferred POP, saving
+        // one gas and no bytes. Retaining one table costs five gas and saves
+        // 32 bytes per switch less the initial PUSH32 and final POP.
+        // Only positive net costs have a finite break-even point.
+        for inputs in 0..=MAX_DEFERRED.min(4) {
+            let tables = 1 + inputs.max(1);
+            let saving = 32 * tables - 34;
+            let gas = 5 - inputs;
+            let boundary = (200 * saving).div_ceil(gas);
+            for runs in [boundary - 1, boundary] {
+                let (mut v, order) = switches(inputs);
+                retain_literals(&mut v, &order, RunsTarget::Finite(runs as u64));
+                let kept = runs < boundary;
+                assert_eq!(
+                    v.fixups.values().count(),
+                    if kept { 1 } else { tables },
+                    "inputs {inputs}, runs {runs}"
+                );
+                let (orig, original_order) = switches(inputs);
+                let revised = assemble(v, order);
+                let original = assemble(orig, original_order);
+                assert_eq!(
+                    original.len() - revised.len(),
+                    if kept { saving } else { 0 }
+                );
+                for pair in [0, 8, 15] {
+                    let (expected, before) = execute_with_gas(&original, pair);
+                    let (actual, after) = execute_with_gas(&revised, pair);
+                    assert_eq!(expected, actual);
+                    assert_eq!(after - before, if kept { gas as u64 } else { 0 });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn selector_credit_obeys_the_peephole_window_and_block_boundary() {
+        let (mut v, order) = switches(1);
+        let local_dup = create_inst(&mut v, OpCode::DUP1);
+        let pad = create_inst(&mut v, OpCode::ISZERO);
+        let mut scan = Scan::new(&v, &order);
+        let table = scan
+            .sites
+            .iter()
+            .rposition(|&(_, i)| relative(&v, i).is_some())
+            .unwrap();
+        // Replace PUSH1 in SWAP1 PUSH1 AND by a DUP of the selector.
+        let input = table - 3;
+        let block = scan.sites[input].0;
+        scan.sites[input + 1].1 = local_dup;
+        scan.sites.splice(
+            table..table,
+            std::iter::repeat_n((block, pad), MAX_SWAP1_HOIST_WINDOW - 3),
+        );
+        assert!(scan.hoists_table(input));
+        scan.sites[input].0 = order[0];
+        assert!(!scan.hoists_table(input));
+        scan.sites[input].0 = block;
+        scan.sites.insert(table, (block, pad));
+        assert!(!scan.hoists_table(input));
+    }
+
+    #[test]
+    fn selector_credit_also_applies_when_only_a_literal_is_retained() {
+        let build = || {
+            let (mut v, order) = switches(2);
+            // Different lane offsets rule out sharing the table itself.
+            v.add_inst_to_block(OpCode::NOT, None, order[1]);
+            (v, order)
+        };
+        let (v, order) = build();
+        let original = assemble(v, order);
+        // The 45 PUSH1s save 42 bytes after setup and cleanup. Two
+        // eliminated SWAP1s leave a net cost of 3 gas, breaking even at 2800.
+        for (runs, saved, cost) in [(2799, 42, 3), (2800, 0, 0)] {
+            let (mut v, order) = build();
+            retain_literals(&mut v, &order, RunsTarget::Finite(runs));
+            assert_eq!(v.fixups.values().count(), 3);
+            let revised = assemble(v, order);
+            assert_eq!(original.len() - revised.len(), saved);
+            let (expected, before) = execute_with_gas(&original, 0);
+            let (actual, after) = execute_with_gas(&revised, 0);
+            assert_eq!(actual, expected);
+            assert_eq!(after, before + cost);
+        }
+    }
+
+    #[test]
+    fn price_does_not_count_swaps_across_non_hoistable_expressions() {
+        // A hash still consumes two words and produces one, but the SWAP1
+        // peephole does not cross it. With both swaps still present the
+        // 60-byte saving cannot pay for nine gas at 2,000 runs.
+        let (mut v, order) = switches(2);
+        for &block in &order[1..] {
+            let insts: Vec<_> = v.block_insns(block).collect();
+            for i in insts {
+                if matches!(v.insts[i], OpCode::AND) {
+                    v.insts[i] = OpCode::KECCAK256;
+                }
+            }
+        }
+        retain_literals(&mut v, &order, RunsTarget::Finite(2000));
+        assert_eq!(v.fixups.values().count(), 3);
+    }
+
     #[test]
     fn consumes_two_selectors_and_restores_the_stack() {
         let (v, order) = switches(2);
@@ -875,15 +1046,19 @@ mod tests {
 
     #[test]
     fn outlined_switches_preserve_accumulator_and_consumed_selectors() {
-        let (v, order) = switches(2);
-        let original = assemble(v, order);
-        let (mut v, order) = switches(2);
-        retain_literals(&mut v, &order, RunsTarget::Finite(200));
-        // Three return PCs, three base labels, one retained table.
-        assert_eq!(v.fixups.values().count(), 7);
-        let outlined = assemble(v, order);
-        for pair in 0..=255 {
-            assert_eq!(execute(&outlined, pair), execute(&original, pair));
+        // The 7 mask is also the retained ladder literal. Its DUP must
+        // reach over both the outlined return PC and the hoisted table.
+        for mask in [255, 7] {
+            let (v, order) = switches_with_mask(2, mask);
+            let original = assemble(v, order);
+            let (mut v, order) = switches_with_mask(2, mask);
+            retain_literals(&mut v, &order, RunsTarget::Finite(200));
+            // Three return PCs, three base labels, one retained table.
+            assert_eq!(v.fixups.values().count(), 7);
+            let outlined = assemble(v, order);
+            for pair in 0..=255 {
+                assert_eq!(execute(&outlined, pair), execute(&original, pair));
+            }
         }
     }
 

@@ -12,10 +12,10 @@ pub(crate) use layout::{
 };
 pub(crate) use sites::{block_action_sites, emits_after};
 pub(crate) use stack::{
-    dup_op, fold_stack_actions, immediate_u32, is_plain_inst, is_push_opcode, perform_action,
-    perform_actions, prune_redundant_opcode_sequences,
-    prune_redundant_opcode_sequences_post_jump_tables, push_immediate_u256, push_op,
-    split_at_continuation,
+    MAX_SWAP1_HOIST_WINDOW, dup_op, fold_stack_actions, immediate_u32, is_plain_inst,
+    is_push_opcode, perform_action, perform_actions, prune_redundant_opcode_sequences,
+    prune_redundant_opcode_sequences_post_jump_tables, pure_hoistable_stack_effect,
+    push_immediate_u256, push_op, split_at_continuation,
 };
 
 use tracing::trace_span;

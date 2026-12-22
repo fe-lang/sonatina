@@ -570,7 +570,7 @@ fn constant_suffix_len(
     }
 }
 
-const MAX_SWAP1_HOIST_WINDOW: usize = 16;
+pub(crate) const MAX_SWAP1_HOIST_WINDOW: usize = 16;
 // Copy destinations can span a hash, stores and offset arithmetic.
 const MAX_SWAP2_HOIST_WINDOW: usize = 24;
 
@@ -580,7 +580,7 @@ const MAX_SWAP2_HOIST_WINDOW: usize = 24;
 /// `PUSH`/`DUP` neither reads nor writes memory and all operands of the window
 /// remain in their original order. Only the SWAP2 rule
 /// sets `allow_keccak`, leaving the SWAP1 expression set unchanged.
-fn pure_hoistable_stack_effect(
+pub(crate) fn pure_hoistable_stack_effect(
     vcode: &VCode<OpCode>,
     label_targets: &FxHashSet<VCodeInst>,
     inst: VCodeInst,
