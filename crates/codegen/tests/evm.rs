@@ -4170,6 +4170,14 @@ fn assert_evm_cases_at_all_optimization_levels(name: &str, source: &str) {
 }
 
 #[test]
+fn narrow_evm_results_at_all_optimization_levels() {
+    assert_evm_cases_at_all_optimization_levels(
+        "narrow EVM results",
+        include_str!("../test_files/evm/narrow_evm_results.sntn"),
+    );
+}
+
+#[test]
 fn evm_mload_bytes_and_return_code_at_all_levels() {
     let source = r#"
 target = "evm-ethereum-osaka"
