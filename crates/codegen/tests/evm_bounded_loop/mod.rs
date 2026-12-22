@@ -636,13 +636,24 @@ object @Contract {
 
 #[test]
 fn hinted_ladders_dispatch_every_start_and_preserve_skipped_steps() {
-    for level in [OptLevel::O2, OptLevel::Os] {
+    for (level, runs) in [
+        (OptLevel::O2, None),
+        (OptLevel::Os, None),
+        (OptLevel::O2, Some(RunsTarget::Finite(200))),
+        (OptLevel::O2, Some(RunsTarget::MaxRuntime)),
+    ] {
         let (rolled, loops, tables) = compile_runtime(HINTED_LOOPS, level, None, false);
         assert_eq!((loops, tables), (2, 0));
         let (bytes, loops, tables) =
-            compile_with_hint(HINTED_LOOPS, level, None, false, LoopUnrollHint::Always);
-        assert_eq!((loops, tables), (0, 2), "{level:?}");
+            compile_with_hint(HINTED_LOOPS, level, runs, false, LoopUnrollHint::Always);
+        assert_eq!((loops, tables), (0, 2), "{level:?} {runs:?}");
         assert!(has_rel8_jump_table(&bytes));
+        // Both zero-trip edges belong in the tables. A separate JUMPI
+        // also prevents the backend from sharing the adjacent ladders.
+        assert!(
+            !decode_opcodes(&bytes).contains(&0x57),
+            "{level:?} {runs:?}"
+        );
         let mut reference = EvmHarness::from_runtime(&rolled);
         let mut actual = EvmHarness::from_runtime(&bytes);
         let mut total = 0;
@@ -652,7 +663,7 @@ fn hinted_ladders_dispatch_every_start_and_preserve_skipped_steps() {
                 let data = calldata_2words(U256::from(256 + a), U256::from(b));
                 let (expected, rg) = call_and_measure(&mut reference, &data);
                 let (result, gas) = call_and_measure(&mut actual, &data);
-                assert_eq!(expected, result, "{level:?} {a} {b}");
+                assert_eq!(expected, result, "{level:?} {runs:?} {a} {b}");
                 total += gas;
                 baseline += rg;
             }
@@ -668,6 +679,7 @@ fn hinted_ladders_respect_profile_and_dispatch_limits() {
         (OptLevel::O0, None, Always),
         (OptLevel::O2, None, Never),
         (OptLevel::Os, None, Never),
+        (OptLevel::O2, Some(RunsTarget::MaxRuntime), Never),
         (OptLevel::O2, Some(RunsTarget::Finite(0)), Always),
     ] {
         let (_, loops, tables) = compile_with_hint(HINTED_LOOPS, level, runs, false, hint);

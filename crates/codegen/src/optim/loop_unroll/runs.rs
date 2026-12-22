@@ -19,8 +19,8 @@ use tracing::debug;
 use super::{
     MAX_GENERAL_FUNC_INSTS, MAX_GENERAL_TRIPS, MAX_GENERAL_UNROLLED_INSTS,
     bounded::{
-        BoundedPlan, known_evm_machine_u64_upper_bound, known_ir_u64_upper_bound, plan_bounded,
-        unroll_bounded,
+        BoundedPlan, compact_dispatch_bound, evm_dispatch_bound, known_ir_u64_upper_bound,
+        plan_bounded, unroll_bounded,
     },
     general::{
         GeneralPlan, GeneralUnrollError, SimIter, folded_branch_dest, plan_general, unroll_general,
@@ -701,16 +701,25 @@ fn estimate_bounded_dispatch_cost(
     plan: &BoundedPlan,
     runs_target: RunsTarget,
 ) -> (BoundedDispatchCost, usize) {
-    let explicit_keys = plan.end - 1;
-    let machine_ub = known_evm_machine_u64_upper_bound(func, plan.start, 4);
-
-    // Match the exact EVM `dense_jump_table_for_mode` + `lower_switches_for_runs`
-    // dispatch selection conservatively using uncompressed Abs16 costs.
-    let is_bounded_dense = !runs_target.is_min_size()
-        && ((explicit_keys >= 5 && machine_ub.is_some_and(|u| u < MAX_DENSE_ENTRIES as u64))
+    let explicit_keys = if plan.fused_guard_upper.is_some() {
+        plan.end
+    } else {
+        plan.end - 1
+    };
+    // At zero runs the backend keeps compact tables and uses linear
+    // dispatch for everything else. A split guard can still use a table.
+    let is_bounded_dense = if runs_target.is_min_size() {
+        plan.fused_guard_upper.is_some()
+            || compact_dispatch_bound(func, plan.start, explicit_keys).is_some()
+    } else {
+        let machine_ub = plan
+            .fused_guard_upper
+            .or_else(|| evm_dispatch_bound(func, plan.start));
+        (explicit_keys >= 5 && machine_ub.is_some_and(|u| u < MAX_DENSE_ENTRIES as u64))
             || (plan.end == FOUR_TARGET_ENTRIES
                 && machine_ub == Some((FOUR_TARGET_ENTRIES - 1) as u64)
-                && four_target_direct_is_profitable(&[0, 1, 2], runs_target)));
+                && four_target_direct_is_profitable(&[0, 1, 2], runs_target))
+    };
 
     let split_bytes = u64::from(plan.dispatch_needs_split) * JUMPDEST_BYTES;
     let split_gas = u64::from(plan.dispatch_needs_split) * JUMPDEST_GAS;
@@ -727,7 +736,7 @@ fn estimate_bounded_dispatch_cost(
             bytes: ABS16_DISPATCH_BYTES + 10 + split_bytes,
             gas: ABS16_DISPATCH_GAS + 22 + split_gas,
         }
-    } else if explicit_keys <= 4 {
+    } else if runs_target.is_min_size() || explicit_keys <= 4 {
         let mut cum_gas: SmallVec<[u64; 4]> = SmallVec::with_capacity(explicit_keys);
         let mut acc_gas = split_gas;
         let mut bytes = split_bytes;
@@ -755,9 +764,8 @@ fn estimate_bounded_dispatch_cost(
         }
     };
 
-    // `evm_cost::terminator_bytes` currently prices every `br_table` as linear
-    // comparisons; compute any conservative floor deficit so post-cleanup section
-    // byte estimates never under-report a dense `PUSH32` jump table (e.g. 4-target).
+    // Outside compact tables, terminator_bytes uses a linear estimate.
+    // Keep a floor for small tables and trees that cost more than that.
     let linear_term_bytes: u64 = (0..explicit_keys)
         .map(|i| {
             let key_imm = Immediate::from_i256(I256::from(i as u64), plan.iv_ty);
@@ -901,7 +909,11 @@ fn estimate_bounded_unroll_cost(
         step_saved_gas.push(saved_gas);
     }
 
-    // 3. Dispatch cost and floor deficit.
+    // 3. A fused table replaces the entry branch. Do not assume that
+    // the comparison producing the branch condition also disappears.
+    if plan.fused_guard_upper.is_some() {
+        rolled_bytes += BR_BYTES;
+    }
     let (dispatch_cost, dispatch_floor_deficit) =
         estimate_bounded_dispatch_cost(func, plan, runs_target);
     let unrolled_bytes = dispatch_cost.bytes() + step_bytes.iter().sum::<u64>() + JUMP_BYTES;
@@ -910,7 +922,9 @@ fn estimate_bounded_unroll_cost(
     let bytes_added = apply_growth_margin(raw_bytes_added);
 
     // 4. Sum old vs new execution gas over entry values `0..domain_size` (including skip).
-    let domain_ub = known_ir_u64_upper_bound(func, plan.start, 4);
+    let domain_ub = plan
+        .fused_guard_upper
+        .or_else(|| known_ir_u64_upper_bound(func, plan.start, 4));
     let domain_size: u128 = match domain_ub {
         Some(u) => u128::from(u) + 1,
         None => (plan.end as u128) + 1,
@@ -926,6 +940,14 @@ fn estimate_bounded_unroll_cost(
         };
         let entry_dispatch_gas = i128::from(dispatch_cost.gas_for_start(s) + shuffle_gas);
         sum_delta += reached_saved - entry_dispatch_gas;
+    }
+
+    if plan.fused_guard_upper.is_some() {
+        // The old branch ran on every entry. The new table also runs on
+        // skipped iterations, which do not enter the loop above.
+        let skipped = domain_size - taken_count as u128;
+        sum_delta += domain_size as i128 * i128::from(BR_GAS)
+            - skipped as i128 * i128::from(dispatch_cost.gas_for_start(plan.end));
     }
 
     // 5. Scale by guard arrival frequency (including enclosing loops and cold discount once).
@@ -1068,6 +1090,15 @@ fn collect_runs_candidates(
     }
 
     candidates
+}
+
+#[cfg(test)]
+pub(super) fn estimated_dispatch_bytes(
+    func: &Function,
+    plan: &BoundedPlan,
+    target: RunsTarget,
+) -> u64 {
+    estimate_bounded_dispatch_cost(func, plan, target).0.bytes()
 }
 
 #[cfg(test)]
