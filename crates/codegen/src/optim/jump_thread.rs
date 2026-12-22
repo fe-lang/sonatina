@@ -9,6 +9,8 @@
 //!   their incoming values from `P`: a phi whose incoming value is a
 //!   constant, `is_zero` of one, or `enum.tag` or `enum.is_variant` of a phi
 //!   whose incoming value is an `enum.make`;
+//! - a single incoming branch to `P` establishes a zero integer operand
+//!   that folds a different comparison in `B`;
 //! - `c` is defined above `B`, and the edge `P -> B`, or an edge that every
 //!   path into `P` takes, leaves a branch on `c`.
 //!
@@ -52,6 +54,7 @@ use sonatina_ir::{
     BlockId, ControlFlowGraph, Function, I256, Immediate, InstId, ValueId,
     builder::SsaBuilder,
     inst::{
+        cmp::IsZero,
         control_flow::{BrTable, BranchKind},
         data,
     },
@@ -226,12 +229,40 @@ fn table_cases(func: &Function, table: &BrTable) -> Option<SmallVec<[(Immediate,
         .collect()
 }
 
+/// A branch into the only path to a predecessor can establish a zero
+/// operand for a different comparison in the join. A loop may redefine
+/// that operand in the predecessor before the edge to the join.
+fn zero_on_entry(func: &Function, cfg: &ControlFlowGraph, block: BlockId) -> Option<ValueId> {
+    let [from] = *cfg.preds_as_slice(block) else {
+        return None;
+    };
+    if func.layout.entry_block() == Some(block) {
+        return None;
+    }
+    let term = func.layout.last_inst_of(from)?;
+    let BranchKind::Br(br) = func.dfg.branch_info(term)?.branch_kind() else {
+        return None;
+    };
+    let cond = *br.cond();
+    let value = match (*br.nz_dest() == block, *br.z_dest() == block) {
+        (false, true) => cond,
+        (true, false) => *func
+            .dfg
+            .downcast::<&IsZero>(func.dfg.value_inst(cond)?)?
+            .lhs(),
+        _ => return None,
+    };
+    // is_zero also accepts pointers, which have no integer immediate.
+    (func.dfg.value_ty(value).is_integral() && !defined_in(func, value, block)).then_some(value)
+}
+
 /// What `pred` computes `cond`, a value of `block`, to be: the constants
 /// among `block`'s phis' incoming values from `pred`, folded through its
 /// body. The tag of an incoming `enum.make`, and an `enum.is_variant` test of
 /// it, are constants too.
 fn incoming_cond(
     func: &Function,
+    cfg: &ControlFlowGraph,
     block: BlockId,
     cand: &Candidate,
     cond: ValueId,
@@ -241,6 +272,11 @@ fn incoming_cond(
         func,
         known: FxHashMap::default(),
     };
+    if let Some(value) = zero_on_entry(func, cfg, pred) {
+        facts
+            .known
+            .insert(value, Immediate::zero(func.dfg.value_ty(value)));
+    }
     let mut variants = FxHashMap::default();
     for phi_inst in func.layout.iter_inst(block) {
         let Some(phi) = func.dfg.cast_phi(phi_inst) else {
@@ -514,7 +550,7 @@ fn threadable_edge(
         return None;
     }
     let known = match cand.cond {
-        Cond::Local(cond) => Known::Is(incoming_cond(func, block, cand, cond, pred)?),
+        Cond::Local(cond) => Known::Is(incoming_cond(func, editor.cfg(), block, cand, cond, pred)?),
         Cond::Dominating(cond) => known_on_edge(func, cond, pred, block)
             .or_else(|| known_into(func, editor.cfg(), domtree, cond, pred))?,
     };

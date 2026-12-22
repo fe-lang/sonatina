@@ -1,0 +1,91 @@
+target = "evm-ethereum-osaka"
+
+# Only the zero arm can skip the second comparison. The other arm
+# still has to distinguish one from larger values.
+# sameln: func public %zero_arm(v0.i256) -> i256 {
+# check: block1:
+# check: jump block4;
+# check: block2:
+# nextln: jump block3;
+# check: block3:
+# check: br v2 block5 block4;
+func public %zero_arm(v0.i256) -> i256 {
+block0:
+    v1.i1 = is_zero v0;
+    br v1 block1 block2;
+
+block1:
+    jump block3;
+
+block2:
+    jump block3;
+
+block3:
+    v2.i1 = gt v0 1.i256;
+    br v2 block5 block4;
+
+block4:
+    return 1.i256;
+
+block5:
+    return 0.i256;
+}
+
+# The pointer test must not manufacture an integer immediate.
+# sameln: func public %pointer(v0.*i8, v1.i256) -> i256 {
+# check: block1:
+# nextln: jump block3;
+# check: block3:
+# check: br v3 block5 block4;
+func public %pointer(v0.*i8, v1.i256) -> i256 {
+block0:
+    v2.i1 = is_zero v0;
+    br v2 block1 block2;
+
+block1:
+    jump block3;
+
+block2:
+    jump block3;
+
+block3:
+    v3.i1 = gt v1 1.i256;
+    br v3 block5 block4;
+
+block4:
+    return 1.i256;
+
+block5:
+    return 0.i256;
+}
+
+# A second incoming edge to block1 leaves v0 unconstrained.
+# sameln: func public %two_paths(v0.i256, v1.i1) -> i256 {
+# check: block1:
+# nextln: jump block3;
+# check: block3:
+# check: br v3 block5 block4;
+func public %two_paths(v0.i256, v1.i1) -> i256 {
+block0:
+    br v1 block1 block6;
+
+block1:
+    jump block3;
+
+block2:
+    jump block3;
+
+block3:
+    v3.i1 = gt v0 1.i256;
+    br v3 block5 block4;
+
+block4:
+    return 1.i256;
+
+block5:
+    return 0.i256;
+
+block6:
+    v2.i1 = is_zero v0;
+    br v2 block1 block2;
+}
