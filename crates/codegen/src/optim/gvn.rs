@@ -13,8 +13,8 @@ use cranelift_entity::{PrimaryMap, SecondaryMap, entity_impl, packed_option::Pac
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use sonatina_ir::{
-    BlockId, ControlFlowGraph, DataFlowGraph, Function, I256, Immediate, InstId, Type, Value,
-    ValueId,
+    AccessLoc, BlockId, ControlFlowGraph, DataFlowGraph, Function, I256, Immediate, InstId, Type,
+    Value, ValueId,
     func_cursor::{CursorLocation, FuncCursor, InstInserter},
     inst::{
         BinaryInstKind, InstClassKind, InstKeyExt, OwnedInstKey, UnaryInstKind, arith, cmp,
@@ -2716,6 +2716,46 @@ impl<'a> RedundantCodeRemover<'a> {
         self.changed
     }
 
+    // A copy often has no result to value-number. Materialize a length
+    // established on every path to this use so memory analysis can use it.
+    fn fold_range_lengths(
+        &mut self,
+        func: &mut Function,
+        domtree: &DomTree,
+        block: BlockId,
+        inst: InstId,
+    ) {
+        // Copies read and write the same length. Calls can have distinct
+        // input and output lengths, so apply both edits to a single clone.
+        let mut previous_len = None;
+        let mut replacement = None;
+        for access in func.dfg.effects(inst).accesses {
+            let AccessLoc::LinearRange { len, .. } = access.loc else {
+                continue;
+            };
+            if previous_len == Some(len)
+                || func.dfg.value_is_imm(len)
+                || !func.dfg.value_ty(len).is_integral()
+            {
+                continue;
+            }
+            previous_len = Some(len);
+            let known = self.solver.infer_value_at_block(func, domtree, len, block);
+            if func.dfg.value_is_imm(known) && func.dfg.value_ty(len) == func.dfg.value_ty(known) {
+                let inst = replacement.get_or_insert_with(|| func.dfg.clone_inst(inst));
+                inst.for_each_value_mut(&mut |operand| {
+                    if *operand == len {
+                        *operand = known;
+                    }
+                });
+            }
+        }
+        if let Some(replacement) = replacement {
+            func.dfg.replace_inst_preserving_results(inst, replacement);
+            self.changed = true;
+        }
+    }
+
     /// Remove redundant code in the block.
     fn remove_code_in_block(
         &mut self,
@@ -2750,6 +2790,10 @@ impl<'a> RedundantCodeRemover<'a> {
 
                 CursorLocation::At(insn) => {
                     let block = inserter.block(func).unwrap();
+                    let effects = func.dfg.effect_summary(insn);
+                    if effects.may_write_memory() || effects.may_read_memory() {
+                        self.fold_range_lengths(func, domtree, block, insn);
+                    }
                     let inst_results = func.dfg.inst_results(insn).to_vec();
                     if inst_results.is_empty() {
                         inserter.proceed(func);
@@ -2758,7 +2802,7 @@ impl<'a> RedundantCodeRemover<'a> {
 
                     let mut changed = false;
                     let mut aliased_results = FxHashSet::default();
-                    if !func.dfg.effect_summary(insn).has_effect()
+                    if !effects.has_effect()
                         || self.inst_is_eliminable_object_read(func, object_memory, insn)
                     {
                         for &inst_result in &inst_results {
@@ -3153,6 +3197,159 @@ mod tests {
         module.func_store.view(func_ref, |func| {
             FuncWriter::new(func_ref, func).dump_string()
         })
+    }
+
+    #[test]
+    fn gvn_materializes_a_guarded_range_length_at_its_use() {
+        let out = run_gvn(
+            r#"
+target = "evm-ethereum-osaka"
+func public %copy(v0.i256, v1.i256) -> i256 {
+block0:
+    v2.i1 = eq v1 40.i256;
+    br v2 block1 block3;
+block1:
+    v3.i1 = gt v0 8.i256;
+    br v3 block2 block3;
+block2:
+    evm_calldata_copy v0 0.i256 v1;
+    v4.i256 = evm_keccak256 v0 v1;
+    return v4;
+block3:
+    evm_calldata_copy v0 64.i256 v1;
+    return 0.i256;
+}
+"#,
+        );
+        assert!(
+            out.contains("evm_calldata_copy v0 0.i256 40.i256;"),
+            "{out}"
+        );
+        assert!(out.contains("evm_keccak256 v0 40.i256;"), "{out}");
+        assert!(out.contains("evm_calldata_copy v0 64.i256 v1;"), "{out}");
+    }
+
+    #[test]
+    fn gvn_materializes_both_call_lengths_without_changing_the_result() {
+        let (parsed, _) = gvn_steps(
+            r#"
+target = "evm-ethereum-osaka"
+func public %call(v0.i256, v1.i256) -> i256 {
+block0:
+    v2.i1 = eq 40.i256 v0;
+    br v2 block1 block3;
+block1:
+    v3.i1 = ne v1 20.i256;
+    br v3 block3 block2;
+block2:
+    v4.i256 = evm_call 5000.i256 1.i256 0.i256 0.i256 v0 64.i256 v1;
+    return v4;
+block3:
+    return 0.i256;
+}
+"#,
+        );
+        let module = parsed.module;
+        verify_module_or_panic(&module, &VerifierConfig::for_level(VerificationLevel::Full));
+        let func_ref = module.funcs()[0];
+        let out = module.func_store.view(func_ref, |func| {
+            FuncWriter::new(func_ref, func).dump_string()
+        });
+        assert!(
+            out.contains("evm_call 5000.i256 1.i256 0.i256 0.i256 40.i256 64.i256 20.i256;"),
+            "{out}"
+        );
+        assert!(out.contains("return v4;"), "{out}");
+    }
+
+    #[test]
+    fn gvn_range_lengths_preserve_loop_carried_values() {
+        let out = run_gvn(
+            r#"
+target = "evm-ethereum-osaka"
+func public %move(v0.i256) {
+block0:
+    v1.i1 = eq v0 40.i256;
+    br v1 block1 block3;
+block1:
+    evm_mcopy 128.i256 0.i256 v0;
+    jump block2;
+block2:
+    v2.i256 = phi (v0 block1) (v3 block2);
+    evm_mcopy 256.i256 64.i256 v2;
+    v3.i256 = sub v2 1.i256;
+    v4.i1 = gt v3 0.i256;
+    br v4 block2 block3;
+block3:
+    return;
+}
+"#,
+        );
+        assert!(out.contains("evm_mcopy 128.i256 0.i256 40.i256;"), "{out}");
+        assert!(out.contains("evm_mcopy 256.i256 64.i256 v2;"), "{out}");
+    }
+
+    #[test]
+    fn gvn_range_lengths_distinguish_switch_edges_through_a_join() {
+        let out = run_gvn(
+            r#"
+target = "evm-ethereum-osaka"
+func public %copy(v0.i256, v1.i1) {
+block0:
+    br_table v0 block6 (0.i256 block1) (40.i256 block2) (8.i256 block5) (16.i256 block5);
+block1:
+    evm_mcopy 128.i256 0.i256 v0;
+    return;
+block2:
+    br v1 block3 block4;
+block3:
+    jump block4;
+block4:
+    evm_mcopy 192.i256 0.i256 v0;
+    return;
+block5:
+    evm_mcopy 256.i256 0.i256 v0;
+    return;
+block6:
+    return;
+}
+"#,
+        );
+        assert!(out.contains("evm_mcopy 128.i256 0.i256 0.i256;"), "{out}");
+        assert!(out.contains("evm_mcopy 192.i256 0.i256 40.i256;"), "{out}");
+        assert!(out.contains("evm_mcopy 256.i256 0.i256 v0;"), "{out}");
+    }
+
+    #[test]
+    fn gvn_range_lengths_require_an_exact_value_on_every_path() {
+        for cond in ["gt v0 40.i256", "eq v0 40.i256"] {
+            let out = run_gvn(&format!(
+                r#"
+target = "evm-ethereum-osaka"
+func public %copy(v0.i256) {{
+block0:
+    v1.i1 = {cond};
+    br v1 block1 block2;
+block1:
+    evm_calldata_copy 32.i256 0.i256 v0;
+    jump block2;
+block2:
+    evm_calldata_copy 64.i256 0.i256 v0;
+    return;
+}}
+"#
+            ));
+            assert!(
+                out.contains("evm_calldata_copy 64.i256 0.i256 v0;"),
+                "{out}"
+            );
+            if cond.starts_with("gt") {
+                assert!(
+                    out.contains("evm_calldata_copy 32.i256 0.i256 v0;"),
+                    "{out}"
+                );
+            }
+        }
     }
 
     #[test]
