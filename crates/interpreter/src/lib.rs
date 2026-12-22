@@ -375,6 +375,24 @@ impl State for Machine {
         EvalValue::Unknown
     }
 
+    fn bitcast_aggregate(&mut self, value: EvalValue, from: Type, to: Type) -> EvalValue {
+        let ctx = &self.module_ctx;
+        for ty in [from, to] {
+            let repr = imm_ty(ctx, ty);
+            if !repr.is_integral() && !repr.is_float() && ctx.aggregate_len(ty).is_none() {
+                return EvalValue::Unknown;
+            }
+        }
+        // Reuse the target's store/load layout in zero-filled scratch space.
+        // No address escapes and repeated casts consume no guest allocations.
+        let start = self.memory.len();
+        let addr = EvalValue::Imm(Immediate::I256(start.into()));
+        self.store(addr.clone(), value, from);
+        let result = self.load(addr, to);
+        self.memory.truncate(start);
+        result
+    }
+
     fn alloca(&mut self, ty: Type) -> EvalValue {
         let ptr = self.free_region;
         self.free_region += self.module_ctx.size_of_unchecked(ty);

@@ -540,13 +540,9 @@ pub(super) fn translate_bitcast(
             Ok(builder.ins().load(clif_ty, LOAD_FLAGS, value, 0))
         } else if builder.func.dfg.value_type(value) == clif_ty {
             Ok(value)
-        } else if matches!(
-            (from_ty, to_ty),
-            (Type::I32, Type::F32)
-                | (Type::F32, Type::I32)
-                | (Type::I64, Type::F64)
-                | (Type::F64, Type::I64)
-        ) {
+        } else if from_ty.is_float() || to_ty.is_float() {
+            // Equal-sized scalars include pointers in the target's integer
+            // representation. A CLIF bitcast changes the register class.
             Ok(builder.ins().bitcast(clif_ty, MemFlagsData::new(), value))
         } else {
             Err(format!(

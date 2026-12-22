@@ -339,6 +339,12 @@ impl Type {
         matches!(self, Self::F32 | Self::F64)
     }
 
+    /// Whether a value of this type fits directly in an `Immediate`.
+    /// Raw pointers must first be mapped to the target's pointer representation.
+    pub fn is_immediate(self) -> bool {
+        self.is_integral() || self.is_float() || self.is_enum_tag()
+    }
+
     pub fn is_compound(self) -> bool {
         matches!(self, Type::Compound(_))
     }

@@ -172,6 +172,12 @@ pub trait State {
 
     fn alloca(&mut self, ty: Type) -> EvalValue;
 
+    /// Reinterpret a value through its memory layout. Scalar-only analyses
+    /// such as SCCP cannot represent the aggregate or its padding.
+    fn bitcast_aggregate(&mut self, _value: EvalValue, _from: Type, _to: Type) -> EvalValue {
+        EvalValue::Unknown
+    }
+
     fn dfg(&self) -> &DataFlowGraph;
 }
 
@@ -219,9 +225,7 @@ impl EvalValue {
             _ => {
                 let imm_ty = imm_ty(ctx, ty);
                 return match self {
-                    EvalValue::Unknown
-                        if imm_ty.is_integral() || imm_ty.is_enum_tag() || imm_ty.is_float() =>
-                    {
+                    EvalValue::Unknown if imm_ty.is_immediate() => {
                         EvalValue::Imm(Immediate::zero(imm_ty))
                     }
                     value => value,

@@ -349,3 +349,37 @@ block0:
         );
     }
 }
+
+#[test]
+fn bitcasts_use_the_target_layout_for_aggregates_and_pointers() {
+    let source = r#"
+target = "x86_64-unknown-native"
+type @Pair = {i16, i16};
+func public %bits() -> (i32, i16, i32, i64, f64) {
+block0:
+    v0.[i8; 4] = bitcast 0x7fc01234.f32 [i8; 4];
+    v1.i32 = bitcast v0 i32;
+    v2.@Pair = bitcast v0 @Pair;
+    v3.i16 = extract_value v2 0.i64;
+    v4.[i8; 4] = bitcast 0x80000000.i32 [i8; 4];
+    v5.f32 = bitcast v4 f32;
+    v6.i32 = bitcast v5 i32;
+    v7.*i8 = bitcast -0.0.f64 *i8;
+    v8.i64 = ptr_to_int v7 i64;
+    v9.f64 = bitcast v7 f64;
+    return (v1, v3, v6, v8, v9);
+}
+"#;
+    let module = sonatina_parser::parse_module(source).unwrap().module;
+    let bits = module.funcs()[0];
+    let mut machine = Machine::new(module);
+    let expected = [
+        Immediate::I32(0x7fc0_1234),
+        Immediate::I16(0x1234),
+        Immediate::I32(i32::MIN),
+        Immediate::I64(i64::MIN),
+        Immediate::F64((-0.0f64).to_bits()),
+    ]
+    .map(EvalValue::Imm);
+    assert_eq!(machine.run_results(bits, vec![]).as_slice(), expected);
+}

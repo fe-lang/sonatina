@@ -351,3 +351,57 @@ block0:
         }
     }
 }
+
+#[test]
+fn bitcasts_preserve_literal_bits_through_memory_and_pointers() {
+    let source = r#"
+func public %float_bytes() -> i32 {
+block0:
+    v0.[i8; 4] = bitcast 0x7fc01234.f32 [i8; 4];
+    v1.i32 = bitcast v0 i32;
+    return v1;
+}
+
+func public %integer_bytes() -> i32 {
+block0:
+    v0.[i8; 4] = bitcast 0x7fc01234.i32 [i8; 4];
+    v1.i32 = bitcast v0 i32;
+    return v1;
+}
+
+func public %float_pointer() -> i64 {
+block0:
+    v0.*i8 = bitcast -0.0.f64 *i8;
+    v1.i64 = ptr_to_int v0 i64;
+    return v1;
+}
+
+func public %pointer_float(v0.i64) -> f64 {
+block0:
+    v1.*i8 = int_to_ptr v0 *i8;
+    v2.f64 = bitcast v1 f64;
+    return v2;
+}
+"#;
+    for level in [OptLevel::O0, OptLevel::O2] {
+        let jit = Compile::new(
+            parse_verified_native_module(source),
+            CraneliftJitBackend::new(),
+        )
+        .with_opt_level(level)
+        .compile()
+        .unwrap();
+        for name in ["float_bytes", "integer_bytes"] {
+            let bits: unsafe extern "C" fn() -> u32 =
+                unsafe { std::mem::transmute(jit.function_address(name).unwrap()) };
+            assert_eq!(unsafe { bits() }, 0x7fc0_1234);
+        }
+        let ptr: unsafe extern "C" fn() -> u64 =
+            unsafe { std::mem::transmute(jit.function_address("float_pointer").unwrap()) };
+        assert_eq!(unsafe { ptr() }, (-0.0f64).to_bits());
+        let float: unsafe extern "C" fn(u64) -> f64 =
+            unsafe { std::mem::transmute(jit.function_address("pointer_float").unwrap()) };
+        let bits = 0x7ff8_0000_0000_1234;
+        assert_eq!(unsafe { float(bits) }.to_bits(), bits);
+    }
+}
