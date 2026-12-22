@@ -259,7 +259,7 @@ impl State for Machine {
             return EvalValue::Aggregate { fields, ty };
         }
 
-        // Load a value of integer/pointer type.
+        // Load the scalar's storage bits.
         let mut bytes = vec![0; size];
         let available = self.memory.len().saturating_sub(addr).min(size);
         if available > 0 {
@@ -270,12 +270,10 @@ impl State for Machine {
             Endian::Le => I256::from_le_bytes(&bytes),
         };
 
-        let imm = match ty {
-            Type::F32 => Immediate::from_i256(value_i256, Type::I32).bitcast(Type::F32),
-            Type::F64 => Immediate::from_i256(value_i256, Type::I64).bitcast(Type::F64),
-            _ => Immediate::from_i256(value_i256, imm_ty(&self.module_ctx, ty)),
-        };
-        EvalValue::Imm(imm)
+        EvalValue::Imm(Immediate::from_bits(
+            value_i256.to_u256(),
+            imm_ty(&self.module_ctx, ty),
+        ))
     }
 
     fn store(&mut self, addr: EvalValue, value: EvalValue, ty: Type) -> EvalValue {
@@ -355,26 +353,20 @@ impl State for Machine {
             return EvalValue::Unknown;
         }
 
-        // Store a value of integer/pointer type.
+        // Store the scalar's storage bits.
         let Some(value) = value.as_imm() else {
             panic!("non-immediate value in a scalar store");
         };
-        let value = match value {
-            Immediate::F32(_) => value.bitcast(Type::I32),
-            Immediate::F64(_) => value.bitcast(Type::I64),
-            _ => value,
-        };
-
         match self.module_ctx.endian() {
             Endian::Be => {
+                // EVM stores the sign-extended value in a full word.
                 let v = value.as_i256().to_u256();
                 let bytes = v.to_big_endian();
                 let slice = &bytes[bytes.len() - size..];
                 self.memory[addr..addr + size].copy_from_slice(slice);
             }
             Endian::Le => {
-                let v = value.as_i256().to_u256();
-                let bytes = v.to_little_endian();
+                let bytes = value.to_bits().to_little_endian();
                 let slice = &bytes[..size];
                 self.memory[addr..addr + size].copy_from_slice(slice);
             }

@@ -102,14 +102,8 @@ fn serialize_initializer(
                     imm.ty()
                 ));
             }
-            match imm {
-                Immediate::F32(bits) => bytes.copy_from_slice(&bits.to_le_bytes()),
-                Immediate::F64(bits) => bytes.copy_from_slice(&bits.to_le_bytes()),
-                _ => {
-                    let words = imm.zext(Type::I256).as_i256().to_u256().to_little_endian();
-                    bytes.copy_from_slice(&words[..bytes.len()]);
-                }
-            }
+            let words = imm.to_bits().to_little_endian();
+            bytes.copy_from_slice(&words[..bytes.len()]);
         }
         GvInitializer::Array(elements) => {
             let Some(CompoundType::Array { elem, len }) = ty.resolve_compound(ctx) else {

@@ -235,16 +235,29 @@ impl Immediate {
         Self::from_i256(self.as_i256(), ty)
     }
 
-    pub fn bitcast(self, ty: Type) -> Self {
-        match (self, ty) {
-            (value @ Self::F32(_), Type::F32) | (value @ Self::F64(_), Type::F64) => value,
-            (Self::I32(bits), Type::F32) => Self::F32(bits as u32),
-            (Self::F32(bits), Type::I32) => Self::I32(bits as i32),
-            (Self::I64(bits), Type::F64) => Self::F64(bits as u64),
-            (Self::F64(bits), Type::I64) => Self::I64(bits as i64),
-            (Self::F32(_) | Self::F64(_), _) => panic!("unsupported float bitcast target {ty:?}"),
-            _ => Self::from_i256(I256::from(self.unsigned_value()), ty),
+    /// The scalar's storage bits, with unused high bits cleared. Unlike
+    /// integer arithmetic this also preserves signed zero and NaN payloads.
+    pub fn to_bits(self) -> U256 {
+        match self {
+            Self::F32(bits) => bits.into(),
+            Self::F64(bits) => bits.into(),
+            _ => self.unsigned_value(),
         }
+    }
+
+    /// Decode the low bits of a scalar in its immediate representation.
+    pub fn from_bits(bits: U256, ty: Type) -> Self {
+        match ty {
+            Type::F32 => Self::F32(bits.low_u32()),
+            Type::F64 => Self::F64(bits.low_u64()),
+            _ => Self::from_i256(bits.into(), ty),
+        }
+    }
+
+    /// Reinterpret an immediate. The verifier checks the storage sizes.
+    /// Pointers use the target's integer representation here.
+    pub fn bitcast(self, ty: Type) -> Self {
+        Self::from_bits(self.to_bits(), ty)
     }
 
     pub fn imm_eq(self, rhs: Self) -> Self {
@@ -841,6 +854,21 @@ imm_from_primary!(I256, I256, Immediate::I256);
 #[cfg(test)]
 mod tests {
     use super::Immediate;
+
+    #[test]
+    fn scalar_storage_bits_are_exact_and_zero_extended() {
+        for (imm, bits) in [
+            (Immediate::I1(true), 1u64),
+            (Immediate::I8(-1), 0xff),
+            (Immediate::I32(i32::MIN), 0x8000_0000),
+            (Immediate::F32(0x8000_0000), 0x8000_0000),
+            (Immediate::F32(0x7fc0_1234), 0x7fc0_1234),
+            (Immediate::F64(0x7ff8_0000_0000_1234), 0x7ff8_0000_0000_1234),
+        ] {
+            assert_eq!(imm.to_bits(), bits.into());
+            assert_eq!(Immediate::from_bits(imm.to_bits(), imm.ty()), imm);
+        }
+    }
 
     #[test]
     fn lshr_is_width_aware_for_negative_immediates() {
