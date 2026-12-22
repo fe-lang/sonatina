@@ -477,7 +477,7 @@ impl<'a> StackifyBuilder<'a> {
             let IterationPlan {
                 mut alloc,
                 spill_obj,
-                spill_requests,
+                mut spill_requests,
                 reloaded,
                 object_spills,
             } = Self::plan_iteration(&ctx, observer, spill, &mut slots, &mut search_scratch);
@@ -500,6 +500,23 @@ impl<'a> StackifyBuilder<'a> {
             }
 
             observer.rollback(checkpoint);
+            // Spilling a loop phi can add a store on every backedge. Other
+            // spills in this batch may already free enough stack space for it.
+            // Always commit at least one request so discovery still progresses.
+            let mut deferred = BitSet::default();
+            for v in spill_requests.iter() {
+                if let Some(inst) = ctx.func.dfg.value_inst(v)
+                    && ctx.func.dfg.is_phi(inst)
+                    && let Some(scc) = ctx.scc.scc_of(ctx.func.layout.inst_block(inst))
+                    && ctx.scc.scc_data(scc).is_cycle
+                {
+                    deferred.insert(v);
+                }
+            }
+            if !spill_requests.is_subset(&deferred) {
+                next_stored.difference_with(&deferred);
+                spill_requests.difference_with(&deferred);
+            }
             spill_set.union_with(&spill_requests);
             let mut reloaded_after_drop = BitSet::difference(&reloaded, &stored);
             reloaded_after_drop.intersect_with(&dropped);

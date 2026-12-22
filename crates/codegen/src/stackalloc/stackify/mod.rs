@@ -370,6 +370,69 @@ block2:
     }
 
     #[test]
+    fn loop_phi_survives_spilling_live_through_values() {
+        // The outer counter is below 18 values needed after the inner loop.
+        // Spilling those values brings the counter within DUP reach again.
+        let mut src = String::from(
+            r#"
+target = "evm-ethereum-osaka"
+func public %f() -> i32 {
+block0:
+    jump block1;
+block1:
+    v0.i32 = phi (1.i32 block0) (v40 block3);
+"#,
+        );
+        for i in 1..=18 {
+            writeln!(src, "v{i}.i32 = add 1.i32 {i}.i32;").unwrap();
+        }
+        src.push_str(
+            r#"
+    jump block2;
+block2:
+    v19.i32 = phi (0.i32 block1) (v20 block2);
+    v42.i32 = add v1 v2;
+    v43.i32 = add v3 v4;
+    v44.i32 = add v5 v6;
+    v45.i32 = add v42 v43;
+    v46.i32 = add v44 v45;
+    v47.i32 = add v0 v46;
+    v20.i32 = add v19 1.i32;
+    v21.i1 = eq v20 v47;
+    br v21 block3 block2;
+block3:
+    v22.i32 = add v0 v1;
+"#,
+        );
+        for i in 2..=18 {
+            writeln!(src, "v{}.i32 = add v{} v{i};", i + 21, i + 20).unwrap();
+        }
+        src.push_str(
+            r#"
+    v40.i32 = add v0 1.i32;
+    v41.i1 = eq v40 40.i32;
+    br v41 block4 block1;
+block4:
+    return v39;
+}"#,
+        );
+        let parsed = parse_module(&src).unwrap();
+        let fref = parsed.module.funcs()[0];
+        parsed.module.func_store.modify(fref, |function| {
+            let mut cfg = ControlFlowGraph::new();
+            cfg.compute(function);
+            StackifyEdgeSplitter::run(function, &mut cfg);
+            let mut liveness = Liveness::new();
+            liveness.compute(function, &cfg);
+            let mut dom = DomTree::new();
+            dom.compute(&cfg);
+            let alloc = StackifyBuilder::new(function, &cfg, &dom, &liveness, 16).compute();
+            let phi = parsed.debug.value(fref, "v0").unwrap();
+            assert!(alloc.spill_obj(phi).is_none());
+        });
+    }
+
+    #[test]
     fn spilled_merge_phi_store_avoids_out_of_range_dup() {
         let mut src = String::from(
             r#"
