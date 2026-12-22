@@ -29,7 +29,8 @@ use crate::{
     analysis::func_behavior,
     domtree::DomTree,
     isa::evm::{
-        COLD_FUNC_RUNS_DIVISOR, RunsTarget, immediate_materialization_plan_for_runs,
+        ABS16_DISPATCH_BYTES, COLD_FUNC_RUNS_DIVISOR, DenseJumpTableMode, RunsTarget,
+        dense_jump_table_for_mode, immediate_materialization_plan_for_runs,
         is_runtime_section_name,
     },
     loop_analysis::LoopTree,
@@ -366,6 +367,15 @@ pub fn terminator_bytes(
             bytes
         }
         BranchKind::BrTable(table) => {
+            // The compact subset uses a single packed dispatch in both speed
+            // and size builds. Recharging a comparison per key after each
+            // unroll can exhaust the section budget on tables already built.
+            // Keep the full Abs16 price even if layout later compresses it.
+            if func.ctx().triple.architecture == sonatina_triple::Architecture::Evm
+                && dense_jump_table_for_mode(func, term, DenseJumpTableMode::Compact).is_some()
+            {
+                return ABS16_DISPATCH_BYTES;
+            }
             let mut bytes = 0u64;
             for &(key, _) in table.table() {
                 let key_bytes = const_vals
@@ -1056,6 +1066,40 @@ pub fn collect_runtime_sections(module: &Module) -> Vec<RuntimeSectionInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_compact_tables_get_the_packed_dispatch_estimate() {
+        let estimate = |mask, count| {
+            let keys = (0..count)
+                .map(|i| format!(" ({i}.i256 block1)"))
+                .collect::<String>();
+            let module = crate::test_support::parse_test_module(&format!(
+                r#"
+target = "evm-ethereum-osaka"
+func public %f(v0.i256) -> i256 {{
+block0:
+    v1.i256 = and v0 {mask}.i256;
+    br_table v1 block2{keys};
+block1:
+    return 1.i256;
+block2:
+    return 2.i256;
+}}
+"#
+            ));
+            let f = crate::test_support::lookup_func(&module, "f");
+            module.func_store.view(f, |func| {
+                let term = func
+                    .layout
+                    .last_inst_of(func.layout.entry_block().unwrap())
+                    .unwrap();
+                terminator_bytes(func, term, None, None, RunsTarget::Finite(200))
+            })
+        };
+        assert_eq!(estimate(15, 8), ABS16_DISPATCH_BYTES);
+        assert!(estimate(15, 7) > ABS16_DISPATCH_BYTES);
+        assert!(estimate(31, 8) > ABS16_DISPATCH_BYTES);
+    }
 
     #[test]
     fn wholly_reverting_helper_gets_zero_frequency() {

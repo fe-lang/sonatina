@@ -31,9 +31,9 @@
 //! - `step_k` (`k >= 1`) merges `(seed, dispatch)` and `(prev_out, step_{k-1})`
 //!   via phis, substitutes `iv = k`, folds constants, and jumps to `step_{k+1}`
 //!   (or `exit` for `k == END - 1`).
-//! - The runs policy preserves the outer guard and any taken-only setup.
-//!   The EVM presets can fold a direct guard into the table default for
-//!   explicitly hinted loops. In both cases the skip edge keeps its inputs.
+//! - A compact EVM dispatch can use the loop exit as its default when the
+//!   entry guard branches directly there. Otherwise keep the outer guard
+//!   and any taken-only setup. The skip edge always keeps its inputs.
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -117,7 +117,11 @@ pub struct BoundedPlan {
     pub header: BlockId,
     pub entry: BlockId,
     pub dispatch_edge: usize,
+    /// The entry branch must remain and dispatch needs its own block.
     pub dispatch_needs_split: bool,
+    /// Upper bound of the packed table selector when the entry guard
+    /// becomes its default edge. Includes starts that skip the loop.
+    pub(super) fused_guard_upper: Option<u64>,
     pub guard_block: BlockId,
     pub latch: BlockId,
     pub backedge: Option<BlockId>,
@@ -258,79 +262,6 @@ pub(crate) fn known_ir_u64_upper_bound(func: &Function, value: ValueId, depth: u
                 src_ub
             }
         }
-        _ => None,
-    }
-}
-
-/// Conservative `i256` upper bound matching `isa/evm/jump_table.rs::known_u64_upper_bound`,
-/// so cost modeling never assumes a machine jump table is bounds-check-free unless
-/// EVM machine lowering can prove the same upper bound.
-pub(crate) fn known_evm_machine_u64_upper_bound(
-    func: &Function,
-    value: ValueId,
-    depth: u8,
-) -> Option<u64> {
-    if func.dfg.value_ty(value) != Type::I256 {
-        return None;
-    }
-    if let Some(imm) = func.dfg.value_const_imm(value) {
-        let u = imm_to_u256(imm);
-        return (u <= U256::from(u64::MAX)).then(|| u.as_u64());
-    }
-    if depth == 0 {
-        return None;
-    }
-    let inst = func.dfg.value_inst(value)?;
-    let vals = func.dfg.inst(inst).collect_values();
-    match func.dfg.inst(inst).kind() {
-        InstClassKind::Binary(BinaryInstKind::Shr) => {
-            let &[bits_val, src_val] = vals.as_slice() else {
-                return None;
-            };
-            let bits = imm_to_u256(func.dfg.value_const_imm(bits_val)?);
-            if bits >= U256::from(256u16) {
-                return Some(0);
-            }
-            let shift = bits.as_u32();
-            if shift >= 192 {
-                let rem = 256 - shift;
-                let max = if rem == 64 {
-                    u64::MAX
-                } else {
-                    (1u64 << rem) - 1
-                };
-                if let Some(src_ub) = known_evm_machine_u64_upper_bound(func, src_val, depth - 1) {
-                    return Some(max.min(src_ub.checked_shr(shift).unwrap_or(0)));
-                }
-                return Some(max);
-            }
-            known_evm_machine_u64_upper_bound(func, src_val, depth - 1)
-                .map(|src_ub| src_ub.checked_shr(shift).unwrap_or(0))
-        }
-        InstClassKind::Binary(BinaryInstKind::And) => {
-            let &[lhs, rhs] = vals.as_slice() else {
-                return None;
-            };
-            let a = known_evm_machine_u64_upper_bound(func, lhs, depth - 1);
-            let b = known_evm_machine_u64_upper_bound(func, rhs, depth - 1);
-            match (a, b) {
-                (Some(x), Some(y)) => Some(x.min(y)),
-                (Some(x), None) | (None, Some(x)) => Some(x),
-                (None, None) => None,
-            }
-        }
-        InstClassKind::Binary(BinaryInstKind::EvmUmod) => {
-            let &[_, rhs] = vals.as_slice() else {
-                return None;
-            };
-            let modulus = imm_to_u256(func.dfg.value_const_imm(rhs)?);
-            if modulus.is_zero() {
-                return Some(0);
-            }
-            let max = modulus - U256::one();
-            (max <= U256::from(u64::MAX)).then(|| max.as_u64())
-        }
-        InstClassKind::Binary(BinaryInstKind::EvmByte) => Some(u8::MAX as u64),
         _ => None,
     }
 }
@@ -479,13 +410,12 @@ fn is_iv_add_one(func: &Function, inst: InstId, iv: ValueId) -> bool {
 /// Finds a dominating unsigned strict guard `start < end` proving that every
 /// entry into `header` via `entry` satisfies `0 <= start < end`.
 ///
-/// Returns `(guard_block, dispatch_edge, dispatch_needs_split)`:
-/// - When `entry` ends in `jump header`, `dispatch_needs_split == false` and
+/// Returns `(guard_block, dispatch_edge, entry_is_guard)`:
+/// - When `entry` ends in `jump header`, `entry_is_guard == false` and
 ///   we walk dominators upward from `entry` to find a single-predecessor guarded
 ///   region entered only on `start < end`.
 /// - When `entry` ends in `br cond ...`, `entry` itself must prove `start < end`
-///   on its sole edge into `header`, and `dispatch_needs_split == true` so the
-///   outer branch and skip edge remain intact.
+///   on its sole edge into `header`. Only this case permits folding the guard.
 fn find_dominating_guard(
     func: &Function,
     cfg: &ControlFlowGraph,
@@ -741,7 +671,7 @@ pub fn plan_bounded(
     }
 
     // Prove a dominating unsigned strict guard `start < end` on the entry path.
-    let (guard_block, dispatch_edge, dispatch_needs_split) =
+    let (guard_block, dispatch_edge, entry_is_guard) =
         find_dominating_guard(func, cfg, domtree, entry, header, start, end)?;
 
     // Validate all remaining header phis as scalar loop-carried values.
@@ -916,11 +846,19 @@ pub fn plan_bounded(
         }
     }
 
+    // Only an exact entry test with a direct skip edge can become the
+    // table default. A dominating test may still have taken-only setup.
+    let fused_guard_upper = if entry_is_guard && cfg.succs_of(entry).any(|&b| b == exit) {
+        compact_dispatch_bound(func, start, end)
+    } else {
+        None
+    };
     Some(BoundedPlan {
         header,
         entry,
         dispatch_edge,
-        dispatch_needs_split,
+        dispatch_needs_split: entry_is_guard && fused_guard_upper.is_none(),
+        fused_guard_upper,
         guard_block,
         latch: header,
         backedge,
@@ -941,7 +879,7 @@ pub fn plan_bounded(
 }
 
 /// Only the EVM presets without a runs budget use this path. The policy
-/// pipeline has its own growth accounting and retains its original guard.
+/// pipeline selects ladders under its own per-section growth budget.
 pub(in crate::optim) fn run_hinted_ladders(func: &mut Function) -> bool {
     if func.ctx().triple.architecture != Architecture::Evm || !func.has_loop_unroll_hints() {
         return false;
@@ -961,7 +899,7 @@ pub(in crate::optim) fn run_hinted_ladders(func: &mut Function) -> bool {
     let mut candidates = Vec::new();
     for header in headers {
         if let Some(plan) = analysis.ladder(func, header) {
-            emit_ladder(func, &plan, true);
+            unroll_bounded(func, &plan);
             changed = true;
             analysis = LoopAnalysis::new(func);
         } else if analysis.rotation_candidate(func, header).is_some() {
@@ -988,7 +926,7 @@ pub(in crate::optim) fn run_hinted_ladders(func: &mut Function) -> bool {
                 unused_rotation = true;
                 return false;
             };
-            emit_ladder(&mut trial, &plan, true);
+            unroll_bounded(&mut trial, &plan);
             analysis = LoopAnalysis::new(&trial);
             true
         });
@@ -1035,15 +973,7 @@ impl LoopAnalysis {
             MAX_UNROLLED_INSTS,
             MAX_GENERAL_FUNC_INSTS,
         )?;
-        // find_dominating_guard sets dispatch_needs_split only for an
-        // exact unsigned start < end on the entry branch itself. A proof
-        // from known bits or an earlier branch cannot authorize fusion.
-        if !plan.dispatch_needs_split || !compact_dispatch(func, plan.start, plan.end) {
-            return None;
-        }
-        let term = func.layout.last_inst_of(plan.entry)?;
-        let br = func.dfg.downcast::<&Br>(term)?;
-        (*br.nz_dest() == plan.exit || *br.z_dest() == plan.exit).then_some(plan)
+        plan.fused_guard_upper.is_some().then_some(plan)
     }
 
     fn rotation_candidate(&self, func: &Function, header: BlockId) -> Option<()> {
@@ -1061,38 +991,41 @@ impl LoopAnalysis {
         let &(next, _) = args.iter().find(|(_, b)| self.loops.is_in_loop(*b, lp))?;
         (args.len() == 2
             && is_iv_add_one(func, func.dfg.value_inst(next)?, iv)
-            && compact_dispatch(func, start, end))
+            && compact_dispatch_bound(func, start, end).is_some())
         .then_some(())
     }
 }
 
-// Use the stricter size-mode threshold for both presets. The table needs
-// room for all the steps plus the zero-trip default.
-fn compact_dispatch(func: &Function, start: ValueId, end: usize) -> bool {
-    if func.dfg.value_ty(start) != Type::I256
-        || end >= MAX_DENSE_ENTRIES
-        || func.dfg.value_const_imm(start).is_some()
+/// Use the same range proof as EVM jump-table lowering. Narrow IVs may
+/// still change representation during legalization.
+pub(super) fn evm_dispatch_bound(func: &Function, start: ValueId) -> Option<u64> {
+    if func.ctx().triple.architecture != Architecture::Evm || func.dfg.value_ty(start) != Type::I256
     {
-        return false;
+        return None;
     }
-    let upper = known_u64_upper_bound(func, start, 4);
-    DenseJumpTableMode::Compact.admits_keys(end, upper)
-        && upper.is_some_and(|n| n >= (end - 1) as u64)
+    known_u64_upper_bound(func, start, 4)
+}
+
+// Use the stricter size-mode threshold for every profile. Leave room
+// for the default, which may be the last step or the zero-trip exit.
+pub(super) fn compact_dispatch_bound(func: &Function, start: ValueId, keys: usize) -> Option<u64> {
+    if !(1..MAX_DENSE_ENTRIES).contains(&keys) || func.dfg.value_const_imm(start).is_some() {
+        return None;
+    }
+    let upper = evm_dispatch_bound(func, start)?;
+    (DenseJumpTableMode::Compact.admits_keys(keys, Some(upper)) && upper >= (keys - 1) as u64)
+        .then_some(upper)
 }
 
 /// Applies a verified [`BoundedPlan`], replacing the guarded runtime-start loop
-/// with a `br_table` fallthrough ladder while preserving the outer guard,
-/// taken-only setup, skip edge, and all exit semantics.
+/// with a `br_table` fallthrough ladder. A direct guard can become the
+/// default edge without executing any ladder step on the zero-trip path.
 pub fn unroll_bounded(func: &mut Function, plan: &BoundedPlan) {
-    emit_ladder(func, plan, false);
-}
-
-fn emit_ladder(func: &mut Function, plan: &BoundedPlan, fuse_guard: bool) {
     assert!(plan.end >= MIN_BOUNDED_END && plan.end <= MAX_BOUNDED_END);
 
     // 1. Allocate the dispatch block (if splitting a guarded `br` edge) and the
     //    `end` sequential ladder blocks right before `plan.header` in fallthrough order.
-    let dispatch_block = if plan.dispatch_needs_split && !fuse_guard {
+    let dispatch_block = if plan.dispatch_needs_split {
         let db = func.dfg.make_block();
         func.layout.insert_block_before(db, plan.header);
         db
@@ -1234,7 +1167,7 @@ fn emit_ladder(func: &mut Function, plan: &BoundedPlan, fuse_guard: bool) {
     // A fused guard keeps the original zero-trip edge and its phi inputs.
     // Otherwise the dispatch only runs for start < end, so its last step
     // can occupy the default slot.
-    let (explicit, default) = if fuse_guard {
+    let (explicit, default) = if plan.fused_guard_upper.is_some() {
         (plan.end, plan.exit)
     } else {
         (plan.end - 1, steps[plan.end - 1])
@@ -1251,7 +1184,7 @@ fn emit_ladder(func: &mut Function, plan: &BoundedPlan, fuse_guard: bool) {
         .layout
         .last_inst_of(plan.entry)
         .expect("entry block terminated");
-    if plan.dispatch_needs_split && !fuse_guard {
+    if plan.dispatch_needs_split {
         let disp_term = func.dfg.make_inst(br_table);
         func.layout.append_inst(disp_term, dispatch_block);
         let entry_attr = func.inst_attribution(entry_term);

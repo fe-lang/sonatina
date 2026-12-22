@@ -1962,6 +1962,55 @@ block2:
 }
 
 #[test]
+fn bounded_ladder_keeps_a_distinct_skip_path() {
+    use sonatina_ir::I256;
+
+    // The start fits a compact table, but its default cannot jump to
+    // the exit: a zero-trip call must still compute the other result.
+    let src = r#"
+target = "evm-ethereum-osaka"
+func public %f(v0.i256) -> i256 {
+block0:
+    v1.i256 = and v0 15.i256;
+    v2.i1 = lt v1 14.i256;
+    br v2 block1 block2;
+block1:
+    v3.i256 = phi (v1 block0) (v4 block1);
+    v4.i256 = add v3 1.i256;
+    v5.i1 = lt v4 14.i256;
+    br v5 block1 block3;
+block2:
+    v6.i256 = add v0 100.i256;
+    jump block3;
+block3:
+    v7.i256 = phi (v4 block1) (v6 block2);
+    return v7;
+}
+"#;
+    let cases = [0u64, 13, 14, 15, 31].map(|x| vec![Immediate::I256(I256::from(x))]);
+    let plan = assert_bounded_equiv_imms(src, "f", &cases);
+    assert!(plan.dispatch_needs_split);
+
+    // With the last step as default, 9 steps give the 8 keys needed
+    // for a compact table. At 8 steps size mode uses linear dispatch.
+    use crate::{
+        isa::evm::{ABS16_DISPATCH_BYTES, RunsTarget},
+        optim::evm_cost::{BR_BYTES, JUMP_BYTES, JUMPDEST_BYTES},
+    };
+    // Six DUPs, PUSH0, six PUSH1s, seven tests and the default jump.
+    let linear = 6 + 1 + 6 * 2 + 7 * (1 + BR_BYTES) + JUMP_BYTES;
+    for (end, expected) in [(8, linear), (9, ABS16_DISPATCH_BYTES)] {
+        let module = parse(&src.replace("14.i256", &format!("{end}.i256")));
+        module.func_store.modify(find_func(&module, "f"), |func| {
+            let plan = plan_and_unroll_bounded(func).unwrap();
+            assert!(plan.dispatch_needs_split);
+            let bytes = runs::estimated_dispatch_bytes(func, &plan, RunsTarget::Finite(0));
+            assert_eq!(bytes, JUMPDEST_BYTES + expected, "end = {end}");
+        });
+    }
+}
+
+#[test]
 fn exec_bounded_taken_only_setup_not_executed_on_skip_and_overlapping_stores() {
     use sonatina_ir::{I256, U256};
 
@@ -2642,6 +2691,94 @@ object @Contract {
         assert!(!repeat_stats.changed);
         assert_eq!(repeat_stats.unrolled_loops, 0);
     }
+}
+
+#[test]
+fn bounded_ladders_share_the_section_budget_at_packed_table_cost() {
+    use crate::{
+        isa::evm::{EvmCostPolicy, RunsTarget},
+        optim::evm_cost::estimate_function_bytes,
+    };
+    use sonatina_ir::module::FuncHints;
+
+    // The first table must still be priced as one dispatch when the
+    // section is remeasured before selecting the second loop.
+    let module = parse(
+        r#"
+target = "evm-ethereum-osaka"
+func public %entry() {
+block0:
+    v0.i256 = evm_calldata_load 0.i256;
+    v1.i256 = and v0 15.i256;
+    v2.i1 = lt v1 15.i256;
+    br v2 block1 block2;
+block1:
+    v3.i256 = phi (v1 block0) (v4 block1);
+    mstore 0.i256 v3 i256;
+    v4.i256 = add v3 1.i256;
+    v5.i1 = lt v4 15.i256;
+    br v5 block1 block2;
+block2:
+    v6.i256 = evm_calldata_load 32.i256;
+    v12.i256 = evm_byte 0.i256 v6;
+    v7.i256 = shr 4.i256 v12;
+    v8.i1 = lt v7 15.i256;
+    br v8 block3 block4;
+block3:
+    v9.i256 = phi (v7 block2) (v10 block3);
+    mstore 32.i256 v9 i256;
+    v10.i256 = add v9 1.i256;
+    v11.i1 = lt v10 15.i256;
+    br v11 block3 block4;
+block4:
+    evm_return 0.i256 64.i256;
+}
+object @Contract {
+    section runtime {
+        entry %entry;
+    }
+}
+"#,
+    );
+    let entry = find_func(&module, "entry");
+    let policy = EvmCostPolicy::for_runs(200);
+    let (base, growth) = module.func_store.view(entry, |func| {
+        let costs = estimate_loop_unroll_costs(func, FuncHints::empty());
+        assert_eq!(costs.len(), 2);
+        let growth = costs
+            .iter()
+            .map(|(_, cost)| usize::try_from(cost.bytes_added).unwrap())
+            .sum::<usize>();
+        (
+            estimate_function_bytes(func, RunsTarget::Finite(200)),
+            growth,
+        )
+    });
+    let tight = run_loop_unroll_for_policy(&module, policy, &RuntimeSizeBudget::uniform(base));
+    assert_eq!(tight.unrolled_loops, 0);
+    let stats =
+        run_loop_unroll_for_policy(&module, policy, &RuntimeSizeBudget::uniform(base + growth));
+    assert_eq!(stats.unrolled_loops, 2, "{stats:?}");
+    assert_eq!(count_loops(&module, entry), 0);
+    module.func_store.view(entry, |func| {
+        use sonatina_ir::inst::control_flow::BranchKind;
+        let mut tables = 0;
+        for block in func.layout.iter_block() {
+            let term = func.layout.last_inst_of(block).unwrap();
+            if let Some(branch) = func.dfg.branch_info(term) {
+                match branch.branch_kind() {
+                    BranchKind::Br(_) => panic!("unexpected separate entry guard"),
+                    BranchKind::BrTable(table) => {
+                        assert_eq!(table.table().len(), 15);
+                        tables += 1;
+                    }
+                    BranchKind::Jump(_) => {}
+                }
+            }
+        }
+        assert_eq!(tables, 2);
+    });
+    verify_module_or_panic(&module, &VerifierConfig::for_level(VerificationLevel::Full));
 }
 
 #[test]
