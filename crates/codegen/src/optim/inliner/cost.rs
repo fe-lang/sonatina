@@ -133,6 +133,7 @@ pub(super) struct InlineRequest {
     pub call_callee_may_commit: bool,
     pub call_continuation_may_commit: bool,
     pub call_in_loop: bool,
+    pub call_in_unrolled_loop: bool,
     pub known_arg_mask: u128,
 }
 
@@ -231,6 +232,7 @@ pub(super) fn decide_inline(
 
     let removable_single_use = request.callee_removable
         && config.max_single_use_caller_insts > 0
+        && config.single_use_fits_unroll(summary.ir_insts, request.call_in_unrolled_loop)
         && request.caller_insts.saturating_add(predicted_growth)
             <= config.max_single_use_caller_insts
         && summary.blocks > 1

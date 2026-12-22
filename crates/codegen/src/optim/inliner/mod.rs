@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
 use sonatina_ir::{
-    BlockId, ControlFlowGraph, Function, InstDowncast, InstId, Module, Value,
+    BlockId, ControlFlowGraph, Function, InstDowncast, InstId, LoopUnrollHint, Module, Value,
     inst::control_flow,
     module::{FuncHints, FuncRef},
 };
@@ -34,6 +34,7 @@ struct CallSite {
     callee_may_commit: bool,
     continuation_may_commit: bool,
     in_loop: bool,
+    in_unrolled_loop: bool,
 }
 
 #[derive(Default)]
@@ -119,9 +120,8 @@ pub struct InlinerConfig {
     pub enable_wrapper_rewrite: bool,
     pub enable_single_block_splice: bool,
 
-    /// The most instructions, casts included, that a callee with several
-    /// calls splices into each: splicing spends no growth budget, so this
-    /// bounds what it adds.
+    /// The ordinary splice limit, including casts. Single-use callees
+    /// can exceed it unless an enclosing unroll risks a large duplication.
     pub splice_max_insts: usize,
     pub splice_require_pure: bool,
 
@@ -154,6 +154,9 @@ pub struct InlinerConfig {
     pub call_site_insts: usize,
 
     /// Prefer removable single-use callees up to this resulting caller size.
+    /// In a loop marked for unrolling, both this preference and the
+    /// single-use splice exemption require two copies of the callee
+    /// alone to fit. The unroller budgets actual expansion separately.
     /// Zero disables the preference. Growth budgets charge only net module growth.
     pub max_single_use_caller_insts: usize,
 
@@ -188,6 +191,14 @@ pub struct InlinerConfig {
     pub specialize_const_loop_callees: bool,
     pub scalarization_bonus_cap: i32,
     pub scalarization_helper_cluster_bonus: i32,
+}
+
+impl InlinerConfig {
+    // A single static use can be copied by unrolling. Bound the duplicated
+    // body without charging for unrelated code outside the loop.
+    fn single_use_fits_unroll(&self, callee_insts: usize, in_unrolled_loop: bool) -> bool {
+        !in_unrolled_loop || callee_insts <= self.max_single_use_caller_insts / 2
+    }
 }
 
 impl Default for InlinerConfig {
@@ -459,6 +470,7 @@ impl Inliner {
 
                     let splice_site = trivial::SpliceSite {
                         callee_calls,
+                        in_unrolled_loop: site.in_unrolled_loop && !always_inline,
                         reconstruction_insts,
                         local_arg: !recursive_callsite
                             && self.config.scalarization_bonus_cap > 0
@@ -595,6 +607,7 @@ impl Inliner {
                             call_callee_may_commit: site.callee_may_commit,
                             call_continuation_may_commit: site.continuation_may_commit,
                             call_in_loop: site.in_loop,
+                            call_in_unrolled_loop: site.in_unrolled_loop,
                             known_arg_mask,
                         },
                         &self.config,
@@ -775,6 +788,13 @@ fn collect_call_sites(func: &Function) -> Vec<CallSite> {
             };
 
             let effects = func.ctx().func_effects(*call.callee());
+            // An outer unroll can duplicate the entire inner loop, even
+            // when the inner loop itself has a Never hint.
+            let enclosing = loops.loop_of_block(block);
+            let in_unrolled_loop = func.has_loop_unroll_hints()
+                && std::iter::successors(enclosing, |&lp| loops.parent_loop(lp)).any(|lp| {
+                    func.loop_unroll_hint(loops.loop_header(lp)) == LoopUnrollHint::Always
+                });
             sites.push(CallSite {
                 call_inst: inst_id,
                 callee: *call.callee(),
@@ -783,7 +803,8 @@ fn collect_call_sites(func: &Function) -> Vec<CallSite> {
                 returns_to_caller: effects.may_return_to_caller(),
                 callee_may_commit: effects.may_commit_visible_writes,
                 continuation_may_commit: committing_blocks.contains(&block),
-                in_loop: loops.loop_of_block(block).is_some(),
+                in_loop: enclosing.is_some(),
+                in_unrolled_loop,
             });
         }
     }
@@ -1011,6 +1032,7 @@ func public %caller(v0.i256) {{
                     callee,
                     trivial::SpliceSite {
                         callee_calls: counts[&site.callee],
+                        in_unrolled_loop: site.in_unrolled_loop,
                         reconstruction_insts: 0,
                         projects_result: false,
                         local_arg: false,

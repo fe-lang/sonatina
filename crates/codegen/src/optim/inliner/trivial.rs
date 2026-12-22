@@ -115,6 +115,7 @@ struct CollectedSpliceBody {
 #[derive(Clone, Copy)]
 pub(super) struct SpliceSite {
     pub callee_calls: usize,
+    pub in_unrolled_loop: bool,
     pub reconstruction_insts: usize,
     pub projects_result: bool,
     pub local_arg: bool,
@@ -190,16 +191,10 @@ pub(super) fn analyze_callee(
     module: &Module,
     callee_ref: FuncRef,
     callee: &Function,
-    site: SpliceSite,
+    mut site: SpliceSite,
     config: &InlinerConfig,
     stats: &mut InlineStats,
 ) -> Option<InlinePlanSummary> {
-    let SpliceSite {
-        callee_calls: callee_call_count,
-        reconstruction_insts,
-        projects_result,
-        local_arg,
-    } = site;
     if !module.ctx.func_linkage(callee_ref).has_definition() {
         stats.skipped_no_body += 1;
         return None;
@@ -239,15 +234,7 @@ pub(super) fn analyze_callee(
     let Some(ret_inst) =
         <&control_flow::Return as InstDowncast>::downcast(is, callee.dfg.inst(term_inst_id))
     else {
-        return analyze_terminator_splice(
-            callee,
-            callee_call_count,
-            reconstruction_insts,
-            config,
-            stats,
-            term_inst_id,
-            &insts,
-        );
+        return analyze_terminator_splice(callee, site, config, stats, term_inst_id, &insts);
     };
     let ret_values: ReturnedValues = ret_inst.args().iter().copied().collect();
 
@@ -274,17 +261,13 @@ pub(super) fn analyze_callee(
     }
 
     // Loaded-field reconstruction may already credit the same fields.
-    let reconstruction_insts = if projects_result && reconstruction_insts == 0 {
-        projected_pack_credit(callee, &ret_values, config.splice_max_insts)
-    } else {
-        reconstruction_insts
-    };
-
-    let reconstruction_insts = if local_arg && callee_call_count > 1 && reconstruction_insts == 0 {
-        field_read_credit(callee, &insts, config.splice_max_insts)
-    } else {
-        reconstruction_insts
-    };
+    if site.projects_result && site.reconstruction_insts == 0 {
+        site.reconstruction_insts =
+            projected_pack_credit(callee, &ret_values, config.splice_max_insts);
+    }
+    if site.local_arg && site.callee_calls > 1 && site.reconstruction_insts == 0 {
+        site.reconstruction_insts = field_read_credit(callee, &insts, config.splice_max_insts);
+    }
 
     // Pattern D: wrapper forwarding (call; return).
     if insts.len() == 2 && config.enable_wrapper_rewrite {
@@ -293,15 +276,7 @@ pub(super) fn analyze_callee(
             <&control_flow::Call as InstDowncast>::downcast(is, callee.dfg.inst(call_inst_id))
         else {
             // Not a wrapper; fall through to splicing.
-            return analyze_splice(
-                callee,
-                callee_call_count,
-                reconstruction_insts,
-                config,
-                stats,
-                &ret_values,
-                &insts,
-            );
+            return analyze_splice(callee, site, config, stats, &ret_values, &insts);
         };
 
         if callee.dfg.inst_results(call_inst_id) != ret_values.as_slice() {
@@ -324,21 +299,12 @@ pub(super) fn analyze_callee(
         });
     }
 
-    analyze_splice(
-        callee,
-        callee_call_count,
-        reconstruction_insts,
-        config,
-        stats,
-        &ret_values,
-        &insts,
-    )
+    analyze_splice(callee, site, config, stats, &ret_values, &insts)
 }
 
 fn analyze_splice(
     callee: &Function,
-    callee_call_count: usize,
-    reconstruction_insts: usize,
+    site: SpliceSite,
     config: &InlinerConfig,
     stats: &mut InlineStats,
     ret_values: &[ValueId],
@@ -348,14 +314,7 @@ fn analyze_splice(
         return None;
     }
 
-    let mut collected = collect_splice_body(
-        callee,
-        callee_call_count,
-        reconstruction_insts,
-        config,
-        stats,
-        insts,
-    )?;
+    let mut collected = collect_splice_body(callee, site, config, stats, insts)?;
 
     for &ret_value in ret_values {
         if let Some(tpl) = classify_value_template(callee, ret_value) {
@@ -376,8 +335,7 @@ fn analyze_splice(
 
 fn analyze_terminator_splice(
     callee: &Function,
-    callee_call_count: usize,
-    reconstruction_insts: usize,
+    site: SpliceSite,
     config: &InlinerConfig,
     stats: &mut InlineStats,
     term_inst_id: InstId,
@@ -392,14 +350,7 @@ fn analyze_terminator_splice(
         return None;
     }
 
-    let mut collected = collect_splice_body(
-        callee,
-        callee_call_count,
-        reconstruction_insts,
-        config,
-        stats,
-        insts,
-    )?;
+    let mut collected = collect_splice_body(callee, site, config, stats, insts)?;
 
     extend_const_values_from_inst_operands(callee, term_inst_id, &mut collected.const_values);
     let callee_args: Vec<ValueId> = callee.arg_values.iter().copied().collect();
@@ -415,23 +366,20 @@ fn analyze_terminator_splice(
 
 fn collect_splice_body(
     callee: &Function,
-    callee_call_count: usize,
-    reconstruction_insts: usize,
+    site: SpliceSite,
     config: &InlinerConfig,
     stats: &mut InlineStats,
     insts: &[InstId],
 ) -> Option<CollectedSpliceBody> {
-    let (&term, body_insts) = insts.split_last()?;
-    let is_single_use = callee_call_count == 1;
+    let (_, body_insts) = insts.split_last()?;
+    let callee_size: usize = insts.iter().map(|&inst| inst_size(callee, inst)).sum();
+    let single_use =
+        site.callee_calls == 1 && config.single_use_fits_unroll(callee_size, site.in_unrolled_loop);
     // The terminator counts only what it stands for beyond itself, as for an
     // `evm_revert_word` the two stores before the revert it replaces.
-    let body_size: usize = body_insts
-        .iter()
-        .map(|&inst| inst_size(callee, inst))
-        .sum::<usize>()
-        + inst_size(callee, term)
-        - 1;
-    if !is_single_use && body_size.saturating_sub(reconstruction_insts) > config.splice_max_insts {
+    let body_size = callee_size - 1;
+    if !single_use && body_size.saturating_sub(site.reconstruction_insts) > config.splice_max_insts
+    {
         stats.skipped_too_large += 1;
         return None;
     }

@@ -2220,6 +2220,159 @@ func public %caller(v0.i1, v1.i32) -> i32 {
 }
 
 #[test]
+fn single_use_in_an_unroll_hinted_loop_accounts_for_duplication() {
+    use sonatina_ir::LoopUnrollHint::{Always, Auto, Never};
+
+    // %once has 12 instructions. One copy plus the caller fits in 23,
+    // while two copies of %once alone need 24.
+    let source = r#"
+target = "evm-ethereum-london"
+func private %once(v0.i1, v1.i32) -> i32 {
+block0:
+    br v0 block1 block2;
+block1:
+    return v1;
+block2:
+    v2.i32 = add v1 2.i32;
+    v3.i32 = mul v2 3.i32;
+    v4.i32 = add v3 4.i32;
+    v5.i32 = mul v4 5.i32;
+    v6.i32 = add v5 6.i32;
+    v7.i32 = mul v6 7.i32;
+    v8.i32 = add v7 8.i32;
+    v9.i32 = mul v8 9.i32;
+    v10.i32 = add v9 10.i32;
+    return v10;
+}
+
+func public %caller(v0.i1) -> i32 {
+block0:
+    jump block1;
+block1:
+    v1.i32 = phi (0.i32 block0) (v4 block3);
+    jump block2;
+block2:
+    v2.i32 = phi (v1 block1) (v3 block2);
+    v3.i32 = call %once v0 v2;
+    br v0 block3 block2;
+block3:
+    v4.i32 = add v1 1.i32;
+    v5.i1 = lt v4 3.i32;
+    br v5 block1 block4;
+block4:
+    return v3;
+}
+"#;
+
+    let run = |outer, inner, cfg| {
+        let mut module = sonatina_parser::parse_module(source).unwrap().module;
+        let caller = find_func(&module, "caller");
+        module.func_store.modify(caller, |func| {
+            let blocks: Vec<_> = func.layout.iter_block().collect();
+            func.set_loop_unroll_hint(blocks[1], outer);
+            func.set_loop_unroll_hint(blocks[2], inner);
+        });
+        let stats = Inliner::new(cfg).run(&mut module);
+        assert_module_verified(&module);
+        stats
+    };
+
+    for (outer, inner, cap, expected) in [
+        (Auto, Auto, 23, 1),
+        (Auto, Never, 23, 1),
+        (Auto, Always, 23, 0),
+        (Always, Never, 23, 0),
+        (Always, Auto, 24, 1),
+    ] {
+        let mut cfg = full_only_inliner_test_config();
+        cfg.max_single_use_caller_insts = cap;
+        cfg.max_inlinee_insts = 1;
+        let stats = run(outer, inner, cfg);
+        assert_eq!(
+            stats.full_calls_inlined, expected,
+            "{outer:?} {inner:?}, cap {cap}"
+        );
+    }
+
+    // The normal path can still inline but must pay the full growth.
+    let config = || InlinerConfig {
+        max_single_use_caller_insts: 23,
+        ..full_only_inliner_test_config()
+    };
+    assert_eq!(run(Always, Auto, config()).full_calls_inlined, 1);
+    let mut cfg = config();
+    cfg.max_growth_per_caller = 1;
+    assert!(run(Always, Auto, cfg).skipped_caller_growth > 0);
+    let mut cfg = config();
+    cfg.max_total_growth = 1;
+    assert!(run(Always, Auto, cfg).skipped_module_growth > 0);
+}
+
+#[test]
+fn unroll_budget_also_limits_single_block_splicing() {
+    use sonatina_ir::LoopUnrollHint::{Always, Auto};
+
+    let source = r#"
+target = "evm-ethereum-london"
+type @pair = {i32, i32};
+func private %once(v0.i32) -> i32 {
+block0:
+    v1.@pair = agg.make @pair v0 1.i32;
+    v2.i32 = extract_value v1 0.i8;
+    return v2;
+}
+
+func public %caller(v0.i32) -> i32 {
+block0:
+    jump block1;
+block1:
+    v1.i32 = phi (v0 block0) (v2 block1);
+    v2.i32 = call %once v1;
+    v3.i1 = lt v2 128.i32;
+    br v3 block1 block2;
+block2:
+    return v2;
+}
+"#;
+    // The two-field pack costs two instructions. Splicing counts three
+    // with the extract. The unroll check also counts the return.
+    for (hint, cap, splice_limit, forced, expected) in [
+        (Auto, 7, 1, false, 1),
+        (Always, 0, 1, false, 0),
+        (Always, 7, 1, false, 0),
+        (Always, 8, 1, false, 1),
+        (Always, 7, 3, false, 1),
+        (Always, 7, 1, true, 1),
+    ] {
+        let mut module = sonatina_parser::parse_module(source).unwrap().module;
+        if forced {
+            module
+                .ctx
+                .set_func_hints(find_func(&module, "once"), FuncHints::ALWAYSINLINE);
+        }
+        let caller = find_func(&module, "caller");
+        module.func_store.modify(caller, |func| {
+            let header = func.layout.iter_block().nth(1).unwrap();
+            func.set_loop_unroll_hint(header, hint);
+        });
+        let cfg = InlinerConfig {
+            enable_single_block_splice: true,
+            max_single_use_caller_insts: cap,
+            splice_max_insts: splice_limit,
+            ..full_only_inliner_test_config()
+        };
+        let stats = Inliner::new(cfg).run(&mut module);
+        assert_module_verified(&module);
+        // Declining the fast path still permits an ordinary full inline.
+        assert_eq!(stats.full_calls_inlined, 1 - expected);
+        assert_eq!(
+            stats.calls_spliced, expected,
+            "{hint:?}, cap {cap}, limit {splice_limit}, forced {forced}"
+        );
+    }
+}
+
+#[test]
 fn full_inliner_single_use_multi_block_respects_caller_size_cap() {
     let source = r#"
 target = "evm-ethereum-london"
