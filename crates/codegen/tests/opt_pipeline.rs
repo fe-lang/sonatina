@@ -2797,3 +2797,135 @@ func public %f() -> i256 {{
         assert!(out.contains("164.i256"), "{out}");
     }
 }
+
+#[test]
+fn bounded_remainder_removes_only_the_weaker_length_limit() {
+    let source = r#"
+target = "evm-ethereum-osaka"
+func public %f(v0.i256, v1.i256) -> i256 {
+    block0:
+        v2.i256 = evm_calldata_size;
+        v3.i1 = gt 36.i256 v2;
+        v4.i256 = sub v2 36.i256;
+        v5.i1 = gt v0 v4;
+        v6.i1 = or v3 v5;
+        br v6 block3 block1;
+    block1:
+        v7.i256 = add 4.i256 v0;
+        v8.i256 = add v7 32.i256;
+        v9.i256 = sub v2 v8;
+        v10.i1 = gt v1 v9;
+        v11.i1 = gt v1 18446744073709551552.i256;
+        v12.i1 = or v10 v11;
+        br v12 block3 block2;
+    block2:
+        return v1;
+    block3:
+        evm_revert 0.i256 0.i256;
+}
+"#;
+    let run = |source: &str| {
+        let mut module = parse_module(source).unwrap().module;
+        Pipeline::speed().run(&mut module);
+        verify_module_or_panic(&module, &VerifierConfig::for_level(VerificationLevel::Full));
+        ModuleWriter::new(&module).dump_string()
+    };
+    let cap = "18446744073709551552";
+    assert!(!run(&source.replace("or v3 v5", "or v5 v3")).contains(cap));
+    let out = run(source);
+    assert!(!out.contains(cap), "{out}");
+    assert!(
+        out.contains("sub ") && out.matches("br ").count() == 2,
+        "{out}"
+    );
+    // A previous size check makes the first disjunct redundant. Removing
+    // it must still allow the downstream length limit to be simplified.
+    let guarded = source.replace(
+        "v3.i1 = gt 36.i256 v2;",
+        "v13.i1 = gt 100.i256 v2;\n        br v13 block3 block4;
+    block4:
+        v3.i1 = gt 36.i256 v2;",
+    );
+    let out = run(&guarded);
+    assert!(!out.contains(cap) && !out.contains("or "), "{out}");
+
+    // Split header and offset checks are equivalent to a false OR edge.
+    // A header one byte too short still allows the subtraction to wrap.
+    let split = source.replace(
+        "v6.i1 = or v3 v5;\n        br v6 block3 block1;",
+        "br v3 block3 block4;\n    block4:\n        br v5 block3 block1;",
+    );
+    assert_ne!(source, split);
+    let shorter = split.replace("gt 36.i256 v2;", "gt 35.i256 v2;");
+    let reversed = split.replace(
+        "br v3 block3 block4;\n    block4:\n        br v5 block3 block1;",
+        "br v3 block4 block3;\n    block4:\n        br v5 block3 block1;",
+    );
+    for variant in [&shorter, &reversed] {
+        let out = run(variant);
+        assert!(out.contains(cap), "misapplied split proof: {out}");
+    }
+    let offset_first = split.replace(
+        "br v3 block3 block4;\n    block4:\n        br v5 block3 block1;",
+        "br v5 block3 block4;\n    block4:\n        br v3 block3 block1;",
+    );
+    assert_ne!(split, offset_first);
+    for variant in [&split, &offset_first] {
+        for bound in [36, 68] {
+            let variant = variant.replace("gt 36.i256 v2;", &format!("gt {bound}.i256 v2;"));
+            let out = run(&variant);
+            assert!(!out.contains(cap), "no split proof: {out}");
+        }
+    }
+
+    // No proof for a wrapping subtraction, a longer header, an unrelated
+    // input, or an unbounded length.
+    for variant in [
+        source.replace("br v6", "br v5"),
+        source.replace("v7 32.i256", "v7 33.i256"),
+        source.replace("gt v1 1844", "gt v0 1844"),
+        source.replace("evm_calldata_size", "evm_calldata_load 0.i256"),
+        source.replace("or v3 v5", "and v3 v5"),
+    ] {
+        let out = run(&variant);
+        assert!(out.contains(cap), "{out}");
+    }
+}
+
+#[test]
+fn range_branch_uses_boolean_identities_only_on_the_proven_path() {
+    for (op, cmp) in [("or", "gt"), ("and", "le")] {
+        for operands in ["v3 v1", "v1 v3"] {
+            let source = format!(
+                r#"
+target = "evm-ethereum-osaka"
+func public %f(v0.i256, v1.i1) -> i1 {{
+    block0:
+        v2.i1 = gt 100.i256 v0;
+        v3.i1 = {cmp} 36.i256 v0;
+        v4.i1 = {op} {operands};
+        br v2 block1 block2;
+    block1:
+        br v4 block3 block4;
+    block2:
+        br v4 block4 block3;
+    block3:
+        return v4;
+    block4:
+        v5.i1 = eq v0 123.i256;
+        return v5;
+}}
+"#
+            );
+            let mut module = parse_module(&source).unwrap().module;
+            let mut pipeline = Pipeline::new();
+            pipeline.add_step(Step::FuncPasses(vec![Pass::RangeBranchSimplify; 2]));
+            pipeline.run(&mut module);
+            verify_module_or_panic(&module, &VerifierConfig::for_level(VerificationLevel::Full));
+            let out = ModuleWriter::new(&module).dump_string();
+            assert!(out.contains("br v4 block3 block4"), "{out}");
+            assert!(out.contains("br v1 block4 block3"), "{out}");
+            assert!(out.contains("return v4"), "{out}");
+        }
+    }
+}

@@ -287,11 +287,9 @@ impl RangeAnalysis {
         self.reachable[block]
     }
 
-    /// Whether `inst` is a `sub` or `usubo` that cannot wrap because a
-    /// dominating unsigned comparison orders its operands, because its
-    /// subtrahend is a remainder of its minuend or an `and` with it, or
-    /// because its minuend is an induction variable that starts at its
-    /// subtrahend.
+    /// Whether dominating unsigned bounds (direct or split across an
+    /// offset), the subtrahend's definition or an induction start prove
+    /// that this `sub` or `usubo` cannot wrap. See [`RangeFacts::guarded_subs`].
     pub fn is_guarded_sub(&self, inst: InstId) -> bool {
         self.orders.guarded_subs.contains(&inst)
     }
@@ -463,10 +461,11 @@ fn branch_condition(func: &Function, from: BlockId, to: BlockId) -> Option<(Valu
     (nz != z && (nz == to || z == to)).then(|| (*br.cond(), nz == to))
 }
 
-/// The `sub` and `usubo` instructions whose `lhs >= rhs` a dominating unsigned
-/// comparison, `rhs`'s definition, or an induction variable `lhs` that starts
-/// at `rhs` proves, walking each dominator subtree once. Reference counts
-/// retain repeated facts established by both an ancestor and a nested branch.
+/// Find subtractions with `lhs >= rhs` in one dominator walk. In addition
+/// to direct comparisons, a false OR or a true AND proves both operands'
+/// outcomes. Keep bounds separate until the use, so `total >= k` and
+/// `total - k >= base` can occur in either order or on the same edge.
+/// Both must still hold to conclude `total >= base + k`.
 fn guarded_subtractions(
     func: &Function,
     cfg: &ControlFlowGraph,
@@ -487,11 +486,19 @@ fn guarded_subtractions(
 
     let mut tree = DominatorTreeTraversable::default();
     tree.compute(dom);
-    let mut guards = FxHashMap::<(ValueId, ValueId), usize>::default();
+    // Counts preserve nested copies of the same guard. For each value
+    // also keep the strongest constant lower bound on this path.
+    let mut guards = FxHashMap::<Guard, usize>::default();
+    let mut minima = LowerBounds::default();
     let mut pending = vec![(entry, None)];
     while let Some((block, exiting)) = pending.pop() {
         if let Some(relations) = exiting {
             for relation in relations {
+                if let Guard::Direct(lhs, rhs) = relation
+                    && func.dfg.value_imm(rhs).is_some()
+                {
+                    minima.get_mut(&lhs).unwrap().pop();
+                }
                 let count = guards.get_mut(&relation).unwrap();
                 *count -= 1;
                 if *count == 0 {
@@ -503,6 +510,13 @@ fn guarded_subtractions(
         let relations = edge_relations(func, cfg, dom, block).unwrap_or_default();
         for &relation in &relations {
             *guards.entry(relation).or_default() += 1;
+            if let Guard::Direct(lhs, rhs) = relation
+                && let Some(imm) = func.dfg.value_imm(rhs)
+            {
+                let stack = minima.entry(lhs).or_default();
+                let bound = imm_to_unsigned(imm).max(stack.last().copied().unwrap_or_default());
+                stack.push(bound);
+            }
         }
         pending.push((block, Some(relations)));
         pending.extend(tree.children_of(block).iter().map(|&child| (child, None)));
@@ -510,7 +524,9 @@ fn guarded_subtractions(
         for inst in func.layout.iter_inst(block) {
             if is_sub(func, inst)
                 && let [lhs, rhs] = func.dfg.inst(inst).collect_values().as_slice()
-                && (guards.contains_key(&(*lhs, *rhs))
+                && (guards.contains_key(&Guard::Direct(*lhs, *rhs))
+                    || offset_guard(func, &minima, *lhs, *rhs)
+                        .is_some_and(|key| guards.contains_key(&key))
                     || is_bounded_by(func, *rhs, *lhs)
                     || starts.get(lhs) == Some(rhs))
             {
@@ -545,10 +561,59 @@ fn is_sub(func: &Function, inst: InstId) -> bool {
     )
 }
 
-/// `lhs >= rhs` pairs a branch edge proves.
-type EdgeRelations = SmallVec<[(ValueId, ValueId); 2]>;
+/// A dominating edge proves an unsigned ordering on these exact SSA values.
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum Guard {
+    Direct(ValueId, ValueId),
+    // total - k >= base. This alone does not rule out wraparound.
+    Remaining(ValueId, ValueId, U256),
+}
 
-/// The `lhs >= rhs` pairs that the edge entering a single-predecessor
+type EdgeRelations = SmallVec<[Guard; 2]>;
+type LowerBounds = FxHashMap<ValueId, SmallVec<[U256; 1]>>;
+
+fn binary_args(
+    func: &Function,
+    value: ValueId,
+    kind: BinaryInstKind,
+) -> Option<(ValueId, ValueId)> {
+    let inst = func.dfg.inst(func.dfg.value_inst(value)?);
+    if !matches!(inst.kind(), InstClassKind::Binary(k) if k == kind) {
+        return None;
+    }
+    let args = inst.collect_values();
+    let [a, b] = args.as_slice() else { return None };
+    Some((*a, *b))
+}
+
+// Fold at most two constant additions. Even a wrapping intermediate
+// cannot invalidate the identity modulo the word size.
+fn offset_guard(
+    func: &Function,
+    minima: &LowerBounds,
+    total: ValueId,
+    mut base: ValueId,
+) -> Option<Guard> {
+    let &min = minima.get(&total)?.last()?;
+    let mut amount = U256::zero();
+    for _ in 0..2 {
+        let Some((a, b)) = binary_args(func, base, BinaryInstKind::Add) else {
+            break;
+        };
+        let (operand, imm) = if let Some(c) = func.dfg.value_imm(b) {
+            (a, c)
+        } else if let Some(c) = func.dfg.value_imm(a) {
+            (b, c)
+        } else {
+            break;
+        };
+        amount = amount.checked_add(imm_to_unsigned(imm))?;
+        base = operand;
+    }
+    (!amount.is_zero() && min >= amount).then_some(Guard::Remaining(total, base, amount))
+}
+
+/// The unsigned bounds that the edge entering a single-predecessor
 /// dominator child proves. Ordinary merges and loop headers with backedges
 /// prove none.
 fn edge_relations(
@@ -562,6 +627,22 @@ fn edge_relations(
         return None;
     }
     let (cond, taken) = branch_condition(func, parent, child)?;
+    let kind = if taken {
+        BinaryInstKind::And
+    } else {
+        BinaryInstKind::Or
+    };
+    if let Some((a, b)) = binary_args(func, cond, kind) {
+        let mut guards = comparison_relations(func, a, taken).unwrap_or_default();
+        if let Some(other) = comparison_relations(func, b, taken) {
+            guards.extend(other);
+        }
+        return Some(guards);
+    }
+    comparison_relations(func, cond, taken)
+}
+
+fn comparison_relations(func: &Function, cond: ValueId, taken: bool) -> Option<EdgeRelations> {
     let inst = func.dfg.value_inst(cond)?;
     let InstClassKind::Binary(kind) = func.dfg.inst(inst).kind() else {
         return None;
@@ -572,12 +653,24 @@ fn edge_relations(
     };
     // Deliberately unsigned and pairwise, with exact SSA operand identity.
     // No transitivity, signed reinterpretation or changed loop operands.
-    let relations = match (kind, taken) {
+    let mut relations = EdgeRelations::new();
+    let mut record = |lhs, rhs| {
+        relations.push(Guard::Direct(lhs, rhs));
+        if let Some((total, k)) = binary_args(func, lhs, BinaryInstKind::Sub)
+            && let Some(imm) = func.dfg.value_imm(k)
+        {
+            relations.push(Guard::Remaining(total, rhs, imm_to_unsigned(imm)));
+        }
+    };
+    match (kind, taken) {
         (BinaryInstKind::Lt | BinaryInstKind::Le, true)
-        | (BinaryInstKind::Gt | BinaryInstKind::Ge, false) => smallvec![(*b, *a)],
+        | (BinaryInstKind::Gt | BinaryInstKind::Ge, false) => record(*b, *a),
         (BinaryInstKind::Lt | BinaryInstKind::Le, false)
-        | (BinaryInstKind::Gt | BinaryInstKind::Ge, true) => smallvec![(*a, *b)],
-        (BinaryInstKind::Eq, true) | (BinaryInstKind::Ne, false) => smallvec![(*a, *b), (*b, *a)],
+        | (BinaryInstKind::Gt | BinaryInstKind::Ge, true) => record(*a, *b),
+        (BinaryInstKind::Eq, true) | (BinaryInstKind::Ne, false) => {
+            record(*a, *b);
+            record(*b, *a);
+        }
         _ => return None,
     };
     Some(relations)
@@ -3342,6 +3435,50 @@ func public %f(v0.i256, v1.i256) -> i256 {
             assert!(facts.unreachable.is_empty());
             let blocks: Vec<_> = facts.entry.iter().map(|(block, _)| *block).collect();
             assert_eq!(blocks, [BlockId(0), BlockId(1), BlockId(2)]);
+        });
+    }
+
+    #[test]
+    fn exported_offset_proof_requires_both_guards_on_the_same_path() {
+        // The true AND proves the offset bound even with an opaque operand.
+        // Only the false OR edge also proves that the header fits.
+        let parsed = sonatina_parser::parse_module(
+            r#"
+target = "evm-ethereum-osaka"
+
+func public %f(v0.i256, v1.i256, v2.i1, v3.i1) -> i256 {
+    block0:
+        v4.i256 = sub v0 36.i256;
+        v5.i1 = ge v4 v1;
+        v6.i1 = and v5 v2;
+        v7.i256 = add 36.i256 v1;
+        br v6 block1 block4;
+
+    block1:
+        v8.i1 = lt v0 68.i256;
+        v9.i1 = or v3 v8;
+        br v9 block2 block3;
+
+    block2:
+        v10.i256 = sub v0 v7;
+        return v10;
+
+    block3:
+        v11.i256 = sub v0 v7;
+        return v11;
+
+    block4:
+        v12.i256 = sub v0 v7;
+        return v12;
+}
+"#,
+        )
+        .unwrap();
+        let f = parsed.module.funcs()[0];
+        let sub = parsed.debug.value(f, "v11").unwrap();
+        parsed.module.func_store.view(f, |func| {
+            let facts = compute_analysis(func).export(func);
+            assert_eq!(facts.guarded_subs, [func.dfg.value_inst(sub).unwrap()]);
         });
     }
 
