@@ -9,9 +9,9 @@ use sonatina_ir::{
         control_flow,
         data::{Alloca, Memzero, Mload, Mstore},
         evm::{
-            EvmCalldataLoad, EvmCodeLoad, EvmInvalid, EvmMalloc, EvmMloadBytes, EvmMstore8,
-            EvmReturn, EvmReturnCode, EvmRevert, EvmRevertWord, EvmSelfDestruct, EvmSload,
-            EvmSstore, EvmStop, EvmTload, EvmTstore,
+            EvmCalldataCopy, EvmCalldataLoad, EvmCodeLoad, EvmInvalid, EvmMalloc, EvmMloadBytes,
+            EvmMstore8, EvmReturn, EvmReturnCode, EvmRevert, EvmRevertWord, EvmSelfDestruct,
+            EvmSload, EvmSstore, EvmStop, EvmTload, EvmTstore,
         },
     },
 };
@@ -1333,6 +1333,9 @@ fn store_is_removable(func: &Function, inst: InstId) -> bool {
 
     <&Mstore as InstDowncast>::downcast(is, inst_data).is_some()
         || <&EvmMstore8 as InstDowncast>::downcast(is, inst_data).is_some()
+        // Calldata reads are immutable and zero-padded, even at calldatasize.
+        // A dead destination suffices. Returndata copies can trap on the source.
+        || <&EvmCalldataCopy as InstDowncast>::downcast(is, inst_data).is_some()
         || <&Memzero as InstDowncast>::downcast(is, inst_data).is_some()
         || <&EvmSstore as InstDowncast>::downcast(is, inst_data).is_some()
         || <&EvmTstore as InstDowncast>::downcast(is, inst_data).is_some()
@@ -1555,6 +1558,35 @@ block0:
             LoadStoreSolver::new().run(func, &mut cfg);
         });
         crate::test_support::dump_func(&module, func_ref)
+    }
+
+    #[test]
+    fn calldata_copy_requires_the_entire_destination_to_be_dead() {
+        for offset in ["v0", "0.i256"] {
+            for (len, before, removed) in [
+                ("32.i256", "", true),
+                ("64.i256", "mstore 32.i256 2.i256 i256;", true),
+                ("33.i256", "", false),
+                ("v0", "", false),
+                (
+                    "32.i256",
+                    "v1.i256 = mload 0.i256 i256;\n    evm_sstore 0.i256 v1;",
+                    false,
+                ),
+            ] {
+                let dumped = solve(&format!(
+                    r#"func public %f() {{
+block0:
+    v0.i256 = evm_calldata_size;
+    evm_calldata_copy 0.i256 {offset} {len};
+    {before}
+    mstore 0.i256 1.i256 i256;
+    evm_return 0.i256 64.i256;
+}}"#
+                ));
+                assert_eq!(!dumped.contains("evm_calldata_copy"), removed, "{dumped}");
+            }
+        }
     }
 
     /// Object `v0` that may share raw pointer `v9`'s memory: an argument a

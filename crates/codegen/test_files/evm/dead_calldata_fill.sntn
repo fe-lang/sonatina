@@ -1,0 +1,21 @@
+#! evm.config: { vcode: true, opt: 2, stackify_trace: false }
+#! evm.case: overwrite
+#!   calldata: u256(42)
+#!   expect: return u256(42)
+
+target = "evm-ethereum-osaka"
+
+func public %entry() {
+block0:
+    v0.i256 = evm_calldata_size;
+    evm_calldata_copy 0.i256 v0 32.i256;
+    v1.i256 = evm_calldata_load 0.i32;
+    mstore 0.i256 v1 i256;
+    evm_return 0.i256 32.i256;
+}
+
+object @Contract {
+  section runtime {
+    entry %entry;
+  }
+}
