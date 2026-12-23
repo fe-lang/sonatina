@@ -2220,6 +2220,81 @@ func public %caller(v0.i1, v1.i32) -> i32 {
 }
 
 #[test]
+fn large_loop_nest_in_a_loop_uses_normal_inline_limits() {
+    let source = r#"
+target = "evm-ethereum-london"
+func private %nest(v0.i32) -> i32 {
+block0:
+    jump block1;
+block1:
+    v1.i32 = phi (v0 block0) (v3 block3);
+    jump block2;
+block2:
+    v2.i32 = phi (v1 block1) (v3 block2);
+    v3.i32 = add v2 1.i32;
+    v4.i1 = lt v3 4.i32;
+    br v4 block2 block3;
+block3:
+    v5.i1 = lt v3 8.i32;
+    br v5 block1 block4;
+block4:
+    return v3;
+}
+
+func public %caller(v0.i32) -> i32 {
+block0:
+    jump block1;
+block1:
+    v1.i32 = phi (v0 block0) (v2 block1);
+    v2.i32 = call %nest v1;
+    v3.i1 = lt v2 16.i32;
+    br v3 block1 block2;
+block2:
+    return v2;
+}
+"#;
+    let run = |text: &str, cap| {
+        let mut module = sonatina_parser::parse_module(text).unwrap().module;
+        let cfg = InlinerConfig {
+            max_inlinee_insts: cap,
+            ..full_only_inliner_test_config()
+        };
+        let stats = Inliner::new(cfg).run(&mut module);
+        assert_module_verified(&module);
+        stats.full_calls_inlined
+    };
+    assert_eq!(run(source, 1), 0);
+    assert_eq!(run(source, 0), 1);
+    assert_eq!(run(source, 32), 1);
+    assert_eq!(
+        run(
+            &source.replace("func private", "func inline(always) private"),
+            1
+        ),
+        1
+    );
+    let helper = source.split_once("func public").unwrap().0;
+    let straight_line = format!(
+        "{helper}func public %caller(v0.i32) -> i32 {{
+block0:
+    v1.i32 = call %nest v0;
+    return v1;
+}}"
+    );
+    assert_eq!(run(&straight_line, 1), 1);
+    // Without the inner backedge the helper still has a loop.
+    assert_eq!(
+        run(
+            &source
+                .replace("br v4 block2 block3;", "jump block3;")
+                .replace(" (v3 block2)", ""),
+            1
+        ),
+        1
+    );
+}
+
+#[test]
 fn single_use_in_an_unroll_hinted_loop_accounts_for_duplication() {
     use sonatina_ir::LoopUnrollHint::{Always, Auto, Never};
 
