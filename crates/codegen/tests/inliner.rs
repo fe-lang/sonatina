@@ -2273,6 +2273,19 @@ block2:
         ),
         1
     );
+    // A plain inline hint still needs the single-use removal credit to
+    // fit the caller's growth budget.
+    let hinted = source.replace("func private", "func inline private");
+    let mut module = sonatina_parser::parse_module(&hinted).unwrap().module;
+    let cfg = InlinerConfig {
+        max_inlinee_insts: 1,
+        max_growth_per_caller: 1,
+        ..full_only_inliner_test_config()
+    };
+    let stats = Inliner::new(cfg).run(&mut module);
+    assert_module_verified(&module);
+    assert_eq!(stats.full_calls_inlined, 1);
+
     let helper = source.split_once("func public").unwrap().0;
     let straight_line = format!(
         "{helper}func public %caller(v0.i32) -> i32 {{

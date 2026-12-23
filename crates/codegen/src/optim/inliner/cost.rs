@@ -245,6 +245,7 @@ pub(super) fn decide_inline(
     // Apply normal limits to large loop nests in that case.
     let removable_single_use = removable_single_use
         && !(request.call_in_loop
+            && !hints.contains(FuncHints::INLINEHINT)
             && summary.has_loop
             && exceeds_cap(summary.insts, config.max_inlinee_insts)
             && matches!(
