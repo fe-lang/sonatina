@@ -6,9 +6,9 @@ input_file: test_files/evm/plank_slot0_unpack_aggregate_return_speed_bug.sntn
 evm.config: stack_reach=16 vcode=false bytecode_hex=false stackify_trace=false evm_trace=false emit_observability=false opt=2
 
 object: Contract
-  section runtime: 175 bytes
-  section init: 185 bytes
-  total: 360 bytes
+  section runtime: 170 bytes
+  section init: 180 bytes
+  total: 350 bytes
 
 functions:
   mem: global_dyn_base=0x0 arena_base=0x0 scratch_peak_words=0 stable_chain_peak_words=0
@@ -18,6 +18,6 @@ functions:
     mem: scratch_words=0 stable_words=0 stable_mode=None entry_abs_words=0 abs_words_end=0
 
 evm:
-  deploy: success reason=Return gas_used=91003 gas_refunded=0 logs=0 output=create len=175 addr=0xbd770416a3345f91e4b34576cb804a576fa48eb1
+  deploy: success reason=Return gas_used=89923 gas_refunded=0 logs=0 output=create len=170 addr=0xbd770416a3345f91e4b34576cb804a576fa48eb1
   case initialize: calldata_len=36 success reason=Return gas_used=43545 gas_refunded=0 logs=0 output=call len=0 tx_gas=21336 runtime_gas=22209
   case slot0: calldata_len=4 success reason=Return gas_used=23434 gas_refunded=0 logs=0 output=call len=224 tx_gas=21064 runtime_gas=2370

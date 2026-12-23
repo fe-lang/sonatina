@@ -163,6 +163,10 @@ pub(crate) fn run_machine_opt_pipeline_with_policy(
         coalesce_machine_copies(function);
     });
     if profile != LateCleanupProfile::Off {
+        let kind = (MachinePassKind::SelectBitFields, StepKind::SelectBitFields);
+        StepRecorder::run_pass(recorder.as_deref_mut(), module, funcs, kind, |function| {
+            super::bit_field::select_bit_fields(function);
+        });
         let kind = (
             MachinePassKind::ScheduleHashStores,
             StepKind::ScheduleHashStores,

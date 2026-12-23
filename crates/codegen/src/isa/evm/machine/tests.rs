@@ -1203,6 +1203,60 @@ fn machine_verify_rejects_use_of_detached_definition() {
 }
 
 #[test]
+fn machine_steps_record_bit_field_selection_when_optimized() {
+    use crate::object::lowering::StepKind;
+    let src = r#"
+target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x400
+func public %entry(v0.i256) -> i256 {
+block0:
+    v1.i256 = shr 236.i256 v0;
+    v2.i256 = and v1 1023.i256;
+    return v2;
+}
+"#;
+    for profile in [
+        LateCleanupProfile::Off,
+        LateCleanupProfile::Speed,
+        LateCleanupProfile::Size,
+    ] {
+        let module = parse_module(src).unwrap().module;
+        let f = module.funcs()[0];
+        let mut recorder = StepRecorder::new(&module, &[f]);
+        run_machine_opt_pipeline(
+            &module,
+            &[f],
+            profile,
+            SwitchLoweringStrategy::Auto,
+            ImmediateMaterializationMode::Balanced,
+            16,
+            Some(&mut recorder),
+        )
+        .unwrap();
+        let steps = recorder.finish(profile);
+        let pass = steps
+            .passes
+            .iter()
+            .find(|p| p.kind == MachinePassKind::SelectBitFields);
+        if profile == LateCleanupProfile::Off {
+            assert!(pass.is_none());
+            continue;
+        }
+        let [step] = &pass.unwrap().steps[..] else {
+            panic!("expected one bit field step")
+        };
+        assert_eq!(step.kind, StepKind::SelectBitFields);
+        let [change] = &step.funcs[..] else {
+            panic!("expected the changed function")
+        };
+        let ir = &change.out.text;
+        assert!(ir.contains("shl 10.i256"), "{ir}");
+        assert!(ir.contains("shr 246.i256"), "{ir}");
+        assert!(!ir.contains(" and "), "{ir}");
+    }
+}
+
+#[test]
 fn machine_steps_record_hash_store_scheduling_when_optimized() {
     use crate::object::lowering::StepKind;
     let src = r#"
