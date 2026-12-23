@@ -1,4 +1,8 @@
-//! Retain frequently pushed literals across consecutive fallthrough switches.
+//! Retain literals in long basic blocks and across fallthrough switches.
+//!
+//! In straight-line code, move the last push of a repeated byte to the
+//! start of a balanced region. Its last consumer takes the retained word.
+//! Unlike caching across switches, this costs no setup or cleanup gas.
 //!
 //! Work after relative-table compression. Each switch has a straight-line
 //! prefix and a ladder of independently reachable, stack-neutral steps.
@@ -71,15 +75,15 @@ pub(super) fn run(
     units: &[SectionCodeUnit<OpCode>],
     direct: Option<&mut DirectTable>,
 ) {
-    if !funcs.iter().any(|(_, f)| candidate(&f.vcode)) {
-        return;
-    }
     let runs = match backend.cost_policy() {
         Some(policy) => policy.target_runs,
         None if backend.late_cleanup_profile == LateCleanupProfile::Size => RunsTarget::Finite(0),
         None => SPEED_PRICE,
     };
-    if runs.is_max_runtime() {
+    // A smaller sequence at the same gas cost also wins at maximum runs.
+    // Only switch caching has a runtime cost.
+    let switches = !runs.is_max_runtime() && funcs.iter().any(|(_, f)| candidate(&f.vcode));
+    if !switches && !funcs.iter().any(|(_, f)| straight_candidate(f)) {
         return;
     }
     // An outlined terminal tail cannot lead back into a switch. Ignore
@@ -91,6 +95,14 @@ pub(super) fn run(
             .any(|op| matches!(op, OpCode::JUMP | OpCode::JUMPI))
     }) || !has_headroom(prepared, funcs)
     {
+        return;
+    }
+    for (_, f) in funcs.iter_mut() {
+        if straight_candidate(f) {
+            retain_straight(&mut f.vcode, &f.block_order);
+        }
+    }
+    if !switches {
         return;
     }
     let module = prepared.module();
@@ -247,6 +259,118 @@ fn candidate(code: &Code) -> bool {
         .filter(|(inst, _)| relative(code, *inst).is_some())
         .nth(1)
         .is_some()
+}
+
+// Avoid scanning short blocks and setting up a 256-entry count table
+// for them. Target long sequences such as unrolled loops.
+const MIN_BLOCK: usize = 128;
+
+fn straight_candidate(f: &LoweredFunction<OpCode>) -> bool {
+    let code = &f.vcode;
+    code.insts.len() >= MIN_BLOCK
+        && f.block_order.iter().any(|&b| code.blocks[b].len(&code.insts_pool) >= MIN_BLOCK)
+        // Leave the displacements of compressed jump tables unchanged.
+        && !code
+            .fixups
+            .values()
+            .any(|(_, f)| matches!(f, VCodeFixup::JumpTable(_)))
+}
+
+// Choose one byte per region. Earlier pushes become DUPs (same gas, one
+// byte shorter). Only move a final push at height zero, so the retained
+// word is on top at its old position and the boundary stacks are unchanged.
+fn retain_straight(code: &mut Code, order: &[BlockId]) {
+    let protected: FxHashSet<_> = code
+        .labels
+        .values()
+        .filter_map(|l| match l {
+            Label::Insn(i) => Some(*i),
+            _ => None,
+        })
+        .collect();
+    for &block in order {
+        if code.blocks[block].len(&code.insts_pool) < MIN_BLOCK {
+            continue;
+        }
+        let mut insns: Vec<_> = code.block_insns(block).collect();
+        // Tag each count by region start so a barrier needs no table reset.
+        let mut counts = [(0usize, 0usize); 256];
+        let mut intervals = Vec::new();
+        let mut start = 0;
+        let mut height = 0u16;
+        let mut best = None;
+        let mut savings = 0;
+        for (pos, &inst) in insns.iter().enumerate() {
+            let op = code.insts[inst];
+            let stack = opcode_stack_summary(op);
+            // Read-only access below the new word needs one deeper DUP.
+            // A write there, a side entry, or a control transfer ends the region.
+            if protected.contains(&inst)
+                || code.fixups.get(inst).is_some()
+                || matches!(
+                    op,
+                    OpCode::JUMPDEST
+                        | OpCode::JUMPI
+                        | OpCode::GAS
+                        // SSTORE checks the remaining gas against the call stipend.
+                        | OpCode::SSTORE
+                        | OpCode::PC
+                        | OpCode::CREATE
+                        | OpCode::CREATE2
+                        | OpCode::CALL
+                        | OpCode::CALLCODE
+                        | OpCode::DELEGATECALL
+                        | OpCode::STATICCALL
+                )
+                || is_non_fallthrough_terminal(op)
+                || (stack.min_before > height && (!is_dup(op) || stack.min_before == 16))
+                || height >= 16
+            {
+                intervals.extend(best.take());
+                savings = 0;
+                height = 0;
+                start = pos + 1;
+                continue;
+            }
+            if matches!(op, OpCode::PUSH1) {
+                let byte = code.inst_imm_bytes.get(inst).unwrap().1[0];
+                let (region, count) = &mut counts[byte as usize];
+                if *region != start {
+                    *region = start;
+                    *count = 0;
+                }
+                if height == 0 && *count > savings {
+                    best = Some((start, pos, byte));
+                    savings = *count;
+                }
+                *count += 1;
+            }
+            height = height.checked_add_signed(stack.delta).unwrap();
+        }
+        intervals.extend(best);
+        if intervals.is_empty() {
+            continue;
+        }
+        for (first, last, byte) in intervals {
+            let mut height = 0u16;
+            for &inst in &insns[first..last] {
+                let op = code.insts[inst];
+                let stack = opcode_stack_summary(op);
+                if matches!(op, OpCode::PUSH1)
+                    && code.inst_imm_bytes.get(inst).unwrap().1[0] == byte
+                {
+                    code.insts[inst] = dup_op(height as u8);
+                    code.inst_imm_bytes.remove(inst);
+                } else if is_dup(op) && stack.min_before > height {
+                    code.insts[inst] = dup_op(stack.min_before as u8);
+                }
+                height = height.checked_add_signed(stack.delta).unwrap();
+            }
+            debug_assert_eq!(height, 0);
+            insns[first..=last].rotate_right(1);
+        }
+        replace_block_insts(code, block, &insns);
+    }
 }
 
 struct Scan<'a> {
@@ -740,10 +864,6 @@ mod tests {
         let mut v = Code::default();
         let mut b = BlockId(0);
         let mut order = vec![b];
-        let push_byte = |v: &mut Code, b, byte| {
-            let i = v.add_inst_to_block(PUSH1, None, b);
-            v.inst_imm_bytes.insert((i, smallvec![byte]));
-        };
         if consume {
             push_byte(&mut v, b, 42); // sentinel below two independent selectors
         }
@@ -865,6 +985,141 @@ mod tests {
         let result = vm.transact().unwrap().result;
         assert!(result.is_success(), "{result:?}");
         (result.output().unwrap().to_vec(), result.gas_used())
+    }
+
+    fn push_byte(v: &mut Code, b: BlockId, byte: u8) {
+        let i = v.add_inst_to_block(OpCode::PUSH1, None, b);
+        v.inst_imm_bytes.insert((i, smallvec![byte]));
+    }
+
+    fn straight_block(barrier: OpCode) -> (Code, Vec<BlockId>) {
+        use OpCode::*;
+        let mut v = Code::default();
+        let b = BlockId(0);
+        push_byte(&mut v, b, 42);
+        for _ in 0..14 {
+            v.add_inst_to_block(PUSH0, None, b);
+        }
+        // Begin a fresh region above fifteen live words.
+        v.add_inst_to_block(JUMPDEST, None, b);
+        for _ in 0..64 {
+            v.add_inst_to_block(DUP15, None, b);
+            push_byte(&mut v, b, 7);
+            for op in [ADD, PUSH0, MSTORE] {
+                v.add_inst_to_block(op, None, b);
+            }
+        }
+        v.add_inst_to_block(barrier, None, b);
+        v.add_inst_to_block(POP, None, b);
+        push_byte(&mut v, b, 7);
+        for op in [PUSH0, MLOAD, ADD, PUSH0, MSTORE] {
+            v.add_inst_to_block(op, None, b);
+        }
+        push_byte(&mut v, b, 32);
+        v.add_inst_to_block(PUSH0, None, b);
+        v.add_inst_to_block(RETURN, None, b);
+        (v, vec![b])
+    }
+
+    #[test]
+    fn last_push_consumes_the_retained_word() {
+        let (v, order) = straight_block(OpCode::DUP15);
+        let before = assemble(v, order);
+        let (mut v, order) = straight_block(OpCode::DUP15);
+        retain_straight(&mut v, &order);
+        let after = assemble(v, order);
+        assert_eq!(before.len() - after.len(), 64);
+        assert!(after.contains(&(OpCode::DUP16 as u8)));
+        assert_eq!(execute_with_gas(&before, 0), execute_with_gas(&after, 0));
+        assert_eq!(execute(&after, 0)[31], 56);
+    }
+
+    #[test]
+    fn straight_line_cache_stops_at_deep_reads_or_side_entries() {
+        for op in [
+            OpCode::DUP16,
+            OpCode::SWAP1,
+            OpCode::JUMPDEST,
+            OpCode::GAS,
+            OpCode::PC,
+        ] {
+            let (mut v, order) = straight_block(op);
+            retain_straight(&mut v, &order);
+            assert!(
+                !v.block_insns(order[0])
+                    .any(|i| matches!(v.insts[i], OpCode::DUP2))
+            );
+        }
+    }
+
+    #[test]
+    fn independent_regions_retain_their_own_last_push() {
+        use OpCode::*;
+        let b = BlockId(0);
+        let make = || {
+            let mut v = Code::default();
+            for (byte, n) in [(7, 40), (7, 1), (9, 30)] {
+                for _ in 0..n {
+                    push_byte(&mut v, b, byte);
+                    v.add_inst_to_block(PUSH0, None, b);
+                    v.add_inst_to_block(MSTORE, None, b);
+                }
+                v.add_inst_to_block(JUMPDEST, None, b);
+            }
+            push_byte(&mut v, b, 32);
+            v.add_inst_to_block(PUSH0, None, b);
+            v.add_inst_to_block(RETURN, None, b);
+            v
+        };
+        let before = assemble(make(), vec![b]);
+        let mut v = make();
+        retain_straight(&mut v, &[b]);
+        let after = assemble(v, vec![b]);
+        assert_eq!(before.len() - after.len(), 39 + 29);
+        assert_eq!(execute_with_gas(&before, 0), execute_with_gas(&after, 0));
+    }
+
+    #[test]
+    fn literal_motion_stops_at_storage_gas_check_labels_fixups_and_depth_limit() {
+        use OpCode::*;
+        let b = BlockId(0);
+        for case in 0..4 {
+            let mut v = Code::default();
+            for _ in 0..MIN_BLOCK {
+                v.add_inst_to_block(JUMPDEST, None, b);
+            }
+            push_byte(&mut v, b, 7);
+            v.add_inst_to_block(POP, None, b);
+            match case {
+                0 => {
+                    for op in [PUSH0, PUSH0, SSTORE] {
+                        v.add_inst_to_block(op, None, b);
+                    }
+                }
+                1 => {
+                    let target = v.add_inst_to_block(PUSH0, None, b);
+                    v.labels.push(Label::Insn(target));
+                    v.add_inst_to_block(POP, None, b);
+                }
+                2 => {
+                    let inst = v.add_inst_to_block(PUSH1, None, b);
+                    let label = v.labels.push(Label::Block(b));
+                    v.fixups.insert((inst, VCodeFixup::Label(label)));
+                    v.add_inst_to_block(POP, None, b);
+                }
+                _ => {
+                    for op in [PUSH0, POP] {
+                        for _ in 0..16 {
+                            v.add_inst_to_block(op, None, b);
+                        }
+                    }
+                }
+            }
+            push_byte(&mut v, b, 7);
+            let before: Vec<_> = v.block_insns(b).collect();
+            retain_straight(&mut v, &[b]);
+            assert!(v.block_insns(b).eq(before), "case {case}");
+        }
     }
 
     #[test]
@@ -1389,11 +1644,71 @@ block0:
         );
     }
 
+    fn compile_for(
+        profile: LateCleanupProfile,
+        source: &str,
+        runs: Option<RunsTarget>,
+        record: bool,
+    ) -> crate::object::SectionArtifact {
+        use crate::isa::evm::{EvmCostPolicy, test_util::osaka_backend};
+        let parsed = sonatina_parser::parse_module(source).unwrap();
+        let mut backend = osaka_backend()
+            .with_late_cleanup_profile(profile)
+            .with_lowering_record(record);
+        if let Some(target) = runs {
+            backend = backend.with_cost_policy(EvmCostPolicy::for_target(target));
+        }
+        let opts = crate::object::CompileOptions {
+            emit_lowering: record,
+            ..Default::default()
+        };
+        let art =
+            crate::object::compile_object(&parsed.module, &backend, "Contract", &opts).unwrap();
+        art.sections
+            .into_iter()
+            .find(|(n, _)| n.0 == "runtime")
+            .unwrap()
+            .1
+    }
+
+    #[test]
+    fn straight_line_literals_from_ir() {
+        use std::fmt::Write;
+
+        let mut src = String::from(
+            r#"target = "evm-ethereum-osaka"
+evm_fixed_memory_limit = 0x100
+func public %entry() {
+block0:
+"#,
+        );
+        for addr in 160..224 {
+            writeln!(src, "    evm_mstore8 {addr}.i256 7.i256;").unwrap();
+        }
+        src.push_str(
+            "    evm_return 160.i256 64.i256;
+}
+object @Contract { section runtime { entry %entry; } }
+",
+        );
+        let original = compile_for(LateCleanupProfile::Off, &src, None, false).bytes;
+        let expected = execute_with_gas(&original, 0);
+        assert_eq!(expected.0, vec![7; 64]);
+        for (profile, runs) in [
+            (LateCleanupProfile::Speed, None),
+            (LateCleanupProfile::Size, None),
+            (LateCleanupProfile::Speed, Some(RunsTarget::MaxRuntime)),
+        ] {
+            let optimized = compile_for(profile, &src, runs, true).bytes;
+            assert_eq!(execute_with_gas(&optimized, 0), expected);
+            assert_eq!(optimized.len() + 63, original.len());
+        }
+    }
+
     // The two low nibbles independently select the starting steps of
     // two hash chains. Each fallthrough arm feeds a phi in the next step.
     #[test]
     fn repeated_switches_from_ir() {
-        use crate::isa::evm::{EvmCostPolicy, LateCleanupProfile, test_util::osaka_backend};
         use std::fmt::Write;
         let mut src = String::from(
             r#"target = "evm-ethereum-osaka"
@@ -1450,26 +1765,6 @@ block0:
             }
         }
         src.push_str("    mstore 224.i256 v0 i256;\n    evm_return 160.i256 96.i256;\n}\nobject @Contract { section runtime { entry %entry; } }\n");
-        let compile_for = |profile, source: &str, runs: Option<RunsTarget>, record: bool| {
-            let parsed = sonatina_parser::parse_module(source).unwrap();
-            let mut backend = osaka_backend()
-                .with_late_cleanup_profile(profile)
-                .with_lowering_record(record);
-            if let Some(target) = runs {
-                backend = backend.with_cost_policy(EvmCostPolicy::for_target(target));
-            }
-            let opts = crate::object::CompileOptions {
-                emit_lowering: record,
-                ..Default::default()
-            };
-            let art =
-                crate::object::compile_object(&parsed.module, &backend, "Contract", &opts).unwrap();
-            art.sections
-                .into_iter()
-                .find(|(n, _)| n.0 == "runtime")
-                .unwrap()
-                .1
-        };
         let compile = |source: &str, runs, record| {
             compile_for(LateCleanupProfile::Speed, source, runs, record)
         };
