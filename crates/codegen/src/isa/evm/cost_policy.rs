@@ -24,12 +24,12 @@ pub const EVM_CODE_DEPOSIT_GAS_PER_BYTE: i128 = 200;
 /// EIP-170 maximum deployed runtime bytecode size in bytes.
 pub const EIP170_RUNTIME_LIMIT: usize = 24_576;
 
-/// Proactive headroom subtracted from `EIP170_RUNTIME_LIMIT` during IR-level
+/// Headroom for finite run counts, subtracted during IR-level
 /// budgeting so layout and stack scheduling land below 24,576 bytes on the
 /// first pass.
 pub const INITIAL_RUNTIME_BUDGET_HEADROOM: usize = 1_024;
 
-/// Default proactive IR byte budget for a runtime section.
+/// Default proactive IR byte budget for a finite run count.
 pub const INITIAL_RUNTIME_BUDGET: usize = EIP170_RUNTIME_LIMIT - INITIAL_RUNTIME_BUDGET_HEADROOM;
 
 /// Divisor applied to `RunsTarget` for functions marked `FuncHints::COLD`.
@@ -226,12 +226,13 @@ impl EvmCostPolicy {
         }
     }
 
-    /// Proactive IR byte budget derived from `max_runtime_bytes`, reserving
-    /// [`INITIAL_RUNTIME_BUDGET_HEADROOM`] bytes for layout and stack routing
-    /// (or `limit / 8` when `limit <= INITIAL_RUNTIME_BUDGET_HEADROOM`, staying
-    /// at least 1 byte whenever `limit > 0`).
+    /// Initial IR budget for runtime growth. Maximum runs allows profitable
+    /// expansions up to the full estimate. The backend checks emitted sizes
+    /// and retries on overflow. Finite runs reserve space for layout and stack
+    /// routing to reduce the chance of needing a second compilation.
     pub const fn proactive_runtime_budget(&self) -> usize {
         match self.max_runtime_bytes {
+            Some(limit) if self.target_runs.is_max_runtime() => limit,
             Some(0) => 0,
             Some(limit) => {
                 let headroom = if limit > INITIAL_RUNTIME_BUDGET_HEADROOM {
@@ -384,6 +385,26 @@ mod tests {
         assert_eq!(
             RunsTarget::Finite(320).for_func_hints(FuncHints::empty()),
             RunsTarget::Finite(320)
+        );
+    }
+
+    #[test]
+    fn maximum_runs_uses_the_full_runtime_budget() {
+        let policy = EvmCostPolicy::max_runtime();
+        assert_eq!(policy.proactive_runtime_budget(), EIP170_RUNTIME_LIMIT);
+        for limit in [0, 500, 18_432] {
+            let capped = policy.with_max_runtime_bytes(Some(limit));
+            assert_eq!(capped.proactive_runtime_budget(), limit);
+        }
+        assert_eq!(
+            policy
+                .with_max_runtime_bytes(None)
+                .proactive_runtime_budget(),
+            usize::MAX
+        );
+        assert_eq!(
+            EvmCostPolicy::for_runs(u64::MAX).proactive_runtime_budget(),
+            INITIAL_RUNTIME_BUDGET
         );
     }
 
