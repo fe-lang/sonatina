@@ -9,9 +9,9 @@ use sonatina_ir::{
         control_flow,
         data::{Alloca, Memzero, Mload, Mstore},
         evm::{
-            EvmCalldataCopy, EvmCalldataLoad, EvmCodeLoad, EvmInvalid, EvmMalloc, EvmMloadBytes,
-            EvmMstore8, EvmReturn, EvmReturnCode, EvmRevert, EvmRevertWord, EvmSelfDestruct,
-            EvmSload, EvmSstore, EvmStop, EvmTload, EvmTstore,
+            EvmCalldataCopy, EvmCalldataLoad, EvmCodeLoad, EvmInvalid, EvmKeccak256, EvmMalloc,
+            EvmMloadBytes, EvmMstore8, EvmReturn, EvmReturnCode, EvmRevert, EvmRevertWord,
+            EvmSelfDestruct, EvmSload, EvmSstore, EvmStop, EvmTload, EvmTstore,
         },
     },
 };
@@ -433,7 +433,7 @@ impl LoadStoreSolver {
                     if !func.layout.is_inst_inserted(inst) {
                         continue;
                     }
-                    transfer_forward(func, inst, analysis, objects, &mut state, false);
+                    transfer_forward(func, inst, analysis, objects, &mut state, None);
                 }
 
                 if !out_valid[block] || state != out_states[block] {
@@ -454,12 +454,13 @@ impl LoadStoreSolver {
             // Earlier blocks may have deleted values present in the dataflow facts.
             // Prune once here, then validate individual forwarding candidates below.
             prune_dead_avail_state(func, analysis, &mut state);
+            let mut local = BlockReads::default();
             let insts: Vec<_> = func.layout.iter_inst(block).collect();
             for inst in insts {
                 if !func.layout.is_inst_inserted(inst) {
                     continue;
                 }
-                if transfer_forward(func, inst, analysis, objects, &mut state, true) {
+                if transfer_forward(func, inst, analysis, objects, &mut state, Some(&mut local)) {
                     changed = true;
                 }
             }
@@ -771,15 +772,104 @@ fn memory_effects(func: &Function, inst: InstId, objects: &RawObjectAccesses) ->
     effects
 }
 
+/// Within a block, the same SSA name always denotes the same value. This
+/// also holds for a memory hash used as a slot, even though the slot can
+/// change across a loop backedge and cannot enter the global value keys.
+#[derive(Default)]
+struct BlockReads {
+    hashes: FxHashMap<(ValueId, ValueId), ValueId>,
+    last_store: Option<(AddressSpaceId, ValueId, ValueId)>,
+}
+
+impl BlockReads {
+    fn visit(
+        &mut self,
+        func: &Function,
+        inst: InstId,
+        effects: &InstEffects,
+        objects: &RawObjectAccesses,
+    ) -> Option<ValueId> {
+        use sonatina_ir::isa::evm::space;
+
+        let dfg = &func.dfg;
+        if dfg.call_info(inst).is_some()
+            || effects
+                .accesses
+                .iter()
+                .any(|a| a.kind == AccessKind::Write && a.space == space::RETURNDATA)
+        {
+            self.hashes.clear();
+            self.last_store = None;
+            return None;
+        }
+        if objects.writes.contains_key(&inst) {
+            self.hashes.clear();
+        }
+        for a in &effects.accesses {
+            if a.kind == AccessKind::Write {
+                if a.space == space::MEMORY {
+                    self.hashes.clear();
+                }
+                if self
+                    .last_store
+                    .is_some_and(|(space, _, _)| space == a.space)
+                {
+                    self.last_store = None;
+                }
+            }
+        }
+
+        if let Some(store) = dfg.downcast::<&EvmSstore>(inst) {
+            self.last_store = Some((space::STORAGE, *store.key(), *store.val()));
+        } else if let Some(store) = dfg.downcast::<&EvmTstore>(inst) {
+            self.last_store = Some((space::TRANSIENT, *store.key(), *store.val()));
+        }
+
+        let &[result] = dfg.inst_results(inst) else {
+            return None;
+        };
+        if dfg.value_ty(result) != Type::I256 {
+            return None;
+        }
+        if let Some(hash) = dfg.downcast::<&EvmKeccak256>(inst) {
+            let known = *self
+                .hashes
+                .entry((*hash.addr(), *hash.len()))
+                .or_insert(result);
+            return (known != result).then_some(known);
+        }
+        let (space, key, value) = self.last_store?;
+        let read = if let Some(load) = dfg.downcast::<&EvmSload>(inst) {
+            (space::STORAGE, *load.key())
+        } else {
+            (space::TRANSIENT, *dfg.downcast::<&EvmTload>(inst)?.key())
+        };
+        (read == (space, key) && dfg.value_ty(value) == Type::I256).then_some(value)
+    }
+}
+
 fn transfer_forward(
     func: &mut Function,
     inst: InstId,
     analysis: &mut MemoryAccessAnalysis,
     objects: &RawObjectAccesses,
     state: &mut AvailState,
-    rewrite: bool,
+    local: Option<&mut BlockReads>,
 ) -> bool {
     let effects = memory_effects(func, inst, objects);
+    let rewrite = local.is_some();
+    if let Some(local) = local
+        && let Some(known) = local.visit(func, inst, &effects, objects)
+    {
+        let result = func
+            .dfg
+            .inst_result(inst)
+            .expect("forwarded read has one result");
+        func.dfg.change_to_alias(result, known);
+        remove_inst(func, inst);
+        analysis.clear();
+        return true;
+    }
 
     if let Some((key, result)) = forwardable_read(func, inst, analysis, &effects) {
         if let Some(&known) = state.exact.get(&key)
@@ -1699,7 +1789,7 @@ block0:
             &mut analysis,
             &RawObjectAccesses::default(),
             &mut state,
-            true,
+            Some(&mut BlockReads::default()),
         ));
         assert!(builder.func.layout.is_inst_inserted(live_inst));
         assert_eq!(state.exact.get(&key), Some(&live_load));
@@ -1805,6 +1895,61 @@ block0:
     fn removes_a_storage_write_before_a_call_that_always_returns() {
         let dumped = write_call_write("block0:\n    return;");
         assert_eq!(dumped.matches("evm_sstore").count(), 1, "{dumped}");
+    }
+
+    #[test]
+    fn memory_hash_reuse_stops_at_writes_and_calls() {
+        for (between, count) in [
+            ("", 1),
+            ("mstore 32.i256 1.i256 i256;", 2),
+            ("evm_mstore8 v0 1.i256;", 2),
+            ("evm_calldata_copy 0.i256 0.i256 v0;", 2),
+            ("v4.i256 = evm_call v0 v0 v0 v0 v0 v0 v0;", 2),
+        ] {
+            let dumped = solve(&format!(
+                r#"func public %f(v0.i256) -> i256 {{
+block0:
+    v1.i256 = evm_keccak256 0.i256 64.i256;
+    {between}
+    v2.i256 = evm_keccak256 0.i256 64.i256;
+    v3.i256 = evm_keccak256 0.i256 64.i256;
+    v5.i256 = evm_keccak256 0.i256 32.i256;
+    v6.i256 = evm_keccak256 32.i256 64.i256;
+    return v3;
+}}"#
+            ));
+            assert_eq!(
+                dumped.matches("evm_keccak256").count(),
+                count + 2,
+                "{dumped}"
+            );
+        }
+    }
+
+    #[test]
+    fn dynamic_slot_forwarding_stops_at_possible_aliases() {
+        for (load, store) in [("evm_sload", "evm_sstore"), ("evm_tload", "evm_tstore")] {
+            for (between, forward) in [
+                ("".to_owned(), true),
+                (format!("{store} v0 2.i256;"), false),
+                ("v4.i256 = evm_call v0 v0 v0 v0 v0 v0 v0;".to_owned(), false),
+                ("jump block1;\nblock1:".to_owned(), false),
+            ] {
+                let dumped = solve(&format!(
+                    r#"func public %f(v0.i256) -> i256 {{
+block0:
+    v1.i256 = evm_keccak256 0.i256 64.i256;
+    {store} v1 511.i256;
+    {between}
+    v2.i8 = {load} v1;
+    v3.i256 = {load} v1;
+    return v3;
+}}"#
+                ));
+                assert!(dumped.contains(&format!(".i8 = {load}")), "{dumped}");
+                assert_eq!(dumped.contains("return 511.i256"), forward, "{dumped}");
+            }
+        }
     }
 
     #[test]
@@ -1922,7 +2067,7 @@ block0:
                 retained += state.loaded.len();
                 let insts: Vec<_> = func.layout.iter_inst(block).collect();
                 for inst in insts {
-                    transfer_forward(func, inst, &mut analysis, &objects, &mut state, false);
+                    transfer_forward(func, inst, &mut analysis, &objects, &mut state, None);
                 }
                 retained += state.loaded.len();
             }
