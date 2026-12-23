@@ -3137,3 +3137,77 @@ block2:
             assert!(!run_hinted_ladders(func));
         });
 }
+
+#[test]
+fn partial_unroll_pairs_only_within_budget_and_preserves_loop_state() {
+    use crate::{
+        isa::evm::{EvmCostPolicy, RunsTarget},
+        optim::evm_cost::estimate_function_bytes,
+    };
+    let src = r#"
+target = "evm-ethereum-osaka"
+
+func public %entry(v0.i64) -> i64 {
+block0:
+    jump block1;
+block1:
+    v1.i64 = phi (0.i64 block0) (v7 block4);
+    v2.i64 = phi (v0 block0) (v6 block4);
+    v3.i1 = eq v1 v0;
+    br v3 block2 block3;
+block2:
+    v4.i64 = sub v2 7.i64;
+    jump block4;
+block3:
+    v5.i64 = add v2 v1;
+    jump block4;
+block4:
+    v6.i64 = phi (v4 block2) (v5 block3);
+    v7.i64 = add v1 1.i64;
+    v8.i1 = lt v7 30.i64;
+    br v8 block1 block5;
+block5:
+    return v6;
+}
+
+object @Contract {
+  section runtime {
+    entry %entry;
+  }
+}
+"#;
+    let original = parse(src);
+    let entry = find_func(&original, "entry");
+    let base = original.func_store.view(entry, |func| {
+        estimate_function_bytes(func, RunsTarget::MaxRuntime)
+    });
+    let run = |module: &Module, bytes| {
+        run_loop_unroll_for_policy(
+            module,
+            EvmCostPolicy::max_runtime(),
+            &RuntimeSizeBudget::uniform(bytes),
+        )
+    };
+    let paired = parse(src);
+    assert!(!run(&paired, base).changed);
+    // Space for two copies plus the growth margin, far short of thirty.
+    let budget = base * 3;
+    assert_eq!(run(&paired, budget).unrolled_loops, 1);
+    verify_module_or_panic(&paired, &VerifierConfig::for_level(VerificationLevel::Full));
+    let paired_entry = find_func(&paired, "entry");
+    assert_eq!(count_loops(&paired, paired_entry), 1);
+    let mut before = Machine::new(original);
+    let mut after = Machine::new(paired);
+    for input in [0, 1, 2, 15, 28, 29, 30] {
+        before.clear_state();
+        after.clear_state();
+        let args = vec![EvalValue::Imm(Immediate::I64(input))];
+        assert_eq!(
+            before.run(entry, args.clone()),
+            after.run(paired_entry, args)
+        );
+    }
+
+    let odd = parse(&src.replace("30.i64", "31.i64"));
+    assert!(!run(&odd, budget).changed);
+}

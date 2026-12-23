@@ -3,7 +3,9 @@
 //! Uses `plan_general` / `unroll_general` together with `optim::evm_cost` and
 //! interprocedural `FuncFreqMap` to unroll constant-trip natural loops whenever
 //! profitable under [`EvmCostPolicy`] while respecting per-section runtime byte
-//! budgets.
+//! budgets. When full unrolling is too expensive, try pairing iterations
+//! of an even-trip loop with a single conditional backedge. Reconsider the
+//! resulting loop under the same policy after local simplification.
 
 use std::cmp::Ordering;
 
@@ -124,7 +126,25 @@ enum RunsPlan {
     Bounded(BoundedPlan),
 }
 
+// Charge for a second body without its latch branch and header label.
+// Only credit the branches that disappear, not speculative stack savings.
+fn pair_cost(full: UnrollCostEstimate) -> UnrollCostEstimate {
+    let extra = full.rolled_bytes.saturating_sub(BR_BYTES + JUMPDEST_BYTES);
+    let saved = (full.trips / 2) as i64 * BR_GAS as i64;
+    let total = i128::from(saved) * i128::from(full.freq_x1024);
+    UnrollCostEstimate {
+        unrolled_bytes: full.rolled_bytes + extra,
+        raw_bytes_added: extra as i64,
+        bytes_added: apply_growth_margin(extra as i64),
+        gas_saved_per_entry: saved,
+        gas_saved_total_x1024: total,
+        gas_saved_total: (total / i128::from(FREQ_SCALE)).min(i128::from(i64::MAX)) as i64,
+        ..full
+    }
+}
+
 struct RunsCandidate {
+    pair_latch: Option<BlockId>,
     header: BlockId,
     plan: RunsPlan,
     estimate: UnrollCostEstimate,
@@ -1043,6 +1063,11 @@ fn collect_runs_candidates(
                 );
                 candidates.push(RunsCandidate {
                     header,
+                    pair_latch: if hinted_always {
+                        None
+                    } else {
+                        plan.pair_latch(func)
+                    },
                     plan: RunsPlan::General(plan),
                     estimate,
                     hinted_always,
@@ -1076,6 +1101,7 @@ fn collect_runs_candidates(
                     );
                     candidates.push(RunsCandidate {
                         header,
+                        pair_latch: None,
                         plan: RunsPlan::Bounded(bounded_plan),
                         estimate,
                         hinted_always,
@@ -1243,6 +1269,7 @@ pub fn run_loop_unroll_for_policy(
     let mut func_dispatch_floor: FxHashMap<FuncRef, usize> = FxHashMap::default();
 
     for _step in 0..MAX_RUNS_UNROLL_STEPS {
+        let mut best_latch = None;
         let mut best: Option<(FuncRef, usize, UnrollCostEstimate, i64, usize)> = None;
 
         for &func_ref in &runtime_funcs {
@@ -1269,30 +1296,45 @@ pub fn run_loop_unroll_for_policy(
                 .max(1);
 
             for (cand_idx, cand) in cands.iter().enumerate() {
-                let est = cand.estimate;
-                let total_bytes_added =
-                    est.bytes_added.saturating_mul(total_deployed_copies as i64);
-                let always_allowed = cand.hinted_always && !policy.is_min_size();
-                if !always_allowed
-                    && !payoff_target.pays_scaled(
-                        est.gas_saved_total_x1024,
-                        total_bytes_added,
-                        i128::from(FREQ_SCALE),
-                    )
-                {
-                    continue;
-                }
-                if est.bytes_added > 0 {
-                    let added = est.bytes_added as usize;
-                    let fits = sec_indices.iter().all(|&(sec_idx, count)| {
-                        let sec_budget = runtime_size_budget.budget_for(&sections[sec_idx].name);
-                        section_est_bytes[sec_idx].saturating_add(added.saturating_mul(count))
-                            <= sec_budget
-                    });
-                    if !fits {
-                        continue;
+                let eligible = |est: UnrollCostEstimate| {
+                    let total_bytes_added =
+                        est.bytes_added.saturating_mul(total_deployed_copies as i64);
+                    let always_allowed = cand.hinted_always && !policy.is_min_size();
+                    if !always_allowed
+                        && !payoff_target.pays_scaled(
+                            est.gas_saved_total_x1024,
+                            total_bytes_added,
+                            i128::from(FREQ_SCALE),
+                        )
+                    {
+                        return None;
                     }
-                }
+                    if est.bytes_added > 0 {
+                        let added = est.bytes_added as usize;
+                        let fits = sec_indices.iter().all(|&(sec_idx, count)| {
+                            let sec_budget =
+                                runtime_size_budget.budget_for(&sections[sec_idx].name);
+                            section_est_bytes[sec_idx].saturating_add(added.saturating_mul(count))
+                                <= sec_budget
+                        });
+                        if !fits {
+                            return None;
+                        }
+                    }
+                    Some((est, total_bytes_added))
+                };
+                // Preserve full unrolling whenever it already pays and fits.
+                // Replanning after a pair can choose another doubling.
+                let (est, total_bytes_added, latch) =
+                    if let Some((est, bytes)) = eligible(cand.estimate) {
+                        (est, bytes, None)
+                    } else if let Some(latch) = cand.pair_latch
+                        && let Some((est, bytes)) = eligible(pair_cost(cand.estimate))
+                    {
+                        (est, bytes, Some(latch))
+                    } else {
+                        continue;
+                    };
                 let replace = match best {
                     None => true,
                     Some((best_func, best_cand_idx, best_est, best_total_bytes_added, _)) => {
@@ -1310,6 +1352,7 @@ pub fn run_loop_unroll_for_policy(
                     }
                 };
                 if replace {
+                    best_latch = latch;
                     best = Some((
                         func_ref,
                         cand_idx,
@@ -1338,9 +1381,12 @@ pub fn run_loop_unroll_for_policy(
         *floor_entry = floor_entry.saturating_add(chosen.dispatch_floor_deficit);
         let floor_bytes = *floor_entry;
         let new_bytes = module.func_store.modify(func_ref, |func| {
-            match &chosen.plan {
-                RunsPlan::General(plan) => unroll_general(func, plan),
-                RunsPlan::Bounded(plan) => unroll_bounded(func, plan),
+            match chosen.plan {
+                RunsPlan::General(plan) => match best_latch {
+                    Some(latch) => plan.unroll_pairs(func, latch),
+                    None => unroll_general(func, &plan),
+                },
+                RunsPlan::Bounded(plan) => unroll_bounded(func, &plan),
             }
             post_unroll_local_cleanup(func);
             estimate_function_bytes(func, eff_target).saturating_add(floor_bytes)
@@ -1362,6 +1408,7 @@ pub fn run_loop_unroll_for_policy(
             func = %func_name,
             block = chosen.header.0,
             trips = est.trips,
+            paired = best_latch.is_some(),
             freq_x1024 = est.freq_x1024,
             raw_bytes_added = est.raw_bytes_added,
             bytes_added = est.bytes_added,
