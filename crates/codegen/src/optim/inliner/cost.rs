@@ -164,6 +164,7 @@ pub(super) struct SummaryCache {
     bodies: FxHashMap<SummaryKey, InlineeSummary>,
     bound: FxHashMap<SummaryKey, FxHashMap<KnownArgs, InlineeSummary>>,
     loop_control_args: FxHashMap<SummaryKey, u128>,
+    nested_loops: FxHashMap<SummaryKey, bool>,
 }
 
 impl SummaryCache {
@@ -172,6 +173,7 @@ impl SummaryCache {
         self.bodies.remove(&key);
         self.bound.remove(&key);
         self.loop_control_args.remove(&key);
+        self.nested_loops.remove(&key);
     }
 }
 
@@ -238,6 +240,19 @@ pub(super) fn decide_inline(
         && summary.blocks > 1
         && (request.call_continuation_may_commit
             || (!request.call_returns_to_caller && request.call_callee_may_commit));
+    // Removing a private definition offsets code growth, but the caller's loop
+    // state still has to survive two more levels of loops on the EVM stack.
+    // Apply normal limits to large loop nests in that case.
+    let removable_single_use = removable_single_use
+        && !(request.call_in_loop
+            && !hints.contains(FuncHints::INLINEHINT)
+            && summary.has_loop
+            && exceeds_cap(summary.insts, config.max_inlinee_insts)
+            && matches!(
+                module.ctx.triple.operating_system,
+                sonatina_triple::OperatingSystem::Evm(_)
+            )
+            && has_nested_loops(module, summary_cache, callee, request.callee_ref));
     // DFE removes the now-unreferenced private definition. Do not count moving
     // that body into its only caller as duplication, or refund earlier growth.
     let removed_insts = if removable_single_use {
@@ -680,6 +695,38 @@ fn known_args_affect_loop_control(
             )
         });
     (mask & known_arg_mask) != 0
+}
+
+fn has_nested_loops(
+    module: &Module,
+    cache: &mut SummaryCache,
+    callee: Option<&Function>,
+    callee_ref: FuncRef,
+) -> bool {
+    let key = match callee {
+        Some(_) => SummaryKey::Snapshot(callee_ref),
+        None => SummaryKey::Live(callee_ref),
+    };
+    *cache.nested_loops.entry(key).or_insert_with(|| {
+        let compute = |func: &Function| {
+            let mut cfg = ControlFlowGraph::default();
+            cfg.compute(func);
+            let mut dom = DomTree::default();
+            dom.compute(&cfg);
+            let mut loops = LoopTree::default();
+            loops.compute(&cfg, &dom);
+            loops.loops().any(|lp| loops.parent_loop(lp).is_some())
+        };
+        callee.map_or_else(
+            || {
+                module
+                    .func_store
+                    .try_view(callee_ref, compute)
+                    .unwrap_or(false)
+            },
+            compute,
+        )
+    })
 }
 
 fn get_inlinee_summary(
