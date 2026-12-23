@@ -327,10 +327,13 @@ pub struct RangeFacts {
     /// The facts at the entry of each other block. A value not listed may be
     /// anything.
     pub entry: Vec<(BlockId, Vec<ValueRange>)>,
-    /// The `sub` and `usubo` instructions that cannot wrap, as a dominating
-    /// unsigned comparison of their operands, a subtrahend that is a
-    /// remainder of the minuend or an `and` with it, or a minuend in
-    /// `induction_starts` that starts at the subtrahend proves.
+    /// The `sub` and `usubo` instructions proven not to wrap. Dominating
+    /// unsigned comparisons can order the operands directly, or prove
+    /// `total >= base + k` via `total >= c` and `total - k >= base` for
+    /// constants `c >= k`. Up to two constant additions can form `base + k`.
+    /// A false OR or true AND establishes both operands' outcomes.
+    /// The subtrahend can also be a remainder of the minuend or an `and`
+    /// with it, or the minuend can start at it in `induction_starts`.
     pub guarded_subs: Vec<InstId>,
     /// `(iv, start)`: the phi `iv`, in a reachable block, is at least `start`,
     /// an argument or an instruction result, unsigned, wherever both are

@@ -1,10 +1,16 @@
-use sonatina_ir::{BlockId, ControlFlowGraph, Function, InstId, inst::control_flow::BranchKind};
+use sonatina_ir::{
+    BlockId, ControlFlowGraph, Function, InstId, Type, ValueId,
+    inst::{
+        BinaryInstKind, InstClassKind,
+        control_flow::{Br, BranchKind},
+    },
+};
 
 use crate::{
     cfg_edit::CfgEditor,
     domtree::DomTree,
     loop_analysis::LoopTree,
-    range_analysis::{RangeAnalysis, RangeEnv},
+    range_analysis::{RangeAnalysis, RangeEnv, fact_for_value},
 };
 
 #[derive(Default)]
@@ -36,6 +42,7 @@ impl RangeBranchSimplify {
         }
 
         self.plans.clear();
+        let mut conditions = Vec::new();
 
         let mut analysis = RangeAnalysis::default();
         analysis.compute(func, cfg, dom, lpt);
@@ -55,17 +62,75 @@ impl RangeBranchSimplify {
 
                 if let Some(plan) = plan_branch(func, &analysis, block, &env, inst) {
                     self.plans.push(plan);
+                } else if let Some(br) = func.dfg.downcast::<&Br>(inst)
+                    && let Some(cond) = simplify_condition(func, &analysis, &env, *br.cond())
+                {
+                    conditions.push((inst, cond, *br.nz_dest(), *br.z_dest()));
                 }
 
                 analysis.transfer_inst(func, &mut env, inst);
             }
         }
 
-        if self.plans.is_empty() {
-            return false;
+        let changed = !conditions.is_empty();
+        for (term, cond, nz, z) in conditions {
+            func.dfg.replace_inst(
+                term,
+                Box::new(Br::new_unchecked(func.inst_set(), cond, nz, z)),
+            );
         }
+        (!self.plans.is_empty() && apply_plans(func, &self.plans)) || changed
+    }
+}
 
-        apply_plans(func, &self.plans)
+// Only rewrite the branch. Its range facts may not hold at other uses.
+fn simplify_condition(
+    func: &Function,
+    analysis: &RangeAnalysis,
+    env: &RangeEnv,
+    cond: ValueId,
+) -> Option<ValueId> {
+    // Boolean identities such as true & x = x require a one-bit value.
+    if func.dfg.value_ty(cond) != Type::I1 {
+        return None;
+    }
+    let inst = func.dfg.inst(func.dfg.value_inst(cond)?);
+    let identity = match inst.kind() {
+        InstClassKind::Binary(BinaryInstKind::Or) => false,
+        InstClassKind::Binary(BinaryInstKind::And) => true,
+        _ => return None,
+    };
+    let values = inst.collect_values();
+    let [a, b] = values.as_slice() else {
+        return None;
+    };
+    for (known, other) in [(*a, *b), (*b, *a)] {
+        if analysis.condition_truth(func, env, known) == Some(identity) {
+            return Some(other);
+        }
+    }
+    if matches!(inst.kind(), InstClassKind::Binary(BinaryInstKind::And)) {
+        return None;
+    }
+
+    // For (x > a) | (x > b), only the smaller unsigned upper bound matters.
+    let bound = |c| match super::branch_canonicalize::compare_value(func, c)? {
+        (_, BinaryInstKind::Gt, x, y) | (_, BinaryInstKind::Lt, y, x) => Some((x, y)),
+        _ => None,
+    };
+    let (x, u) = bound(*a)?;
+    let (y, v) = bound(*b)?;
+    if x != y {
+        return None;
+    }
+    let u = fact_for_value(func, env, u).unsigned;
+    let v = fact_for_value(func, env, v).unsigned;
+    if u.hi <= v.lo {
+        Some(*a)
+    } else if v.hi <= u.lo {
+        Some(*b)
+    } else {
+        None
     }
 }
 
