@@ -431,8 +431,13 @@ pub struct BlockLowering {
     pub sources: Vec<BlockId>,
     /// Where its code starts, if it is laid out.
     pub offset: Option<u32>,
+    /// Bytes emitted for this block, including immediate and label bytes.
+    /// None for an omitted block, Some(0) for an empty laid-out block.
+    pub byte_len: Option<u32>,
     /// The block whose code it is emitted as: a jump-only block is.
     pub alias: Option<BlockId>,
+    /// True if the stack planner visited this block, even for an empty stack.
+    pub entry_stack_recorded: bool,
     /// The stack the block starts with, top first. Below it the stack is
     /// the caller's or unused. Empty unless the block is planned.
     pub entry_stack: Vec<StackSlot>,

@@ -97,6 +97,13 @@ fn check_record(lowering: &SectionLowering, bytes: &[u8]) {
     let starts = instruction_starts(bytes, lowering.code_size as usize);
     for func in &lowering.funcs {
         for block in &func.blocks {
+            assert_eq!(block.byte_len.is_some(), block.offset.is_some());
+            assert!(block.entry_stack_recorded || block.entry_stack.is_empty());
+            if let (Some(offset), Some(len)) = (block.offset, block.byte_len) {
+                let end = offset.checked_add(len).unwrap();
+                assert!(end <= lowering.code_size);
+                assert!(end == lowering.code_size || starts.contains(&end));
+            }
             if let Some(offset) = block.offset {
                 assert!(
                     starts.contains(&offset),
@@ -165,6 +172,7 @@ fn check_record(lowering: &SectionLowering, bytes: &[u8]) {
         let Some(entry) = func.blocks.first() else {
             continue;
         };
+        assert!(entry.entry_stack_recorded);
         let returns = entry.entry_stack.last() == Some(&StackSlot::FuncReturn);
         assert!(
             entry.entry_stack[..entry.entry_stack.len() - usize::from(returns)]
@@ -275,6 +283,15 @@ fn check_spill_accesses(lowering: &SectionLowering, bytes: &[u8], starts: &BTree
                 continue;
             };
             let end = *block_starts.range(start + 1..).next().unwrap();
+            if block.byte_len != Some(0) {
+                assert_eq!(
+                    block.byte_len,
+                    Some(end - start),
+                    "{} block {:?}",
+                    func.name,
+                    block.block
+                );
+            }
             let mut found: BTreeMap<(u32, bool), usize> = BTreeMap::new();
             for pc in starts.range(start..end) {
                 let (pc, op) = (*pc as usize, bytes[*pc as usize]);
