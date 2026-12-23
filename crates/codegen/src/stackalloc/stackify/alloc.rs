@@ -50,7 +50,7 @@ pub struct StackifyAlloc {
     /// The stack each planned block starts with, top first, when the builder
     /// records it: values are canonical aliases, so equal immediates share one.
     /// Below the last item the stack is the caller's, or unused.
-    pub(crate) entry_stacks: SecondaryMap<BlockId, Vec<StackItem>>,
+    pub(crate) entry_stacks: SecondaryMap<BlockId, Option<Vec<StackItem>>>,
 }
 
 impl StackifyAlloc {

@@ -81,12 +81,17 @@ pub(crate) fn record_section_lowering(
                             let mut block_sources =
                                 sources.get(&block).cloned().unwrap_or_default();
                             block_sources.sort_unstable();
+                            let range = func_layout.and_then(|layout| layout.block_range(block));
+                            let entry = plan.alloc.entry_stacks[block].as_deref();
                             BlockLowering {
                                 block,
                                 sources: block_sources,
-                                offset: func_layout.and_then(|layout| layout.block_offset(block)),
+                                offset: range.as_ref().map(|r| r.start),
+                                byte_len: range.map(|r| r.end - r.start),
                                 alias: plan.block_aliases.get(&block).copied(),
-                                entry_stack: plan.alloc.entry_stacks[block]
+                                entry_stack_recorded: entry.is_some(),
+                                entry_stack: entry
+                                    .unwrap_or_default()
                                     .iter()
                                     .map(|item| match item {
                                         StackItem::Value(value) => function

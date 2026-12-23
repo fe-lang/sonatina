@@ -44,7 +44,7 @@ pub(crate) mod steps;
 pub mod switch_formation;
 
 pub use crate::isa::evm::{EIP170_RUNTIME_LIMIT, INITIAL_RUNTIME_BUDGET};
-pub use pipeline::{Pass, Pipeline, Step};
+pub use pipeline::{Pass, PassObserver, Pipeline, Step};
 use sonatina_ir::{
     Function, InstId,
     inst::{data::AggMake, evm::EvmRevertWord},
