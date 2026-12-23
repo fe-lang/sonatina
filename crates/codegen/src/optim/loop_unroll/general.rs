@@ -1041,10 +1041,81 @@ pub(super) fn folded_branch_dest(
     }
 }
 
+impl GeneralPlan {
+    /// Only remove alternating latch tests when simulation proves that all
+    /// odd iterations continue and the sole exit is the final even test.
+    pub(super) fn pair_latch(&self, func: &Function) -> Option<BlockId> {
+        let n = self.iterations.len();
+        if n < 4 || !n.is_multiple_of(2) {
+            return None;
+        }
+        let body_size: usize = self
+            .loop_blocks
+            .iter()
+            .map(|&b| block_emitted_inst_size(func, b))
+            .sum();
+        if body_size * 2 > MAX_GENERAL_UNROLLED_INSTS
+            || func_emitted_inst_size(func) + body_size > MAX_GENERAL_FUNC_INSTS
+        {
+            return None;
+        }
+        let [latch] = *self.iterations[0].exec_back_preds.as_slice() else {
+            return None;
+        };
+        let [exit] = *self.exit_blocks.as_slice() else {
+            return None;
+        };
+        for &block in &self.loop_blocks {
+            let term = func.layout.last_inst_of(block)?;
+            let branch = func.dfg.branch_info(term)?;
+            if block == latch {
+                let BranchKind::Br(br) = branch.branch_kind() else {
+                    return None;
+                };
+                if ![(*br.nz_dest(), *br.z_dest()), (*br.z_dest(), *br.nz_dest())]
+                    .contains(&(self.header, exit))
+                {
+                    return None;
+                }
+            } else if branch
+                .dests()
+                .iter()
+                .any(|&dest| dest == self.header || dest == exit)
+            {
+                return None;
+            }
+        }
+        let term = func.layout.last_inst_of(latch)?;
+        for (i, sim) in self.iterations.iter().enumerate() {
+            let expected = if i + 1 == n { exit } else { self.header };
+            if sim.exec_blocks != self.loop_set
+                || folded_branch_dest(func, term, &sim.const_vals) != Some(Some(expected))
+            {
+                return None;
+            }
+        }
+        Some(latch)
+    }
+
+    pub(super) fn unroll_pairs(mut self, func: &mut Function, latch: BlockId) {
+        // Each copy runs at many induction values. Keep the original body
+        // and fold only the first latch, never per-iteration constants.
+        self.iterations.truncate(2);
+        for sim in &mut self.iterations {
+            sim.const_vals.clear();
+        }
+        clone_iterations(func, &self, Some(latch));
+    }
+}
+
 /// Applies `plan` to `func`, cloning each simulated iteration, folding known
 /// constants and branches, repairing exit phis and external SSA uses, and
 /// removing the original loop blocks.
 pub fn unroll_general(func: &mut Function, plan: &GeneralPlan) {
+    clone_iterations(func, plan, None);
+}
+
+fn clone_iterations(func: &mut Function, plan: &GeneralPlan, pair_latch: Option<BlockId>) {
     let header = plan.header;
     let num_iters = plan.iterations.len();
     assert!(num_iters > 0);
@@ -1077,7 +1148,7 @@ pub fn unroll_general(func: &mut Function, plan: &GeneralPlan) {
 
         // 2a. Header phis: direct alias when single predecessor, phi when multiple.
         if iter_idx == 0 {
-            if plan.entry_preds.len() == 1 {
+            if pair_latch.is_none() && plan.entry_preds.len() == 1 {
                 let pred = plan.entry_preds[0];
                 for phi in &plan.header_phis {
                     vmap.insert(phi.result, phi.incoming[&pred]);
@@ -1162,7 +1233,10 @@ pub fn unroll_general(func: &mut Function, plan: &GeneralPlan) {
         }
 
         // Helper to map an original branch destination for iteration `iter_idx`.
-        let next_header = block_maps.get(iter_idx + 1).map(|next| next[&header]);
+        let next_header = block_maps
+            .get(iter_idx + 1)
+            .map(|next| next[&header])
+            .or_else(|| pair_latch.map(|_| block_maps[0][&header]));
 
         // 2c. Clone instructions and terminators in loop RPO order.
         for &orig in &plan.loop_blocks {
@@ -1214,7 +1288,12 @@ pub fn unroll_general(func: &mut Function, plan: &GeneralPlan) {
                 }
             };
 
-            if let Some(folded_dest) = folded_branch_dest(func, orig_term, &sim.const_vals) {
+            let folded = match pair_latch {
+                Some(latch) if orig == latch && iter_idx == 0 => Some(Some(header)),
+                Some(_) => None,
+                None => folded_branch_dest(func, orig_term, &sim.const_vals),
+            };
+            if let Some(folded_dest) = folded {
                 match folded_dest {
                     Some(orig_dest) => {
                         let target = map_dest(orig_dest);
@@ -1292,6 +1371,19 @@ pub fn unroll_general(func: &mut Function, plan: &GeneralPlan) {
         }
 
         value_maps.push(vmap);
+    }
+
+    if let Some(latch) = pair_latch {
+        // Close the loop only after all second-copy definitions exist.
+        for phi in &plan.header_phis {
+            let inst = func
+                .dfg
+                .value_inst(value_maps[0][&phi.result])
+                .expect("header phi");
+            let arg = phi.incoming[&latch];
+            let value = value_maps[1].get(&arg).copied().unwrap_or(arg);
+            func.dfg.append_phi_arg(inst, value, block_maps[1][&latch]);
+        }
     }
 
     // 3. Rewire all entry predecessors from `header` to `copy_0[header]`.
