@@ -1343,7 +1343,9 @@ object @Contract {
         }
         let mut huge_ops = String::new();
         let mut hprev = "v21".to_string();
-        for idx in 0..22 {
+        // Leave enough margin to exceed EIP-170 even when the unrolled
+        // body shares one length literal across repeated hashes.
+        for idx in 0..28 {
             let off = (idx % 2) * 32;
             let next = format!("v{}", 300 + idx);
             huge_ops.push_str(&format!(
