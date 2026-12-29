@@ -54,13 +54,18 @@ use `node tools/actor-vk-probe/webgpu.mjs SCRATCH DIRECTORY...`.
 
 ## CUDA
 
-On Linux, use a C++17 compiler, LLVM `llc` with the NVPTX target, and an NVIDIA
-driver with `libcuda.so.1`. Choose an LLVM `-mcpu` target supported by your GPU
-and driver. This example uses `sm_75`.
+On Linux, use a C++17 compiler and an NVIDIA driver with `libcuda.so.1`.
+The generated IR uses opaque pointers. Use an LLVM `llc` with opaque pointers
+enabled by default and the NVPTX target. The replay passed with LLVM 20.1.8,
+21.1.8 and 22.1.8.
+
+Set `LLC` to select a particular executable, for example `LLC=llc-20`.
+Otherwise the command uses `llc` on the path. Choose an LLVM `-mcpu` target
+supported by your GPU and driver. This example uses `sm_75`.
 
 ```sh
 for ir in "$fixture"/*.ll; do
-  llc -march=nvptx64 -mcpu=sm_75 "$ir" -o "${ir%.ll}.ptx" || exit
+  "${LLC:-llc}" -march=nvptx64 -mcpu=sm_75 "$ir" -o "${ir%.ll}.ptx" || exit
 done
 c++ -std=c++17 -O2 tools/actor-vk-probe/cuda.cpp -ldl -o "$work/cuda-probe"
 "$work/cuda-probe" "$fixture"
