@@ -81,6 +81,13 @@ x86_64 and AArch64 using Cranelift. Its `jit` feature adds in-process
 execution. See the [native support and ABI guide](crates/cranelift/README.md)
 for platform coverage, calling conventions and integration boundaries.
 
+## Shader Backend
+
+The optional `shader-backend` feature in `sonatina-codegen` uses Naga to emit
+WGSL for WebGPU and SPIR-V for Vulkan. For supported CUDA kernels, it emits
+LLVM IR that LLVM's NVPTX backend lowers to PTX. See the
+[ordered scan replay](tools/actor-vk-probe/README.md) for a runnable example.
+
 ## CLI
 
 ```sh
