@@ -540,7 +540,7 @@ mod tests {
             .unwrap_or_else(|| panic!("missing func %{name}"))
     }
 
-    pub(super) fn validate_wgsl_roundtrip(wgsl: &str) {
+    pub(super) fn validate_wgsl_roundtrip(wgsl: &str) -> Module {
         let module = naga::front::wgsl::parse_str(wgsl)
             .unwrap_or_else(|e| panic!("WGSL reparse failed:\n{wgsl}\nerror: {e:?}"));
         let mut validator =
@@ -548,6 +548,7 @@ mod tests {
         validator
             .validate(&module)
             .unwrap_or_else(|e| panic!("WGSL validation failed:\n{wgsl}\nerror: {e}"));
+        module
     }
 
     pub(super) fn assert_spirv_header(words: &[u32]) {
@@ -563,6 +564,137 @@ mod tests {
             err.contains(needle),
             "expected error containing `{needle}`, got `{err}`"
         );
+    }
+
+    fn constant_arithmetic(instructions: &str, faulting: bool) -> CheckedShaderProgram {
+        let tail = if faulting {
+            "call %fault 27.i32;\n        unreachable;"
+        } else {
+            "return;"
+        };
+        let text = format!(
+            r#"
+target = "shader-unknown-unknown"
+declare external %gx() -> i32;
+declare external %store(i32, i32);
+declare external %fault(i32);
+func public %entry() {{
+    block0:
+        {instructions}
+        call %store 0.i32 v1;
+        {tail}
+}}
+"#
+        );
+        let parsed = parse_module(&text).unwrap();
+        let m = &parsed.module;
+        let fault = if faulting {
+            FaultContract::StatusBuffer {
+                group: 0,
+                binding: 1,
+                mode: FaultStatusMode::SingleAtomicWord,
+                raise_callee: lookup(m, "fault"),
+                unreachable_code: None,
+                div_by_zero_code: NonZeroU32::new(18),
+                invalid_variant_code: None,
+            }
+        } else {
+            FaultContract::None
+        };
+        let desc = ShaderStageDesc {
+            entry: lookup(m, "entry"),
+            kind: StageKind::Compute {
+                workgroup_size: [1, 1, 1],
+            },
+            bindings: vec![StageBinding::new(0, IrType::I32, LogicalAccess::WriteOnly)],
+            invocation: InvocationAccess::AllowGlobalX {
+                callee: lookup(m, "gx"),
+            },
+            buffer_ops: BTreeMap::from([(lookup(m, "store"), BufferOp::Store { slot: 0 })]),
+            fault,
+            profile: TargetProfile::default(),
+        };
+        compile_compute_stage(m, &desc).expect("constant arithmetic should compile")
+    }
+
+    #[test]
+    fn constant_arithmetic_wrapping_left_shift() {
+        for (name, code) in [
+            ("shift-literals", "v1.i32 = shl 1.i32 -1.i32;"),
+            (
+                "shift-computed-value",
+                "v0.i32 = add -2.i32 1.i32;\n        v1.i32 = shl 1.i32 v0;",
+            ),
+            (
+                "shift-computed-count",
+                "v0.i32 = add 0.i32 1.i32;\n        v1.i32 = shl v0 -1.i32;",
+            ),
+            (
+                "shift-checked-sum",
+                "(v0.i32, v2.i1) = uaddo -1.i32 2.i32;\n        v1.i32 = shl v0 -1.i32;",
+            ),
+        ] {
+            let shader = constant_arithmetic(code, false);
+            let wgsl = shader.wgsl().unwrap().wgsl;
+            validate_wgsl_roundtrip(&wgsl);
+            assert!(wgsl.contains(" << "), "{wgsl}");
+            assert_spirv_header(&shader.spirv().unwrap().words);
+            println!("BEGIN WGSL {name}\n{wgsl}END WGSL {name}");
+        }
+    }
+
+    #[test]
+    fn constant_arithmetic_zero_divisor_keeps_the_fault_path_valid() {
+        use naga::{BinaryOperator, Expression, Literal};
+
+        for (name, code) in [
+            ("divide-literal-zero", "v1.i32 = udiv 1.i32 0.i32;"),
+            ("remainder-literal-zero", "v1.i32 = umod 1.i32 0.i32;"),
+            (
+                "divide-computed-numerator",
+                "v0.i32 = add 3.i32 4.i32;\n        v1.i32 = udiv v0 0.i32;",
+            ),
+            (
+                "remainder-runtime-numerator",
+                "v0.i32 = call %gx;\n        v1.i32 = umod v0 0.i32;",
+            ),
+            (
+                "divide-checked-zero",
+                "(v0.i32, v2.i1) = umulo -1.i32 0.i32;\n        v1.i32 = udiv 1.i32 v0;",
+            ),
+            (
+                "remainder-computed-zero",
+                "v0.i32 = sub 2.i32 2.i32;\n        v1.i32 = umod 1.i32 v0;",
+            ),
+        ] {
+            let shader = constant_arithmetic(code, true);
+            let wgsl = shader.wgsl().unwrap().wgsl;
+            let module = validate_wgsl_roundtrip(&wgsl);
+            for (_, function) in module.functions.iter() {
+                for (_, expr) in function.expressions.iter() {
+                    if let Expression::Binary {
+                        op: BinaryOperator::Divide | BinaryOperator::Modulo,
+                        right,
+                        ..
+                    } = expr
+                    {
+                        // Chromium rejects a literal zero divisor even with a runtime dividend.
+                        assert_ne!(
+                            function.expressions[*right],
+                            Expression::Literal(Literal::U32(0)),
+                            "{wgsl}"
+                        );
+                    }
+                }
+            }
+            let divide_fault = wgsl.find(" = 18u;").expect("zero-divisor fault");
+            let store = wgsl.find("] = ").expect("result store");
+            let later_fault = wgsl.find(" = 27u;").expect("subsequent explicit fault");
+            assert!(divide_fault < store && store < later_fault, "{wgsl}");
+            assert!(wgsl[divide_fault..store].contains("return;"), "{wgsl}");
+            assert_spirv_header(&shader.spirv().unwrap().words);
+            println!("BEGIN WGSL {name}\n{wgsl}END WGSL {name}");
+        }
     }
 
     #[test]

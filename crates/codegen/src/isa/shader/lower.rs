@@ -4,10 +4,10 @@ use std::{
 };
 
 use naga::{
-    ArraySize, BinaryOperator, Binding, Block, BuiltIn, Constant, EntryPoint, Expression, Function,
-    FunctionArgument, FunctionResult, GlobalVariable, Handle, Literal, LocalVariable, Module,
-    Scalar, ShaderStage, Span, Statement, StorageAccess, StructMember, Type, TypeInner,
-    UnaryOperator, VectorSize,
+    ArraySize, BinaryOperator, Binding, Block, BuiltIn, Constant, EntryPoint, Expression,
+    FastIndexMap, Function, FunctionArgument, FunctionResult, GlobalVariable, Handle, Literal,
+    LocalVariable, Module, Scalar, ShaderStage, Span, Statement, StorageAccess, StructMember, Type,
+    TypeInner, UnaryOperator, VectorSize,
 };
 use sonatina_ir::{
     BlockId, ControlFlowGraph, Function as IrFunction, Immediate, InstId, Module as IrModule,
@@ -1698,6 +1698,7 @@ fn lower_body(
         stage,
         lowered,
         expressions: &mut function.expressions,
+        named_expressions: &mut function.named_expressions,
         values,
         spills,
         phis,
@@ -1951,6 +1952,7 @@ struct BodyLowering<'a> {
     stage: &'a AdmittedStage<'a>,
     lowered: &'a HashMap<FuncRef, Handle<Function>>,
     expressions: &'a mut naga::Arena<Expression>,
+    named_expressions: &'a mut FastIndexMap<Handle<Expression>, String>,
     values: HashMap<ValueId, Handle<Expression>>,
     spills: HashMap<ValueId, (Loop, Handle<Expression>)>,
     phis: HashMap<InstId, Handle<Expression>>,
@@ -2552,25 +2554,29 @@ impl BodyLowering<'_> {
                 _ => unreachable!("admitted binary kind"),
             };
             let (left, right) = (ops.next().expect("lhs"), ops.next().expect("rhs"));
-            if matches!(kind, BinaryInstKind::Udiv | BinaryInstKind::Umod)
-                && !is_nonzero_i32_const(source, right)
-            {
-                let code = self
-                    .stage
-                    .fault
-                    .and_then(|f| f.div_by_zero_code)
-                    .expect("admitted div_by_zero_code");
-                let r_expr = self.operand(right, body)?;
-                let mut b = self.builder(body);
-                let zero = b.u32(0);
-                let is_zero = b.bin(BinaryOperator::Equal, r_expr, zero);
-                self.fault_if(is_zero, code, body)?;
-            }
             if matches!(kind, BinaryInstKind::Shl | BinaryInstKind::Shr) {
                 self.logical_shift(op, right, left, body)?
             } else {
+                let mut r = self.operand(right, body)?;
+                if matches!(kind, BinaryInstKind::Udiv | BinaryInstKind::Umod)
+                    && !is_nonzero_i32_const(source, right)
+                {
+                    let code = self
+                        .stage
+                        .fault
+                        .and_then(|f| f.div_by_zero_code)
+                        .expect("admitted div_by_zero_code");
+                    let mut b = self.builder(body);
+                    let zero = b.u32(0);
+                    let is_zero = b.bin(BinaryOperator::Equal, r, zero);
+                    self.fault_if(is_zero, code, body)?;
+                    // WGSL can reject a constant zero divisor in unreachable code.
+                    // The guard returns on zero, so substitution cannot affect a result.
+                    let mut b = self.builder(body);
+                    let one = b.u32(1);
+                    r = b.select(is_zero, one, r);
+                }
                 let l = self.operand(left, body)?;
-                let r = self.operand(right, body)?;
                 self.builder(body).bin(op, l, r)
             }
         } else {
@@ -2750,7 +2756,7 @@ impl BodyLowering<'_> {
             }
             let left = self.operand(value, body)?;
             let right = self.builder(body).u32(count);
-            return Ok(self.builder(body).bin(op, left, right));
+            return Ok(self.shift_word(op, left, right, body));
         }
         let val = self.operand(value, body)?;
         let amt = self.operand(amount, body)?;
@@ -2760,8 +2766,48 @@ impl BodyLowering<'_> {
         let width = b.u32(32);
         let cond = b.bin(BinaryOperator::Less, amt, width);
         let count = b.bin(BinaryOperator::And, amt, mask);
-        let shifted = b.bin(op, val, count);
-        Ok(b.select(cond, shifted, zero))
+        let shifted = self.shift_word(op, val, count, body);
+        Ok(self.builder(body).select(cond, shifted, zero))
+    }
+
+    fn shift_word(
+        &mut self,
+        op: BinaryOperator,
+        mut left: Handle<Expression>,
+        right: Handle<Expression>,
+        body: &mut Block,
+    ) -> Handle<Expression> {
+        if op == BinaryOperator::ShiftLeft {
+            let operands = [left, right];
+            let has_runtime_operand = operands.iter().any(|&operand| {
+                self.named_expressions.contains_key(&operand)
+                    || matches!(
+                        self.expressions[operand],
+                        Expression::FunctionArgument(_)
+                            | Expression::Load { .. }
+                            | Expression::CallResult(_)
+                    )
+            });
+            if !has_runtime_operand {
+                // WGSL's constant-expression rules reject an overflowing left shift.
+                // Bind one operand with a runtime `let` to get wrapping semantics.
+                let operand = if let Some(operand) = operands
+                    .into_iter()
+                    .find(|&operand| !self.expressions[operand].needs_pre_emit())
+                {
+                    operand
+                } else {
+                    // Literals and module constants have no Emit statement for the writer to name.
+                    let mut b = self.builder(body);
+                    let zero = b.u32(0);
+                    left = b.bin(BinaryOperator::InclusiveOr, left, zero);
+                    left
+                };
+                self.named_expressions
+                    .insert(operand, "runtime_word".into());
+            }
+        }
+        self.builder(body).bin(op, left, right)
     }
 
     fn define(&mut self, result: ValueId, value: Handle<Expression>, body: &mut Block) {
