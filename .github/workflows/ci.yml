@@ -209,6 +209,10 @@ jobs:
       - name: Test
         run: cargo test --workspace --all-targets --no-fail-fast --exclude sonatina-cranelift
 
+      - name: Test shader backend
+        if: matrix.os == 'ubuntu-latest'
+        run: 'cargo test --locked -p sonatina-codegen --features shader-backend --lib isa::shader::'
+
       - name: Filecheck
         run: cargo run -p sonatina-filecheck
 
