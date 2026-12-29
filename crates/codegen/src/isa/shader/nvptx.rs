@@ -15,6 +15,10 @@ use super::{CheckedShaderProgram, LogicalAccess, StageReflection, WorkgroupScrat
 
 mod product;
 
+/// LLVM IR for one CUDA kernel. Pass one device pointer per entry in
+/// `reflection.bindings`, in that order. Use `reflection.entry_name` for the
+/// launch symbol and `reflection.workgroup_size` for the block dimensions.
+/// The caller supplies the grid and buffers required by the stage.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NvptxArtifact {
     pub llvm_ir: String,

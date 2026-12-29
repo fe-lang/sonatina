@@ -70,10 +70,9 @@ The CUDA runner checks launch dimensions before opening the driver. A
 successful replay also prints the device name and the number of words and
 dispatches that matched.
 
-The demo was replayed on Mesa lavapipe and Chromium SwiftShader. Both software
-adapters matched every byte and rejected a deliberately changed expected
-word. LLVM 21 generated the CUDA kernels and their launch dimensions passed
-validation. CUDA device execution requires an NVIDIA driver and GPU.
+The demo matched all eight words on an RTX 5090 with both CUDA and Vulkan,
+on Mesa lavapipe with Vulkan, and on Chromium SwiftShader with WebGPU.
+Changing one expected word made each runner report a mismatch.
 
 ## Using an existing input
 

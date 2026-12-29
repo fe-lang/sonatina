@@ -275,9 +275,29 @@ fn parameter_fields(source: &IrModule, id: FuncRef) -> [bool; 2] {
     })
 }
 
-/// Validates pure layer helpers and lowers a binary-network pass into a
-/// [`CheckedShaderProgram`] with 3 group-0 storage bindings (`inputs`, `outputs`,
-/// `parameters`) and barrier-synchronized workgroup scratch banks.
+/// Validates the layer helpers and compiles one pass of a binary network.
+///
+/// Dispatch `(1 << (depth - width)) / regions` workgroups along X, with Y and Z
+/// both 1. Use the reflected workgroup size. Only [`PairProgram::Interleaved`]
+/// changes `regions` from 1.
+///
+/// Group 0 has three arrays of 32-bit words. Let `n = 1 << depth`.
+///
+/// - Binding 0 holds `n` input words.
+/// - Binding 1 receives `n` words per set bit in `publish`, in layer order.
+/// - Binding 2 holds the parameter tables in layer order. Each table has `n`
+///   words, or `1 << mask.count_ones()` words for a projected layer.
+///
+/// At local layer `t` (starting at zero), pair logical indices `i` and
+/// `i + n / 2` for each `i < n / 2`. Insert a bit at position `start + t` in
+/// `i`, counting from the least significant bit. The first result goes to
+/// the index with a zero inserted, the second to the index with a one.
+/// The placement masks in [`PairProgram::Placed`] reorder the input and
+/// final output. Intermediate publications keep their logical indices.
+///
+/// Keep the output range disjoint from both read ranges. Even an identity
+/// helper maps `[0, 1, 2, 3]` to `[0, 2, 1, 3]` in one layer at `start = 0`.
+/// An in-place launch could overwrite input 1 before its workgroup reads it.
 pub fn compile_pair_pass(
     source: &IrModule,
     entry: impl Into<PairProgram>,
