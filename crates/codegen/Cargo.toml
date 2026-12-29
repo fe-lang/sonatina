@@ -30,8 +30,14 @@ bit-set = "0.8.0"
 indexmap = { version = "2.12" }
 tracing = "0.1"
 vec-collections = { version = "0.4.3", default-features = false }
+naga = { version = "=29.0.4", features = ["wgsl-out", "spv-out"], optional = true }
+spirv = { version = "0.4", optional = true }
+
+[features]
+shader-backend = ["dep:naga", "dep:spirv"]
 
 [dev-dependencies]
+naga = { version = "=29.0.4", features = ["wgsl-in"] }
 hex = "0.4.3"
 insta = "1.43"
 dir-test = "0.4"
