@@ -1371,6 +1371,21 @@ impl<'a> NagaBuilder<'a> {
         })
     }
 
+    fn saturating_mul_add(
+        &mut self,
+        factor: Handle<Expression>,
+        stride: Handle<Expression>,
+        offset: Handle<Expression>,
+    ) -> Handle<Expression> {
+        let max = self.u32(u32::MAX);
+        let room = self.bin(BinaryOperator::Subtract, max, offset);
+        let max_factor = self.bin(BinaryOperator::Divide, room, stride);
+        let fits = self.bin(BinaryOperator::LessEqual, factor, max_factor);
+        let product = self.bin(BinaryOperator::Multiply, factor, stride);
+        let index = self.bin(BinaryOperator::Add, product, offset);
+        self.select(fits, index, max)
+    }
+
     fn if_then(&mut self, condition: Handle<Expression>, build: impl FnOnce(&mut NagaBuilder<'_>)) {
         let mut accept = Block::new();
         build(&mut NagaBuilder {
@@ -1386,6 +1401,61 @@ impl<'a> NagaBuilder<'a> {
             SPAN,
         );
     }
+}
+
+fn append_builtin(
+    function: &mut Function,
+    ty: Handle<Type>,
+    builtin: BuiltIn,
+    name: &str,
+) -> Handle<Expression> {
+    let position = function.arguments.len() as u32;
+    function.arguments.push(FunctionArgument {
+        name: Some(name.into()),
+        ty,
+        binding: Some(Binding::BuiltIn(builtin)),
+    });
+    function
+        .expressions
+        .append(Expression::FunctionArgument(position), SPAN)
+}
+
+fn fault_status_index(
+    b: &mut NagaBuilder<'_>,
+    workgroup_size: [u32; 3],
+    global_id: Handle<Expression>,
+    num_workgroups: Handle<Expression>,
+    local_geometry: Option<(Handle<Expression>, Handle<Expression>)>,
+) -> Handle<Expression> {
+    // An active invocation has positive launch extents. Saturating at u32::MAX
+    // preserves every index below arrayLength and leaves oversized indices out of bounds.
+    let [x, y, z] = std::array::from_fn(|axis| {
+        let size = workgroup_size[axis];
+        let axis = axis as u32;
+        if size == 1 {
+            b.access_idx(global_id, axis)
+        } else {
+            // Compute the coordinate before it could wrap in GlobalInvocationId.
+            let (group_id, local_id) = local_geometry.expect("multilane fault status inputs");
+            let group = b.access_idx(group_id, axis);
+            let local = b.access_idx(local_id, axis);
+            let size = b.u32(size);
+            b.saturating_mul_add(group, size, local)
+        }
+    });
+    let [width, height] = [0, 1].map(|axis| {
+        let groups = b.access_idx(num_workgroups, axis as u32);
+        let size = workgroup_size[axis];
+        if size == 1 {
+            groups
+        } else {
+            let size = b.u32(size);
+            let zero = b.u32(0);
+            b.saturating_mul_add(groups, size, zero)
+        }
+    });
+    let row = b.saturating_mul_add(z, height, y);
+    b.saturating_mul_add(row, width, x)
 }
 
 fn append_compute_entry(
@@ -1407,17 +1477,32 @@ fn append_compute_entry(
         },
         SPAN,
     );
-    let mut function = Function {
-        arguments: vec![FunctionArgument {
-            name: Some("global_id".into()),
-            ty: vector,
-            binding: Some(Binding::BuiltIn(BuiltIn::GlobalInvocationId)),
-        }],
-        ..Default::default()
-    };
-    let global_id = function
-        .expressions
-        .append(Expression::FunctionArgument(0), SPAN);
+    let mut function = Function::default();
+    let global_id = append_builtin(
+        &mut function,
+        vector,
+        BuiltIn::GlobalInvocationId,
+        "global_id",
+    );
+    let per_invocation = matches!(status, Some((_, FaultStatusMode::PerInvocationArray)));
+    let num_workgroups = per_invocation.then(|| {
+        append_builtin(
+            &mut function,
+            vector,
+            BuiltIn::NumWorkGroups,
+            "num_workgroups",
+        )
+    });
+    let local_geometry = (per_invocation && workgroup_size != [1, 1, 1]).then(|| {
+        let group = append_builtin(&mut function, vector, BuiltIn::WorkGroupId, "group_id");
+        let local = append_builtin(
+            &mut function,
+            vector,
+            BuiltIn::LocalInvocationId,
+            "local_id",
+        );
+        (group, local)
+    });
     let fault_local = status.map(|_| {
         let zero = function
             .expressions
@@ -1440,13 +1525,9 @@ fn append_compute_entry(
             exprs: &mut function.expressions,
             body: &mut function.body,
         };
-        let gx = (uses_global_x
-            || matches!(status, Some((_, FaultStatusMode::PerInvocationArray))))
-        .then(|| b.access_idx(global_id, 0));
-
         let mut args = Vec::new();
         if uses_global_x {
-            args.push(gx.expect("computed global_x"));
+            args.push(b.access_idx(global_id, 0));
         }
         if let Some(ptr) = fault_local {
             args.push(ptr);
@@ -1473,11 +1554,17 @@ fn append_compute_entry(
                     });
                 }
                 FaultStatusMode::PerInvocationArray => {
-                    let gx = gx.expect("computed global_x");
+                    let index = fault_status_index(
+                        &mut b,
+                        workgroup_size,
+                        global_id,
+                        num_workgroups.expect("fault status launch extents"),
+                        local_geometry,
+                    );
                     let len = b.emit(Expression::ArrayLength(status_global));
-                    let in_bounds = b.bin(BinaryOperator::Less, gx, len);
+                    let in_bounds = b.bin(BinaryOperator::Less, index, len);
                     b.if_then(in_bounds, |b| {
-                        let elem_ptr = b.access_dyn(status_global, gx);
+                        let elem_ptr = b.access_dyn(status_global, index);
                         b.store(elem_ptr, code);
                     });
                 }

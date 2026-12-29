@@ -109,7 +109,8 @@ pub enum FaultStatusMode {
     /// One `atomic<u32>` status cell (`atomicStore` when any invocation faults).
     #[default]
     SingleAtomicWord,
-    /// One `u32` element per invocation (`global_invocation_id.x`).
+    /// One `u32` element per invocation, indexed with X varying fastest, then Y, then Z.
+    /// Invocations beyond the status buffer length skip the status write.
     PerInvocationArray,
 }
 
@@ -1037,18 +1038,14 @@ func public %entry_pure() {
             if mode == FaultStatusMode::SingleAtomicWord {
                 assert!(wgsl.contains("atomic<u32>"), "{wgsl}");
                 assert!(wgsl.contains("atomicStore"), "{wgsl}");
+                assert!(!wgsl.contains("@builtin(num_workgroups)"), "{wgsl}");
             } else {
                 assert!(!wgsl.contains("atomic<u32>"), "{wgsl}");
+                assert!(wgsl.contains("@builtin(num_workgroups)"), "{wgsl}");
                 let cmp_pos = wgsl
-                    .find("global_id.x < arrayLength(")
-                    .expect("gx < arrayLength bounds guard");
-                let arr_store_pos = wgsl
-                    .find("[global_id.x] =")
-                    .expect("per-invocation fault status write");
-                assert!(
-                    cmp_pos < arr_store_pos,
-                    "bounds check must guard status write:\n{wgsl}"
-                );
+                    .find(" < arrayLength(")
+                    .expect("linear index bounds guard");
+                assert!(wgsl[cmp_pos..].contains("] = "), "{wgsl}");
             }
             // Verify helper call fault check precedes store in entry_checked_body.
             let check_pos = wgsl
@@ -1097,6 +1094,95 @@ func public %entry_pure() {
         };
         let prog_pure = compile_compute_stage(m, &desc_pure).unwrap();
         assert_eq!(prog_pure.reflection().fault_status, None);
+    }
+
+    #[test]
+    fn fault_status_linearizes_invocations() {
+        let parsed = parse_module(
+            r#"
+target = "shader-unknown-unknown"
+declare external %gx() -> i32;
+declare external %fault(i32);
+declare external %store(i32, i32);
+
+func public %fault_only() {
+    block0:
+        call %fault 7.i32;
+        unreachable;
+}
+
+func private %fail(v0.i32) {
+    block0:
+        call %fault v0;
+        unreachable;
+}
+
+func public %fault_with_x() {
+    block0:
+        v0.i32 = call %gx;
+        v1.i32 = add v0 7.i32;
+        call %fail v1;
+        call %store v0 99.i32;
+        return;
+}
+"#,
+        )
+        .unwrap();
+        let m = &parsed.module;
+        for (name, workgroup_size, uses_global_x) in [
+            ("unit-workgroup", [1, 1, 1], false),
+            ("two-rows", [1, 2, 1], false),
+            ("global-x", [2, 2, 2], true),
+        ] {
+            let (entry, bindings, invocation, buffer_ops) = if uses_global_x {
+                (
+                    "fault_with_x",
+                    vec![StageBinding::new(1, IrType::I32, LogicalAccess::WriteOnly)],
+                    InvocationAccess::AllowGlobalX {
+                        callee: lookup(m, "gx"),
+                    },
+                    BTreeMap::from([(lookup(m, "store"), BufferOp::Store { slot: 1 })]),
+                )
+            } else {
+                (
+                    "fault_only",
+                    vec![],
+                    InvocationAccess::None,
+                    BTreeMap::new(),
+                )
+            };
+            let desc = ShaderStageDesc {
+                entry: lookup(m, entry),
+                kind: StageKind::Compute { workgroup_size },
+                bindings,
+                invocation,
+                buffer_ops,
+                fault: FaultContract::StatusBuffer {
+                    group: 0,
+                    binding: 0,
+                    mode: FaultStatusMode::PerInvocationArray,
+                    raise_callee: lookup(m, "fault"),
+                    unreachable_code: None,
+                    div_by_zero_code: None,
+                    invalid_variant_code: None,
+                },
+                profile: TargetProfile::default(),
+            };
+            let shader = compile_compute_stage(m, &desc).expect("fault stage should compile");
+            let wgsl = shader.wgsl().unwrap().wgsl;
+            validate_wgsl_roundtrip(&wgsl);
+            assert!(wgsl.contains("@builtin(num_workgroups)"), "{wgsl}");
+            assert_eq!(
+                wgsl.contains("@builtin(workgroup_id)"),
+                workgroup_size != [1, 1, 1]
+            );
+            assert!(wgsl.contains(" < arrayLength("), "{wgsl}");
+            if uses_global_x {
+                assert!(wgsl.contains("fault_with_x_body(global_id.x,"), "{wgsl}");
+            }
+            assert_spirv_header(&shader.spirv().unwrap().words);
+            println!("BEGIN WGSL {name}\n{wgsl}END WGSL {name}");
+        }
     }
 
     #[test]
