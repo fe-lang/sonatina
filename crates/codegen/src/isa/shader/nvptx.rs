@@ -422,7 +422,7 @@ pub(super) fn emit_nvptx(program: &CheckedShaderProgram) -> Result<NvptxArtifact
         .join(", ");
     writeln!(
         code.text,
-        "declare void @llvm.nvvm.barrier0()\ndefine ptx_kernel void @{entry_name}({params}) #0 {{\nentry:",
+        "declare void @llvm.nvvm.barrier0()\ndefine ptx_kernel void @{entry_name}({params}) {{\nentry:",
     )
     .unwrap();
 
@@ -471,9 +471,12 @@ pub(super) fn emit_nvptx(program: &CheckedShaderProgram) -> Result<NvptxArtifact
     code.function(module, &entry.function, args, true)?;
     code.text
         .push_str("  br label %done\ndone:\n  ret void\n}\n");
+    // LLVM 20 reads per-axis annotations. LLVM 21 upgrades them to nvvm.reqntid.
+    writeln!(code.text, "!nvvm.annotations = !{{!0}}").unwrap();
     writeln!(
         code.text,
-        "attributes #0 = {{ \"nvvm.reqntid\"=\"{wx},{wy},{wz}\" }}",
+        "!0 = !{{ptr @{entry_name}, !\"reqntidx\", i32 {wx}, \
+         !\"reqntidy\", i32 {wy}, !\"reqntidz\", i32 {wz}}}",
     )
     .unwrap();
 
@@ -553,7 +556,7 @@ func public %step(v0.@pair, v1.@pair) -> @pair {
                 &ShaderStageDesc {
                     entry,
                     kind: StageKind::Compute {
-                        workgroup_size: [1, 1, 1],
+                        workgroup_size: [2, 3, 4],
                     },
                     bindings: vec![],
                     invocation: InvocationAccess::None,
@@ -578,6 +581,10 @@ func public %step(v0.@pair, v1.@pair) -> @pair {
                     .llvm_ir
                     .contains(&format!("define ptx_kernel void @{name}("))
             );
+            assert!(artifact.llvm_ir.contains(&format!(
+                "!nvvm.annotations = !{{!0}}\n\
+                 !0 = !{{ptr @{name}, !\"reqntidx\", i32 2, !\"reqntidy\", i32 3, !\"reqntidz\", i32 4}}"
+            )));
         }
 
         // Pair passes own the kernel name and inline helpers, even when a
@@ -625,7 +632,7 @@ func public %step(v0.@pair, v1.@pair) -> @pair {
             };
             let code = emit_pair_nvptx(&ir, pass).unwrap();
             let lanes = (1u32 << (width - 1)).min(256);
-            assert!(code.contains(&format!("\"nvvm.reqntid\"=\"{lanes},1,1\"")));
+            assert!(code.contains(&format!("!\"reqntidx\", i32 {lanes},")));
             assert!(code.contains(
                 "define ptx_kernel void @pair_pass(ptr addrspace(1) readonly %b0, ptr addrspace(1) writeonly %b1, ptr addrspace(1) readonly %b2)"
             ));
@@ -838,9 +845,11 @@ func public %entry() {
         assert_spirv_header(&prog.spirv().unwrap().words);
         let ptx = prog.nvptx().unwrap();
         assert!(ptx.llvm_ir.contains(
-            "define ptx_kernel void @entry(ptr addrspace(1) readonly %b0, ptr addrspace(1) writeonly %b1) #0"
+            "define ptx_kernel void @entry(ptr addrspace(1) readonly %b0, ptr addrspace(1) writeonly %b1)"
         ));
-        assert!(ptx.llvm_ir.contains("\"nvvm.reqntid\"=\"64,1,1\""));
+        assert!(ptx.llvm_ir.contains(
+            "!{ptr @entry, !\"reqntidx\", i32 64, !\"reqntidy\", i32 1, !\"reqntidz\", i32 1}"
+        ));
         assert!(ptx.llvm_ir.contains("llvm.nvvm.read.ptx.sreg.ctaid.x"));
         assert!(ptx.llvm_ir.contains("llvm.nvvm.read.ptx.sreg.tid.x"));
         assert!(ptx.llvm_ir.contains("load i32, ptr addrspace(1)"));
@@ -902,7 +911,7 @@ func public %rw_stage() {
         .unwrap();
         let rw_ptx = rw_prog.nvptx().unwrap().llvm_ir;
         assert!(
-            rw_ptx.contains("define ptx_kernel void @rw_stage(ptr addrspace(1) %b0) #0"),
+            rw_ptx.contains("define ptx_kernel void @rw_stage(ptr addrspace(1) %b0)"),
             "{rw_ptx}"
         );
 
@@ -1139,7 +1148,7 @@ func public %aliasing_stage() {
         let ptx = prog.nvptx().unwrap();
         assert!(
             ptx.llvm_ir.contains(
-                "define ptx_kernel void @aliasing_stage(ptr addrspace(1) readonly %b0, ptr addrspace(1) writeonly %b1, ptr addrspace(1) %b2) #0"
+                "define ptx_kernel void @aliasing_stage(ptr addrspace(1) readonly %b0, ptr addrspace(1) writeonly %b1, ptr addrspace(1) %b2)"
             ),
             "{}",
             ptx.llvm_ir
