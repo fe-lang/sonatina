@@ -1,0 +1,10 @@
+[package]
+name = "actor-vk-probe"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+ash = "=0.38.0"

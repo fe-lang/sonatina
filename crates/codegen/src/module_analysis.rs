@@ -504,98 +504,6 @@ impl<'a> ModuleAnalyzer<'a> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use sonatina_ir::Module;
-
-    use super::{CallGraph, analyze_module};
-
-    fn parse_module(input: &str) -> sonatina_parser::ParsedModule {
-        sonatina_parser::parse_module(input).unwrap_or_else(|errs| panic!("parse failed: {errs:?}"))
-    }
-
-    fn find_func(module: &Module, name: &str) -> sonatina_ir::module::FuncRef {
-        module
-            .funcs()
-            .into_iter()
-            .find(|&func_ref| module.ctx.func_sig(func_ref, |sig| sig.name() == name))
-            .unwrap_or_else(|| panic!("missing function {name}"))
-    }
-
-    fn remove_func(module: &Module, func_ref: sonatina_ir::module::FuncRef) {
-        assert!(module.remove_func(func_ref).is_some());
-    }
-
-    #[test]
-    fn call_graph_funcs_excludes_removed_func_ref_holes() {
-        let parsed = parse_module(
-            r#"
-target = "evm-ethereum-osaka"
-
-func private %dead() {
-    block0:
-        return;
-}
-
-func public %entry() -> i32 {
-    block0:
-        v0.i32 = call %live;
-        return v0;
-}
-
-func private %live() -> i32 {
-    block0:
-        return 1.i32;
-}
-"#,
-        );
-        let module = &parsed.module;
-        let dead = find_func(module, "dead");
-        let entry = find_func(module, "entry");
-        let live = find_func(module, "live");
-        remove_func(module, dead);
-
-        let funcs: Vec<_> = CallGraph::build_graph(module).funcs().collect();
-        assert_eq!(funcs, vec![entry, live]);
-    }
-
-    #[test]
-    fn module_analysis_handles_sparse_func_ref_space() {
-        let parsed = parse_module(
-            r#"
-target = "evm-ethereum-osaka"
-
-func private %dead() {
-    block0:
-        return;
-}
-
-func public %entry() -> i32 {
-    block0:
-        v0.i32 = call %live;
-        return v0;
-}
-
-func private %live() -> i32 {
-    block0:
-        return 1.i32;
-}
-"#,
-        );
-        let module = &parsed.module;
-        let dead = find_func(module, "dead");
-        let entry = find_func(module, "entry");
-        let live = find_func(module, "live");
-        remove_func(module, dead);
-
-        let info = analyze_module(module);
-        let funcs: Vec<_> = info.call_graph.funcs().collect();
-        assert_eq!(funcs, vec![entry, live]);
-        assert!(info.func_info.get(&entry).is_some());
-        assert!(info.func_info.get(&live).is_some());
-    }
-}
-
 /// A call-graph condensation schedule for a set of functions: the call graph,
 /// its strongly connected components, a callers-before-callees topological
 /// order over the condensation, and the deduplicated condensation edges.
@@ -748,5 +656,97 @@ impl CallGraphSchedule {
             }
         }
         reachable
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use sonatina_ir::Module;
+
+    use super::{CallGraph, analyze_module};
+
+    fn parse_module(input: &str) -> sonatina_parser::ParsedModule {
+        sonatina_parser::parse_module(input).unwrap_or_else(|errs| panic!("parse failed: {errs:?}"))
+    }
+
+    fn find_func(module: &Module, name: &str) -> sonatina_ir::module::FuncRef {
+        module
+            .funcs()
+            .into_iter()
+            .find(|&func_ref| module.ctx.func_sig(func_ref, |sig| sig.name() == name))
+            .unwrap_or_else(|| panic!("missing function {name}"))
+    }
+
+    fn remove_func(module: &Module, func_ref: sonatina_ir::module::FuncRef) {
+        assert!(module.remove_func(func_ref).is_some());
+    }
+
+    #[test]
+    fn call_graph_funcs_excludes_removed_func_ref_holes() {
+        let parsed = parse_module(
+            r#"
+target = "evm-ethereum-osaka"
+
+func private %dead() {
+    block0:
+        return;
+}
+
+func public %entry() -> i32 {
+    block0:
+        v0.i32 = call %live;
+        return v0;
+}
+
+func private %live() -> i32 {
+    block0:
+        return 1.i32;
+}
+"#,
+        );
+        let module = &parsed.module;
+        let dead = find_func(module, "dead");
+        let entry = find_func(module, "entry");
+        let live = find_func(module, "live");
+        remove_func(module, dead);
+
+        let funcs: Vec<_> = CallGraph::build_graph(module).funcs().collect();
+        assert_eq!(funcs, vec![entry, live]);
+    }
+
+    #[test]
+    fn module_analysis_handles_sparse_func_ref_space() {
+        let parsed = parse_module(
+            r#"
+target = "evm-ethereum-osaka"
+
+func private %dead() {
+    block0:
+        return;
+}
+
+func public %entry() -> i32 {
+    block0:
+        v0.i32 = call %live;
+        return v0;
+}
+
+func private %live() -> i32 {
+    block0:
+        return 1.i32;
+}
+"#,
+        );
+        let module = &parsed.module;
+        let dead = find_func(module, "dead");
+        let entry = find_func(module, "entry");
+        let live = find_func(module, "live");
+        remove_func(module, dead);
+
+        let info = analyze_module(module);
+        let funcs: Vec<_> = info.call_graph.funcs().collect();
+        assert_eq!(funcs, vec![entry, live]);
+        assert!(info.func_info.get(&entry).is_some());
+        assert!(info.func_info.get(&live).is_some());
     }
 }

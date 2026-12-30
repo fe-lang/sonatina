@@ -132,7 +132,10 @@ impl CraneliftObjectBackend {
             let name = match triple.architecture {
                 Architecture::X86_64 => "x86_64-apple-macosx",
                 Architecture::Aarch64 => "aarch64-apple-macosx",
-                Architecture::Evm | Architecture::Riscv64im | Architecture::Wasm32 => {
+                Architecture::Evm
+                | Architecture::Riscv64im
+                | Architecture::Wasm32
+                | Architecture::Shader => {
                     unreachable!("not a native target")
                 }
             };

@@ -72,6 +72,7 @@ pub enum Architecture {
     Aarch64,
     Riscv64im,
     Wasm32,
+    Shader,
 }
 
 impl Architecture {
@@ -82,6 +83,7 @@ impl Architecture {
             "aarch64" => Ok(Self::Aarch64),
             "riscv64im" => Ok(Self::Riscv64im),
             "wasm32" => Ok(Self::Wasm32),
+            "shader" => Ok(Self::Shader),
             _ => Err(InvalidTriple::ArchitectureNotSupported),
         }
     }
@@ -95,6 +97,7 @@ impl Display for Architecture {
             Self::Aarch64 => write!(f, "aarch64"),
             Self::Riscv64im => write!(f, "riscv64im"),
             Self::Wasm32 => write!(f, "wasm32"),
+            Self::Shader => write!(f, "shader"),
         }
     }
 }
@@ -132,6 +135,8 @@ pub enum OperatingSystem {
     Evm(EvmVersion),
     Native,
     ZkvmElf,
+    // The shader compilation contract supplies the execution environment.
+    Unknown,
 }
 
 impl OperatingSystem {
@@ -165,6 +170,10 @@ impl OperatingSystem {
                 "zkvm-elf" => Ok(Self::ZkvmElf),
                 _ => Err(InvalidTriple::OsNotSupported),
             },
+            (Architecture::Shader, Vendor::Unknown) => match s {
+                "unknown" => Ok(Self::Unknown),
+                _ => Err(InvalidTriple::OsNotSupported),
+            },
             _ => Err(InvalidTriple::InvalidCombination),
         }
     }
@@ -176,6 +185,7 @@ impl Display for OperatingSystem {
             Self::Evm(evm_version) => write!(f, "{evm_version}"),
             Self::Native => write!(f, "native"),
             Self::ZkvmElf => write!(f, "zkvm-elf"),
+            Self::Unknown => write!(f, "unknown"),
         }
     }
 }
@@ -260,6 +270,23 @@ mod tests {
         ));
         assert!(matches!(
             TargetTriple::parse("wasm32-ethereum-native"),
+            Err(InvalidTriple::InvalidCombination)
+        ));
+    }
+
+    #[test]
+    fn shader_triple_requires_unknown_vendor_and_system() {
+        let triple = TargetTriple::parse("shader-unknown-unknown").unwrap();
+        assert_eq!(triple.architecture, Architecture::Shader);
+        assert_eq!(triple.vendor, Vendor::Unknown);
+        assert_eq!(triple.operating_system, OperatingSystem::Unknown);
+        assert_eq!(triple.to_string(), "shader-unknown-unknown");
+        assert!(matches!(
+            TargetTriple::parse("shader-unknown-native"),
+            Err(InvalidTriple::OsNotSupported)
+        ));
+        assert!(matches!(
+            TargetTriple::parse("shader-ethereum-unknown"),
             Err(InvalidTriple::InvalidCombination)
         ));
     }

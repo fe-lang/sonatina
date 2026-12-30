@@ -285,166 +285,6 @@ fn inst_results_have_stale_users(func: &Function, insts: &[InstId]) -> bool {
     })
 }
 
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use crate::{
-        Immediate, Linkage, Signature, Type, builder::test_util::test_module_builder,
-        func_cursor::InstInserter, inst::arith::Add,
-    };
-
-    #[test]
-    fn erase_inst_rebuilds_stale_users_from_mutated_instructions() {
-        let mb = test_module_builder();
-        let sig = Signature::new_unit("test_func", Linkage::Public, &[]);
-        let func_ref = mb.declare_function(sig).unwrap();
-
-        let mut builder = mb.func_builder::<InstInserter>(func_ref);
-        let entry = builder.append_block();
-        builder.switch_to_block(entry);
-
-        let lhs = builder.make_imm_value(Immediate::I32(1));
-        let rhs = builder.make_imm_value(Immediate::I32(2));
-        let has_add = builder.inst_set().has_add().unwrap();
-
-        let produced = builder.insert_inst(Add::new(has_add, lhs, rhs), Type::I32);
-        let producer_inst = builder.func.dfg.value_inst(produced).unwrap();
-
-        let consumed = builder.insert_inst(Add::new(has_add, produced, lhs), Type::I32);
-        let consumer_inst = builder.func.dfg.value_inst(consumed).unwrap();
-
-        builder.insert_return_unit();
-        builder.seal_all();
-
-        // Rewrite the consumer to stop using the producer without repairing `dfg.users`.
-        builder
-            .func
-            .dfg
-            .inst_mut(consumer_inst)
-            .for_each_value_mut(&mut |value| {
-                if *value == produced {
-                    *value = lhs;
-                }
-            });
-
-        builder.func.layout.remove_inst(producer_inst);
-
-        // Previously this would panic in `DataFlowGraph::delete_inst` because the producer result
-        // still had a stale tracked user entry for the mutated consumer.
-        builder.func.erase_inst(producer_inst);
-
-        assert!(!builder.func.dfg.has_inst(producer_inst));
-    }
-
-    #[test]
-    #[should_panic(expected = "with live result users")]
-    fn erase_inst_keeps_detached_live_users_tracked() {
-        let mb = test_module_builder();
-        let sig = Signature::new_unit("test_func", Linkage::Public, &[]);
-        let func_ref = mb.declare_function(sig).unwrap();
-
-        let mut builder = mb.func_builder::<InstInserter>(func_ref);
-        let entry = builder.append_block();
-        builder.switch_to_block(entry);
-
-        let lhs = builder.make_imm_value(Immediate::I32(1));
-        let rhs = builder.make_imm_value(Immediate::I32(2));
-        let has_add = builder.inst_set().has_add().unwrap();
-
-        let produced = builder.insert_inst(Add::new(has_add, lhs, rhs), Type::I32);
-        let producer_inst = builder.func.dfg.value_inst(produced).unwrap();
-
-        let consumed = builder.insert_inst(Add::new(has_add, produced, lhs), Type::I32);
-        let consumer_inst = builder.func.dfg.value_inst(consumed).unwrap();
-
-        builder.insert_return_unit();
-        builder.seal_all();
-
-        builder.func.layout.remove_inst(consumer_inst);
-        builder.func.layout.remove_inst(producer_inst);
-
-        builder.func.erase_inst(producer_inst);
-    }
-
-    #[test]
-    fn erase_insts_untracks_batch_before_delete() {
-        let mb = test_module_builder();
-        let sig = Signature::new_unit("test_func", Linkage::Public, &[]);
-        let func_ref = mb.declare_function(sig).unwrap();
-
-        let mut builder = mb.func_builder::<InstInserter>(func_ref);
-        let entry = builder.append_block();
-        builder.switch_to_block(entry);
-
-        let lhs = builder.make_imm_value(Immediate::I32(1));
-        let rhs = builder.make_imm_value(Immediate::I32(2));
-        let has_add = builder.inst_set().has_add().unwrap();
-
-        let produced = builder.insert_inst(Add::new(has_add, lhs, rhs), Type::I32);
-        let producer_inst = builder.func.dfg.value_inst(produced).unwrap();
-
-        let consumed = builder.insert_inst(Add::new(has_add, produced, lhs), Type::I32);
-        let consumer_inst = builder.func.dfg.value_inst(consumed).unwrap();
-
-        builder.insert_return_unit();
-        builder.seal_all();
-
-        builder.func.layout.remove_inst(consumer_inst);
-        builder.func.layout.remove_inst(producer_inst);
-        builder.func.erase_insts(&[producer_inst, consumer_inst]);
-
-        assert!(!builder.func.dfg.has_inst(producer_inst));
-        assert!(!builder.func.dfg.has_inst(consumer_inst));
-    }
-
-    #[test]
-    fn attribution_is_shared_and_cleared_with_the_instruction() {
-        let mb = test_module_builder();
-        let sig = Signature::new_unit("test_func", Linkage::Public, &[]);
-        let func_ref = mb.declare_function(sig).unwrap();
-
-        let mut builder = mb.func_builder::<InstInserter>(func_ref);
-        let entry = builder.append_block();
-        builder.switch_to_block(entry);
-
-        let lhs = builder.make_imm_value(Immediate::I32(1));
-        let rhs = builder.make_imm_value(Immediate::I32(2));
-        let has_add = builder.inst_set().has_add().unwrap();
-        let first = builder.insert_inst(Add::new(has_add, lhs, rhs), Type::I32);
-        let first_inst = builder.func.dfg.value_inst(first).unwrap();
-        let second = builder.insert_inst(Add::new(has_add, first, lhs), Type::I32);
-        let second_inst = builder.func.dfg.value_inst(second).unwrap();
-
-        let origin: Arc<str> = Arc::from("fake-dsl://module::expr@7");
-        builder
-            .func
-            .set_inst_frontend_origin(first_inst, Arc::clone(&origin));
-        builder
-            .func
-            .propagate_inst_attribution(second_inst, first_inst);
-
-        assert_eq!(
-            builder.func.inst_frontend_origin(second_inst),
-            Some("fake-dsl://module::expr@7")
-        );
-        assert!(Arc::ptr_eq(
-            builder.func.inst_attribution[first_inst]
-                .frontend_origin
-                .as_ref()
-                .unwrap(),
-            builder.func.inst_attribution[second_inst]
-                .frontend_origin
-                .as_ref()
-                .unwrap()
-        ));
-
-        builder.func.layout.remove_inst(second_inst);
-        builder.func.erase_inst(second_inst);
-        assert_eq!(builder.func.inst_frontend_origin(second_inst), None);
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Signature {
     /// Name of the function.
@@ -672,5 +512,165 @@ where
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use crate::{
+        Immediate, Linkage, Signature, Type, builder::test_util::test_module_builder,
+        func_cursor::InstInserter, inst::arith::Add,
+    };
+
+    #[test]
+    fn erase_inst_rebuilds_stale_users_from_mutated_instructions() {
+        let mb = test_module_builder();
+        let sig = Signature::new_unit("test_func", Linkage::Public, &[]);
+        let func_ref = mb.declare_function(sig).unwrap();
+
+        let mut builder = mb.func_builder::<InstInserter>(func_ref);
+        let entry = builder.append_block();
+        builder.switch_to_block(entry);
+
+        let lhs = builder.make_imm_value(Immediate::I32(1));
+        let rhs = builder.make_imm_value(Immediate::I32(2));
+        let has_add = builder.inst_set().has_add().unwrap();
+
+        let produced = builder.insert_inst(Add::new(has_add, lhs, rhs), Type::I32);
+        let producer_inst = builder.func.dfg.value_inst(produced).unwrap();
+
+        let consumed = builder.insert_inst(Add::new(has_add, produced, lhs), Type::I32);
+        let consumer_inst = builder.func.dfg.value_inst(consumed).unwrap();
+
+        builder.insert_return_unit();
+        builder.seal_all();
+
+        // Rewrite the consumer to stop using the producer without repairing `dfg.users`.
+        builder
+            .func
+            .dfg
+            .inst_mut(consumer_inst)
+            .for_each_value_mut(&mut |value| {
+                if *value == produced {
+                    *value = lhs;
+                }
+            });
+
+        builder.func.layout.remove_inst(producer_inst);
+
+        // Previously this would panic in `DataFlowGraph::delete_inst` because the producer result
+        // still had a stale tracked user entry for the mutated consumer.
+        builder.func.erase_inst(producer_inst);
+
+        assert!(!builder.func.dfg.has_inst(producer_inst));
+    }
+
+    #[test]
+    #[should_panic(expected = "with live result users")]
+    fn erase_inst_keeps_detached_live_users_tracked() {
+        let mb = test_module_builder();
+        let sig = Signature::new_unit("test_func", Linkage::Public, &[]);
+        let func_ref = mb.declare_function(sig).unwrap();
+
+        let mut builder = mb.func_builder::<InstInserter>(func_ref);
+        let entry = builder.append_block();
+        builder.switch_to_block(entry);
+
+        let lhs = builder.make_imm_value(Immediate::I32(1));
+        let rhs = builder.make_imm_value(Immediate::I32(2));
+        let has_add = builder.inst_set().has_add().unwrap();
+
+        let produced = builder.insert_inst(Add::new(has_add, lhs, rhs), Type::I32);
+        let producer_inst = builder.func.dfg.value_inst(produced).unwrap();
+
+        let consumed = builder.insert_inst(Add::new(has_add, produced, lhs), Type::I32);
+        let consumer_inst = builder.func.dfg.value_inst(consumed).unwrap();
+
+        builder.insert_return_unit();
+        builder.seal_all();
+
+        builder.func.layout.remove_inst(consumer_inst);
+        builder.func.layout.remove_inst(producer_inst);
+
+        builder.func.erase_inst(producer_inst);
+    }
+
+    #[test]
+    fn erase_insts_untracks_batch_before_delete() {
+        let mb = test_module_builder();
+        let sig = Signature::new_unit("test_func", Linkage::Public, &[]);
+        let func_ref = mb.declare_function(sig).unwrap();
+
+        let mut builder = mb.func_builder::<InstInserter>(func_ref);
+        let entry = builder.append_block();
+        builder.switch_to_block(entry);
+
+        let lhs = builder.make_imm_value(Immediate::I32(1));
+        let rhs = builder.make_imm_value(Immediate::I32(2));
+        let has_add = builder.inst_set().has_add().unwrap();
+
+        let produced = builder.insert_inst(Add::new(has_add, lhs, rhs), Type::I32);
+        let producer_inst = builder.func.dfg.value_inst(produced).unwrap();
+
+        let consumed = builder.insert_inst(Add::new(has_add, produced, lhs), Type::I32);
+        let consumer_inst = builder.func.dfg.value_inst(consumed).unwrap();
+
+        builder.insert_return_unit();
+        builder.seal_all();
+
+        builder.func.layout.remove_inst(consumer_inst);
+        builder.func.layout.remove_inst(producer_inst);
+        builder.func.erase_insts(&[producer_inst, consumer_inst]);
+
+        assert!(!builder.func.dfg.has_inst(producer_inst));
+        assert!(!builder.func.dfg.has_inst(consumer_inst));
+    }
+
+    #[test]
+    fn attribution_is_shared_and_cleared_with_the_instruction() {
+        let mb = test_module_builder();
+        let sig = Signature::new_unit("test_func", Linkage::Public, &[]);
+        let func_ref = mb.declare_function(sig).unwrap();
+
+        let mut builder = mb.func_builder::<InstInserter>(func_ref);
+        let entry = builder.append_block();
+        builder.switch_to_block(entry);
+
+        let lhs = builder.make_imm_value(Immediate::I32(1));
+        let rhs = builder.make_imm_value(Immediate::I32(2));
+        let has_add = builder.inst_set().has_add().unwrap();
+        let first = builder.insert_inst(Add::new(has_add, lhs, rhs), Type::I32);
+        let first_inst = builder.func.dfg.value_inst(first).unwrap();
+        let second = builder.insert_inst(Add::new(has_add, first, lhs), Type::I32);
+        let second_inst = builder.func.dfg.value_inst(second).unwrap();
+
+        let origin: Arc<str> = Arc::from("fake-dsl://module::expr@7");
+        builder
+            .func
+            .set_inst_frontend_origin(first_inst, Arc::clone(&origin));
+        builder
+            .func
+            .propagate_inst_attribution(second_inst, first_inst);
+
+        assert_eq!(
+            builder.func.inst_frontend_origin(second_inst),
+            Some("fake-dsl://module::expr@7")
+        );
+        assert!(Arc::ptr_eq(
+            builder.func.inst_attribution[first_inst]
+                .frontend_origin
+                .as_ref()
+                .unwrap(),
+            builder.func.inst_attribution[second_inst]
+                .frontend_origin
+                .as_ref()
+                .unwrap()
+        ));
+
+        builder.func.layout.remove_inst(second_inst);
+        builder.func.erase_inst(second_inst);
+        assert_eq!(builder.func.inst_frontend_origin(second_inst), None);
     }
 }

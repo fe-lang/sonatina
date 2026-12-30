@@ -30,6 +30,11 @@ bit-set = "0.8.0"
 indexmap = { version = "2.12" }
 tracing = "0.1"
 vec-collections = { version = "0.4.3", default-features = false }
+naga = { version = "=29.0.4", features = ["wgsl-in", "wgsl-out", "spv-out"], optional = true }
+spirv = { version = "0.4", optional = true }
+
+[features]
+shader-backend = ["dep:naga", "dep:spirv"]
 
 [dev-dependencies]
 hex = "0.4.3"
@@ -43,3 +48,7 @@ revm = { version = "18.0.0", default-features = false, features = ["std"] }
 sonatina-interpreter = { path = "../interpreter", version = "0.1.0" }
 sonatina-parser = { path = "../parser", version = "0.1.0" }
 tempfile = "3"
+
+[[example]]
+name = "scan_probe"
+required-features = ["shader-backend"]

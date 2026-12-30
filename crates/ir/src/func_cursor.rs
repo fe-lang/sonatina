@@ -228,7 +228,7 @@ pub trait FuncCursor {
             CursorLocation::BlockTop(block) => func
                 .layout
                 .first_inst_of(block)
-                .map_or_else(|| CursorLocation::BlockBottom(block), CursorLocation::At),
+                .map_or(CursorLocation::BlockBottom(block), CursorLocation::At),
             CursorLocation::BlockBottom(block) => func
                 .layout
                 .next_block_of(block)
@@ -254,7 +254,7 @@ pub trait FuncCursor {
             CursorLocation::BlockBottom(block) => func
                 .layout
                 .last_inst_of(block)
-                .map_or_else(|| CursorLocation::BlockTop(block), CursorLocation::At),
+                .map_or(CursorLocation::BlockTop(block), CursorLocation::At),
             CursorLocation::NoWhere => CursorLocation::NoWhere,
         }
     }

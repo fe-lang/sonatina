@@ -384,115 +384,6 @@ pub(crate) fn compute_stable_chain_layout(
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    use sonatina_parser::parse_module;
-
-    fn empty_func_plan(scratch_words: u32, stable_mode: StableMode) -> SemanticFuncPlan {
-        SemanticFuncPlan {
-            arena_base: STATIC_BASE,
-            scratch_words,
-            stable_words: 0,
-            stable_mode,
-            entry_abs_words: scratch_words,
-            obj_loc: FxHashMap::default(),
-            alloca_loc: FxHashMap::default(),
-            call_preserve: FxHashMap::default(),
-            malloc_future_abs_words: FxHashMap::default(),
-            transient_mallocs: FxHashSet::default(),
-            malloc_escape_kinds: FxHashMap::default(),
-            return_escape_caller_abs_words: 0,
-            scratch_zero_word_weight: 0,
-            stable_zero_word_weight: 0,
-        }
-    }
-
-    #[test]
-    fn backend_spill_reserve_creates_stable_frame_for_functions_without_stable_frame() {
-        let parsed = parse_module(
-            r#"
-target = "evm-ethereum-osaka"
-
-func public %entry() {
-block0:
-    return;
-}
-"#,
-        )
-        .expect("module parses");
-        let func = parsed.module.funcs()[0];
-        let mut plan = ProgramMemoryPlan {
-            arena_base: STATIC_BASE,
-            scratch_peak_words: 3,
-            stable_chain_peak_words: 0,
-            global_dyn_base: abs_addr_for_word(STATIC_BASE, 3),
-            funcs: FxHashMap::from_iter([(func, empty_func_plan(3, StableMode::None))]),
-        };
-        let reserve_words = FxHashMap::from_iter([(
-            func,
-            BackendSpillReserve {
-                scratch_words: 0,
-                stable_words: 2,
-            },
-        )]);
-
-        let schedule = CallGraphSchedule::compute(&parsed.module, &[func]);
-        plan.apply_backend_spill_reserves(&schedule, &reserve_words);
-
-        let func_plan = &plan.funcs[&func];
-        assert_eq!(func_plan.scratch_words, 3);
-        assert_eq!(func_plan.stable_words, 2);
-        assert_eq!(
-            func_plan.stable_mode,
-            StableMode::StableAbs { base_word: 3 }
-        );
-        assert_eq!(plan.scratch_peak_words, 3);
-        assert_eq!(plan.global_dyn_base, abs_addr_for_word(STATIC_BASE, 5));
-    }
-
-    #[test]
-    fn backend_spill_reserve_extends_scratch_without_static_frame() {
-        let parsed = parse_module(
-            r#"
-target = "evm-ethereum-osaka"
-
-func public %entry() {
-block0:
-    return;
-}
-"#,
-        )
-        .expect("module parses");
-        let func = parsed.module.funcs()[0];
-        let mut plan = ProgramMemoryPlan {
-            arena_base: STATIC_BASE,
-            scratch_peak_words: 3,
-            stable_chain_peak_words: 0,
-            global_dyn_base: abs_addr_for_word(STATIC_BASE, 3),
-            funcs: FxHashMap::from_iter([(func, empty_func_plan(3, StableMode::None))]),
-        };
-        let reserve_words = FxHashMap::from_iter([(
-            func,
-            BackendSpillReserve {
-                scratch_words: 2,
-                stable_words: 0,
-            },
-        )]);
-
-        let schedule = CallGraphSchedule::compute(&parsed.module, &[func]);
-        plan.apply_backend_spill_reserves(&schedule, &reserve_words);
-
-        let func_plan = &plan.funcs[&func];
-        assert_eq!(func_plan.scratch_words, 5);
-        assert_eq!(func_plan.stable_words, 0);
-        assert_eq!(func_plan.stable_mode, StableMode::None);
-        assert_eq!(plan.scratch_peak_words, 5);
-        assert_eq!(plan.global_dyn_base, abs_addr_for_word(STATIC_BASE, 5));
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StableMode {
     None,
@@ -981,5 +872,114 @@ fn verify_subset_packing(
                 right.id.as_u32(),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use sonatina_parser::parse_module;
+
+    fn empty_func_plan(scratch_words: u32, stable_mode: StableMode) -> SemanticFuncPlan {
+        SemanticFuncPlan {
+            arena_base: STATIC_BASE,
+            scratch_words,
+            stable_words: 0,
+            stable_mode,
+            entry_abs_words: scratch_words,
+            obj_loc: FxHashMap::default(),
+            alloca_loc: FxHashMap::default(),
+            call_preserve: FxHashMap::default(),
+            malloc_future_abs_words: FxHashMap::default(),
+            transient_mallocs: FxHashSet::default(),
+            malloc_escape_kinds: FxHashMap::default(),
+            return_escape_caller_abs_words: 0,
+            scratch_zero_word_weight: 0,
+            stable_zero_word_weight: 0,
+        }
+    }
+
+    #[test]
+    fn backend_spill_reserve_creates_stable_frame_for_functions_without_stable_frame() {
+        let parsed = parse_module(
+            r#"
+target = "evm-ethereum-osaka"
+
+func public %entry() {
+block0:
+    return;
+}
+"#,
+        )
+        .expect("module parses");
+        let func = parsed.module.funcs()[0];
+        let mut plan = ProgramMemoryPlan {
+            arena_base: STATIC_BASE,
+            scratch_peak_words: 3,
+            stable_chain_peak_words: 0,
+            global_dyn_base: abs_addr_for_word(STATIC_BASE, 3),
+            funcs: FxHashMap::from_iter([(func, empty_func_plan(3, StableMode::None))]),
+        };
+        let reserve_words = FxHashMap::from_iter([(
+            func,
+            BackendSpillReserve {
+                scratch_words: 0,
+                stable_words: 2,
+            },
+        )]);
+
+        let schedule = CallGraphSchedule::compute(&parsed.module, &[func]);
+        plan.apply_backend_spill_reserves(&schedule, &reserve_words);
+
+        let func_plan = &plan.funcs[&func];
+        assert_eq!(func_plan.scratch_words, 3);
+        assert_eq!(func_plan.stable_words, 2);
+        assert_eq!(
+            func_plan.stable_mode,
+            StableMode::StableAbs { base_word: 3 }
+        );
+        assert_eq!(plan.scratch_peak_words, 3);
+        assert_eq!(plan.global_dyn_base, abs_addr_for_word(STATIC_BASE, 5));
+    }
+
+    #[test]
+    fn backend_spill_reserve_extends_scratch_without_static_frame() {
+        let parsed = parse_module(
+            r#"
+target = "evm-ethereum-osaka"
+
+func public %entry() {
+block0:
+    return;
+}
+"#,
+        )
+        .expect("module parses");
+        let func = parsed.module.funcs()[0];
+        let mut plan = ProgramMemoryPlan {
+            arena_base: STATIC_BASE,
+            scratch_peak_words: 3,
+            stable_chain_peak_words: 0,
+            global_dyn_base: abs_addr_for_word(STATIC_BASE, 3),
+            funcs: FxHashMap::from_iter([(func, empty_func_plan(3, StableMode::None))]),
+        };
+        let reserve_words = FxHashMap::from_iter([(
+            func,
+            BackendSpillReserve {
+                scratch_words: 2,
+                stable_words: 0,
+            },
+        )]);
+
+        let schedule = CallGraphSchedule::compute(&parsed.module, &[func]);
+        plan.apply_backend_spill_reserves(&schedule, &reserve_words);
+
+        let func_plan = &plan.funcs[&func];
+        assert_eq!(func_plan.scratch_words, 5);
+        assert_eq!(func_plan.stable_words, 0);
+        assert_eq!(func_plan.stable_mode, StableMode::None);
+        assert_eq!(plan.scratch_peak_words, 5);
+        assert_eq!(plan.global_dyn_base, abs_addr_for_word(STATIC_BASE, 5));
     }
 }
