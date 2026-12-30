@@ -321,7 +321,7 @@ fn is_zero_constant(function: &Function, value: ValueId) -> bool {
 fn is_zero_initializer(init: &GvInitializer) -> bool {
     match init {
         GvInitializer::Immediate(Immediate::EnumTag { .. }) => false,
-        GvInitializer::Immediate(imm) => imm.as_i256().is_zero(),
+        GvInitializer::Immediate(imm) => imm.to_bits().is_zero(),
         GvInitializer::Array(elements) | GvInitializer::Struct(elements) => {
             elements.iter().all(is_zero_initializer)
         }
@@ -540,6 +540,10 @@ pub(super) fn translate_bitcast(
             Ok(builder.ins().load(clif_ty, LOAD_FLAGS, value, 0))
         } else if builder.func.dfg.value_type(value) == clif_ty {
             Ok(value)
+        } else if from_ty.is_float() || to_ty.is_float() {
+            // Equal-sized scalars include pointers in the target's integer
+            // representation. A CLIF bitcast changes the register class.
+            Ok(builder.ins().bitcast(clif_ty, MemFlagsData::new(), value))
         } else {
             Err(format!(
                 "unsupported scalar bitcast: {from_ty:?} to {to_ty:?}"

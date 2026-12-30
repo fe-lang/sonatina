@@ -10,6 +10,8 @@ mod zero_values;
 mod abi;
 #[path = "cranelift/casts.rs"]
 mod casts;
+#[path = "cranelift/float.rs"]
+mod float;
 #[path = "cranelift/globals.rs"]
 mod globals;
 #[path = "cranelift/i256.rs"]

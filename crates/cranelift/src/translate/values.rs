@@ -78,6 +78,12 @@ pub(super) fn resolve_value(
         )),
         Value::Immediate { imm, ty } => match imm {
             Immediate::I128(value) => Ok(scalar_constant(clif::types::I128, *value, builder)),
+            Immediate::F32(bits) => Ok(builder
+                .ins()
+                .f32const(clif::immediates::Ieee32::with_bits(*bits))),
+            Immediate::F64(bits) => Ok(builder
+                .ins()
+                .f64const(clif::immediates::Ieee64::with_bits(*bits))),
             _ => {
                 let clif_ty = sonatina_scalar_type_to_clif_or_err(*ty)?;
                 let i64_val = imm_to_i64(imm)?;
@@ -98,6 +104,16 @@ pub(super) fn resolve_value(
             }
             let pointer_ty = sonatina_scalar_type_to_clif_or_err(ctx.type_layout.pointer_repl())?;
             let clif_ty = sonatina_type_to_clif_or_err(*ty, pointer_ty)?;
+            if *ty == Type::F32 {
+                return Ok(builder
+                    .ins()
+                    .f32const(clif::immediates::Ieee32::with_bits(0)));
+            }
+            if *ty == Type::F64 {
+                return Ok(builder
+                    .ins()
+                    .f64const(clif::immediates::Ieee64::with_bits(0)));
+            }
             Ok(scalar_constant(clif_ty, 0, builder))
         }
         Value::Global { gv, .. } => Err(format!(

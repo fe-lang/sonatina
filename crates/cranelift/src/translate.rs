@@ -22,7 +22,10 @@ use std::collections::{HashMap, HashSet};
 use cranelift_codegen::{
     Context,
     control::ControlPlane,
-    ir::{self as clif, ArgumentPurpose, InstBuilder, MemFlagsData, TrapCode, condcodes::IntCC},
+    ir::{
+        self as clif, ArgumentPurpose, InstBuilder, MemFlagsData, TrapCode,
+        condcodes::{FloatCC, IntCC},
+    },
     isa::CallConv,
     settings,
 };
@@ -1055,6 +1058,79 @@ fn translate_function(
 
             match native_inst_set().resolve_inst(inst_data) {
                 _ if i256_op => {}
+                NativeInstKind::Fneg(op) => {
+                    let value = resolve_value(function, *op.arg(), &value_map, &mut builder)?;
+                    let result = builder.ins().fneg(value);
+                    value_map.insert(function.dfg.inst_result(inst_id).unwrap(), result);
+                }
+                NativeInstKind::Fsqrt(op) => {
+                    let value = resolve_value(function, *op.arg(), &value_map, &mut builder)?;
+                    let result = builder.ins().sqrt(value);
+                    value_map.insert(function.dfg.inst_result(inst_id).unwrap(), result);
+                }
+                NativeInstKind::Fadd(op) => translate_float_binary(
+                    *op.lhs(),
+                    *op.rhs(),
+                    inst_id,
+                    function,
+                    &mut value_map,
+                    &mut builder,
+                    |b, l, r| b.ins().fadd(l, r),
+                )?,
+                NativeInstKind::Fsub(op) => translate_float_binary(
+                    *op.lhs(),
+                    *op.rhs(),
+                    inst_id,
+                    function,
+                    &mut value_map,
+                    &mut builder,
+                    |b, l, r| b.ins().fsub(l, r),
+                )?,
+                NativeInstKind::Fmul(op) => translate_float_binary(
+                    *op.lhs(),
+                    *op.rhs(),
+                    inst_id,
+                    function,
+                    &mut value_map,
+                    &mut builder,
+                    |b, l, r| b.ins().fmul(l, r),
+                )?,
+                NativeInstKind::Fdiv(op) => translate_float_binary(
+                    *op.lhs(),
+                    *op.rhs(),
+                    inst_id,
+                    function,
+                    &mut value_map,
+                    &mut builder,
+                    |b, l, r| b.ins().fdiv(l, r),
+                )?,
+                NativeInstKind::Feq(op) => translate_float_binary(
+                    *op.lhs(),
+                    *op.rhs(),
+                    inst_id,
+                    function,
+                    &mut value_map,
+                    &mut builder,
+                    |b, l, r| b.ins().fcmp(FloatCC::Equal, l, r),
+                )?,
+                NativeInstKind::Flt(op) => translate_float_binary(
+                    *op.lhs(),
+                    *op.rhs(),
+                    inst_id,
+                    function,
+                    &mut value_map,
+                    &mut builder,
+                    |b, l, r| b.ins().fcmp(FloatCC::LessThan, l, r),
+                )?,
+                NativeInstKind::Fle(op) => translate_float_binary(
+                    *op.lhs(),
+                    *op.rhs(),
+                    inst_id,
+                    function,
+                    &mut value_map,
+                    &mut builder,
+                    |b, l, r| b.ins().fcmp(FloatCC::LessThanOrEqual, l, r),
+                )?,
                 NativeInstKind::Add(_)
                     if let Some(limb) =
                         carry_chains.add_limb(function, inst_id, &mut known_bits) =>
@@ -3431,6 +3507,22 @@ fn resolve_pointer_sized_value(
         resolve_value(function, value_id, value_map, builder)?
     };
     Ok(resize_int_value(val, pointer_type, false, builder))
+}
+
+fn translate_float_binary(
+    lhs: ValueId,
+    rhs: ValueId,
+    inst_id: InstId,
+    function: &Function,
+    value_map: &mut ValueMap,
+    builder: &mut FunctionBuilder,
+    op: impl FnOnce(&mut FunctionBuilder, clif::Value, clif::Value) -> clif::Value,
+) -> Result<(), String> {
+    let lhs = resolve_value(function, lhs, value_map, builder)?;
+    let rhs = resolve_value(function, rhs, value_map, builder)?;
+    let result = op(builder, lhs, rhs);
+    value_map.insert(function.dfg.inst_result(inst_id).unwrap(), result);
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]

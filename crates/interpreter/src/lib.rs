@@ -214,7 +214,7 @@ impl State for Machine {
         let size = self.module_ctx.size_of_unchecked(ty);
 
         // Load a value of aggregate type.
-        if !(ty.is_integral() || ty.is_pointer(&self.module_ctx)) {
+        if !(ty.is_integral() || ty.is_float() || ty.is_pointer(&self.module_ctx)) {
             let mut fields = Vec::new();
 
             match ty.resolve_compound(&self.module_ctx).unwrap() {
@@ -259,7 +259,7 @@ impl State for Machine {
             return EvalValue::Aggregate { fields, ty };
         }
 
-        // Load a value of integer/pointer type.
+        // Load the scalar's storage bits.
         let mut bytes = vec![0; size];
         let available = self.memory.len().saturating_sub(addr).min(size);
         if available > 0 {
@@ -270,8 +270,10 @@ impl State for Machine {
             Endian::Le => I256::from_le_bytes(&bytes),
         };
 
-        let imm = Immediate::from_i256(value_i256, imm_ty(&self.module_ctx, ty));
-        EvalValue::Imm(imm)
+        EvalValue::Imm(Immediate::from_bits(
+            value_i256.to_u256(),
+            imm_ty(&self.module_ctx, ty),
+        ))
     }
 
     fn store(&mut self, addr: EvalValue, value: EvalValue, ty: Type) -> EvalValue {
@@ -291,7 +293,7 @@ impl State for Machine {
         }
 
         // Store a value of aggregate type.
-        if !(ty.is_integral() || ty.is_pointer(&self.module_ctx)) {
+        if !(ty.is_integral() || ty.is_float() || ty.is_pointer(&self.module_ctx)) {
             let EvalValue::Aggregate {
                 fields,
                 ty: value_ty,
@@ -351,27 +353,44 @@ impl State for Machine {
             return EvalValue::Unknown;
         }
 
-        // Store a value of integer/pointer type.
+        // Store the scalar's storage bits.
         let Some(value) = value.as_imm() else {
             panic!("non-immediate value in a scalar store");
         };
-
         match self.module_ctx.endian() {
             Endian::Be => {
+                // EVM stores the sign-extended value in a full word.
                 let v = value.as_i256().to_u256();
                 let bytes = v.to_big_endian();
                 let slice = &bytes[bytes.len() - size..];
                 self.memory[addr..addr + size].copy_from_slice(slice);
             }
             Endian::Le => {
-                let v = value.as_i256().to_u256();
-                let bytes = v.to_little_endian();
+                let bytes = value.to_bits().to_little_endian();
                 let slice = &bytes[..size];
                 self.memory[addr..addr + size].copy_from_slice(slice);
             }
         }
 
         EvalValue::Unknown
+    }
+
+    fn bitcast_aggregate(&mut self, value: EvalValue, from: Type, to: Type) -> EvalValue {
+        let ctx = &self.module_ctx;
+        for ty in [from, to] {
+            let repr = imm_ty(ctx, ty);
+            if !repr.is_integral() && !repr.is_float() && ctx.aggregate_len(ty).is_none() {
+                return EvalValue::Unknown;
+            }
+        }
+        // Reuse the target's store/load layout in zero-filled scratch space.
+        // No address escapes and repeated casts consume no guest allocations.
+        let start = self.memory.len();
+        let addr = EvalValue::Imm(Immediate::I256(start.into()));
+        self.store(addr.clone(), value, from);
+        let result = self.load(addr, to);
+        self.memory.truncate(start);
+        result
     }
 
     fn alloca(&mut self, ty: Type) -> EvalValue {

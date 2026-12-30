@@ -173,6 +173,8 @@ pub(super) fn sonatina_type_to_clif(ty: Type, pointer_type: clif::Type) -> Optio
         Type::I32 => Some(clif::types::I32),
         Type::I64 => Some(clif::types::I64),
         Type::I128 => Some(clif::types::I128),
+        Type::F32 => Some(clif::types::F32),
+        Type::F64 => Some(clif::types::F64),
         // I256 and compound values are passed as native pointers to
         // caller- or stack-owned storage.
         Type::I256 | Type::Compound(_) => Some(pointer_type),
@@ -195,6 +197,8 @@ pub(super) fn sonatina_scalar_type_to_clif_or_err(ty: Type) -> Result<clif::Type
         Type::I32 => Ok(clif::types::I32),
         Type::I64 => Ok(clif::types::I64),
         Type::I128 => Ok(clif::types::I128),
+        Type::F32 => Ok(clif::types::F32),
+        Type::F64 => Ok(clif::types::F64),
         _ => Err(format!("unsupported scalar type for cranelift: {ty:?}")),
     }
 }

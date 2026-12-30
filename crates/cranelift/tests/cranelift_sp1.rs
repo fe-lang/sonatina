@@ -326,3 +326,31 @@ fn folded_functions_keep_their_pc_relative_pairs() {
         assert!(high.contains(&label), "no high part at {label:#x}");
     }
 }
+
+#[test]
+fn sp1_rejects_float_operations_with_an_integer_abi() {
+    let source = r#"
+target = "riscv64im-succinct-zkvm-elf"
+func public %add(v0.i32, v1.i32) -> i32 {
+block0:
+    v2.f32 = bitcast v0 f32;
+    v3.f32 = bitcast v1 f32;
+    v4.f32 = fadd v2 v3;
+    v5.i32 = bitcast v4 i32;
+    return v5;
+}
+"#;
+    for level in [OptLevel::O0, OptLevel::O2] {
+        let module = sonatina_parser::parse_module(source).unwrap().module;
+        let errors = Compile::new(module, CraneliftObjectBackend::new())
+            .with_opt_level(level)
+            .compile()
+            .unwrap_err();
+        assert!(
+            errors[0]
+                .to_string()
+                .contains("floating-point types are unsupported"),
+            "{errors:?}"
+        );
+    }
+}

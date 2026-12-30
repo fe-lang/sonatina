@@ -60,6 +60,7 @@ impl TypeLegalizer {
             Type::I1 => Type::I1,
             Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128 => Type::I256,
             Type::I256 | Type::Unit => ty,
+            Type::F32 | Type::F64 => ty,
             Type::EnumTag(_) => {
                 panic!("enum tags must be lowered before EVM type legalization");
             }
@@ -158,7 +159,7 @@ fn scalar_width_for_type(ctx: &ModuleCtx, ty: Type) -> Option<ScalarWidth> {
         Type::I64 => Some(ScalarWidth::Narrow(64)),
         Type::I128 => Some(ScalarWidth::Narrow(128)),
         Type::I256 => Some(ScalarWidth::Full256),
-        Type::EnumTag(_) => None,
+        Type::EnumTag(_) | Type::F32 | Type::F64 => None,
         Type::Compound(_) if ty.is_pointer(ctx) => Some(ScalarWidth::Full256),
         Type::Compound(_) | Type::Unit => None,
     }

@@ -406,6 +406,9 @@ model at every optimization level.
 
 ## Unsupported input
 
+The backend rejects `f32` and `f64` in signatures, values, globals and
+compound types before translating the module.
+
 Every instruction of the native instruction set is either translated or
 rejected with an error that names it. These are rejected: `get_function_ptr`,
 `sym_addr` of anything but a global, `sym_size`, and any instruction whose type

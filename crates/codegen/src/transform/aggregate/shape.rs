@@ -83,9 +83,11 @@ impl Ord for AggregateSlice {
                 Type::I64 => (4, None),
                 Type::I128 => (5, None),
                 Type::I256 => (6, None),
-                Type::EnumTag(compound) => (7, Some(compound)),
-                Type::Compound(compound) => (8, Some(compound)),
-                Type::Unit => (9, None),
+                Type::F32 => (7, None),
+                Type::F64 => (8, None),
+                Type::EnumTag(compound) => (9, Some(compound)),
+                Type::Compound(compound) => (10, Some(compound)),
+                Type::Unit => (11, None),
             };
             (ty, slice.first_leaf, slice.leaf_count)
         };

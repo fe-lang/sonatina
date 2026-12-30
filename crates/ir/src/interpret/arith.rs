@@ -1,6 +1,88 @@
 use super::{Action, EvalValue, Interpret, State, single_result};
 use crate::inst::arith::*;
 
+fn unary_float(
+    value: EvalValue,
+    op32: impl FnOnce(f32) -> f32,
+    op64: impl FnOnce(f64) -> f64,
+) -> EvalValue {
+    match value {
+        EvalValue::Imm(crate::Immediate::F32(bits)) => {
+            EvalValue::Imm(crate::Immediate::F32(op32(f32::from_bits(bits)).to_bits()))
+        }
+        EvalValue::Imm(crate::Immediate::F64(bits)) => {
+            EvalValue::Imm(crate::Immediate::F64(op64(f64::from_bits(bits)).to_bits()))
+        }
+        _ => EvalValue::Unknown,
+    }
+}
+
+fn binary_float(
+    lhs: EvalValue,
+    rhs: EvalValue,
+    op32: impl FnOnce(f32, f32) -> f32,
+    op64: impl FnOnce(f64, f64) -> f64,
+) -> EvalValue {
+    match (lhs, rhs) {
+        (
+            EvalValue::Imm(crate::Immediate::F32(lhs)),
+            EvalValue::Imm(crate::Immediate::F32(rhs)),
+        ) => EvalValue::Imm(crate::Immediate::F32(
+            op32(f32::from_bits(lhs), f32::from_bits(rhs)).to_bits(),
+        )),
+        (
+            EvalValue::Imm(crate::Immediate::F64(lhs)),
+            EvalValue::Imm(crate::Immediate::F64(rhs)),
+        ) => EvalValue::Imm(crate::Immediate::F64(
+            op64(f64::from_bits(lhs), f64::from_bits(rhs)).to_bits(),
+        )),
+        _ => EvalValue::Unknown,
+    }
+}
+
+impl Interpret for Fneg {
+    fn interpret(&self, state: &mut dyn State) -> super::EvalResults {
+        state.set_action(Action::Continue);
+        single_result(unary_float(
+            state.lookup_val(*self.arg()),
+            |value| -value,
+            |value| -value,
+        ))
+    }
+}
+
+macro_rules! impl_binary_float {
+    ($inst:ty, $op:expr) => {
+        impl Interpret for $inst {
+            fn interpret(&self, state: &mut dyn State) -> super::EvalResults {
+                state.set_action(Action::Continue);
+                single_result(binary_float(
+                    state.lookup_val(*self.lhs()),
+                    state.lookup_val(*self.rhs()),
+                    $op,
+                    $op,
+                ))
+            }
+        }
+    };
+}
+
+impl_binary_float!(Fadd, |lhs, rhs| lhs + rhs);
+impl_binary_float!(Fsub, |lhs, rhs| lhs - rhs);
+impl_binary_float!(Fmul, |lhs, rhs| lhs * rhs);
+impl_binary_float!(Fdiv, |lhs, rhs| lhs / rhs);
+
+impl Interpret for Fsqrt {
+    fn interpret(&self, state: &mut dyn State) -> super::EvalResults {
+        state.set_action(Action::Continue);
+        single_result(unary_float(
+            state.lookup_val(*self.arg()),
+            f32::sqrt,
+            f64::sqrt,
+        ))
+    }
+}
+
 impl Interpret for Neg {
     fn interpret(&self, state: &mut dyn State) -> super::EvalResults {
         state.set_action(Action::Continue);

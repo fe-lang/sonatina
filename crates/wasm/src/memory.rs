@@ -221,7 +221,7 @@ fn serialize_initializer(
                     imm.ty()
                 ));
             }
-            let words = imm.zext(Type::I256).as_i256().to_u256().to_little_endian();
+            let words = imm.to_bits().to_little_endian();
             bytes.copy_from_slice(&words[..bytes.len()]);
         }
         GvInitializer::Array(elements) => {

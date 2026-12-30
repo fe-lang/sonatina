@@ -156,6 +156,21 @@ impl FunctionVerifier<'_> {
         }
 
         for (value_id, value_data) in self.func.dfg.values_iter() {
+            if !matches!(value_data, Value::Arg { .. })
+                && let Some(message) = crate::verify::target::unsupported_type(
+                    self.ctx,
+                    self.func.dfg.value_ty(value_id),
+                )
+            {
+                self.emit(Diagnostic::error(
+                    DiagnosticCode::InvalidTypeRef,
+                    message,
+                    Location::Value {
+                        func: self.func_ref,
+                        value: value_id,
+                    },
+                ));
+            }
             match value_data {
                 Value::Immediate { imm, ty } => {
                     if imm.ty() != *ty {

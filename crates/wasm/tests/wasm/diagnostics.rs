@@ -283,3 +283,19 @@ func public %f(v0.i64, v1.*i8) {
         assert!(text.contains(needle), "{what}: {text}");
     }
 }
+
+#[test]
+fn float_globals_are_rejected_before_serialization() {
+    for global in [
+        "global private const f32 $x = 1.5;",
+        "global private const [f64; 1] $x = [-0.0];",
+    ] {
+        let source =
+            format!("{global}\nfunc public %f() -> i32 {{\nblock0:\n    return 1.i32;\n}}");
+        let error = compile_error(&source);
+        assert!(
+            matches!(&error, WasmError::Unsupported(message) if message.contains("floating-point types are unsupported")),
+            "{error}"
+        );
+    }
+}

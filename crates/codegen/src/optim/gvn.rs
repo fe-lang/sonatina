@@ -72,6 +72,8 @@ fn make_gvn_unary_key(
             Some(cmp::IsZero::new(is.has_is_zero()?, arg).owned_key(&[result_ty]))
         }
         UnaryInstKind::Neg
+        | UnaryInstKind::Fneg
+        | UnaryInstKind::Fsqrt
         | UnaryInstKind::Not
         | UnaryInstKind::Bswap
         | UnaryInstKind::Clz

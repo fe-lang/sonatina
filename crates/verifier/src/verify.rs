@@ -11,7 +11,10 @@ use crate::{
 
 mod function;
 mod module_invariants;
+mod target;
 mod type_utils;
+
+pub use target::check_target_types;
 
 pub fn verify_module(module: &Module, cfg: &VerifierConfig) -> VerificationReport {
     let mut report = verify_module_invariants(module, cfg);

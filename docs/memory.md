@@ -8,9 +8,9 @@ It replaces the earlier `docs/undef.md` contract.
 
 - **V1 (Concrete values only).** Every SSA value holds a concrete value of its
   type. There is no `undef` and no `freeze`. Constants are immediates
-  (including `Immediate::zero` for all integral and enum-tag types), globals,
-  and `zero.T` (for unit and compound types: zero-filled aggregates, null
-  pointers and object references, and the unit value).
+  (including `Immediate::zero` for integral, floating-point and enum-tag types),
+  globals and `zero.T`. A zero constant has all bits clear, including the
+  sign bit of a floating-point value.
 - **V2 (Bit-width semantics).** A value of `iN` is an `N`-bit integer. Holding
   narrow integers in zero-extended (unsigned-normalized) 256-bit words on EVM
   is a backend representation invariant, not part of the IR's value domain.
@@ -23,6 +23,13 @@ It replaces the earlier `docs/undef.md` contract.
   are all uninhabited, or structs and non-empty arrays containing an
   uninhabited type). Functions that never return use unit return signatures and
   callers follow them with `unreachable`. The verifier enforces V4.
+- **V5 (Floating-point values).** The x86-64 and AArch64 targets support
+  IEEE 754 binary32 (`f32`) and binary64 (`f64`). Storage, transport and
+  equal-size scalar bitcasts preserve the exact bits, including signed zeros
+  and NaN payloads. The ordered comparisons `feq`, `flt` and `fle` compare
+  numeric values. Both signs of zero compare equal, and every comparison
+  involving NaN returns false. Float arithmetic may change NaN payloads.
+  The integer division rule in U5 does not apply to `fdiv`.
 
 ## Memory, at Two Levels
 

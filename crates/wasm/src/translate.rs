@@ -168,6 +168,8 @@ fn type_name(ctx: &ModuleCtx, ty: Type) -> String {
         Type::I64 => "i64".to_string(),
         Type::I128 => "i128".to_string(),
         Type::I256 => "i256".to_string(),
+        Type::F32 => "f32".to_string(),
+        Type::F64 => "f64".to_string(),
         Type::EnumTag(_) => "an enum tag".to_string(),
         Type::Compound(_) => match ty.resolve_compound(ctx) {
             Some(CompoundType::Ptr(_)) => "a pointer",
@@ -2381,6 +2383,15 @@ impl<'a> FunctionTranslator<'a> {
             return self.wide_arith(*wb, inst_id, wide, wide_op, (lhs, rhs));
         }
         match kind {
+            NativeInstKind::Fneg(_)
+            | NativeInstKind::Fsqrt(_)
+            | NativeInstKind::Fadd(_)
+            | NativeInstKind::Fsub(_)
+            | NativeInstKind::Fmul(_)
+            | NativeInstKind::Fdiv(_)
+            | NativeInstKind::Feq(_)
+            | NativeInstKind::Flt(_)
+            | NativeInstKind::Fle(_) => return Err(self.unsupported_inst(op)),
             // Phi inputs are passed as block arguments by the predecessors.
             NativeInstKind::Phi(_) => {}
 
