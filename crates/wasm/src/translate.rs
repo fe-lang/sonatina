@@ -29,6 +29,8 @@
 
 use std::collections::{HashSet, hash_map::Entry};
 
+use std::collections::BTreeMap;
+
 use rustc_hash::{FxHashMap, FxHashSet};
 use waffle::{
     BlockTarget, ExportKind, Func, FuncDecl, FunctionBody, MemoryArg, Module as WaffleModule,
@@ -373,6 +375,7 @@ fn scan_module(module: &Module) -> Scan {
 pub(super) fn translate_module(
     module: &Module,
     import_module: &str,
+    import_overrides: &BTreeMap<String, (String, String)>,
     stack_bytes: u32,
     host_allocator: bool,
     heap_poison: bool,
@@ -413,6 +416,7 @@ pub(super) fn translate_module(
     // WAFFLE requires imported functions to take the lowest function indexes,
     // so declare every import before any defined function.
     let mut definitions = Vec::new();
+    let mut seen_imports: BTreeMap<(String, String), String> = BTreeMap::new();
     for &func_ref in &funcs {
         let name = module.ctx.func_sig(func_ref, |sig| sig.name().to_string());
         let linkage = module.ctx.func_linkage(func_ref);
@@ -423,6 +427,11 @@ pub(super) fn translate_module(
 
         match (linkage, has_body) {
             (Linkage::External, false) if matches!(name.as_str(), "malloc" | "free") => {
+                if import_overrides.contains_key(&name) {
+                    return Err(invalid(format!(
+                        "cannot override import for non-import function `{name}`"
+                    )));
+                }
                 let target = heap_call_target(module, func_ref, &name)?;
                 let (params, rets) = module.ctx.func_sig(func_ref, |sig| {
                     (sig.args().to_vec(), sig.ret_tys().to_vec())
@@ -440,6 +449,11 @@ pub(super) fn translate_module(
                 );
             }
             (Linkage::External, false) if is_memory_copy_declaration(module, func_ref, &name) => {
+                if import_overrides.contains_key(&name) {
+                    return Err(invalid(format!(
+                        "cannot override import for non-import function `{name}`"
+                    )));
+                }
                 let (params, rets) = module.ctx.func_sig(func_ref, |sig| {
                     (sig.args().to_vec(), sig.ret_tys().to_vec())
                 });
@@ -457,11 +471,21 @@ pub(super) fn translate_module(
             }
             (Linkage::External, false) => {
                 let signature = declared_signature(module, func_ref, &name, &plan, true)?;
+                let (import_mod, import_name) = import_overrides
+                    .get(&name)
+                    .map(|(module, field)| (module.as_str(), field.as_str()))
+                    .unwrap_or((import_module, name.as_str()));
+                let key = (import_mod.to_string(), import_name.to_string());
+                if let Some(first) = seen_imports.insert(key.clone(), name.clone()) {
+                    return Err(invalid(format!(
+                        "duplicate import ({import_mod:?}, {import_name:?}) for `{first}` and `{name}`"
+                    )));
+                }
                 let wsig = memory::signature(&mut wmod, signature.wasm);
                 let func = wmod.funcs.push(FuncDecl::Import(wsig, name.clone()));
                 wmod.imports.push(waffle::Import {
-                    module: import_module.to_string(),
-                    name,
+                    module: key.0,
+                    name: key.1,
                     kind: waffle::ImportKind::Func(func),
                 });
                 callees.insert(
@@ -487,6 +511,11 @@ pub(super) fn translate_module(
                 )));
             }
             (Linkage::Public | Linkage::Private, true) => {
+                if import_overrides.contains_key(&name) {
+                    return Err(invalid(format!(
+                        "cannot override import for non-import function `{name}`"
+                    )));
+                }
                 definitions.push((func_ref, name, linkage))
             }
         }

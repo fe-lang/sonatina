@@ -199,6 +199,234 @@ fn the_import_module_can_be_chosen() {
     );
 }
 
+#[test]
+fn import_overrides_namespace_and_rename_individual_imports() {
+    let source = "func external %canvas_release(v0.i32) {
+}
+func external %audio_release(v0.i32) {
+}
+func external %canvas_fill_rect(v0.i32, v1.i32) {
+}
+func external %default_ping() -> i32 {
+}
+func public %run(v0.i32, v1.i32, v2.i32) -> i32 {
+    block0:
+        call %canvas_fill_rect v0 v2;
+        call %canvas_release v0;
+        call %audio_release v1;
+        v3.i32 = call %default_ping;
+        return v3;
+}
+";
+    let module = parse(source);
+    let artifact = WasmBackend::new()
+        .with_import_module("env")
+        .with_import_override("canvas_release", "Canvas2D", "release")
+        .with_import_override("audio_release", "AudioNode", "release")
+        .with_import_overrides([(
+            "canvas_fill_rect".to_string(),
+            ("Canvas2D".to_string(), "fillRect".to_string()),
+        )])
+        .compile_module(&module, &BackendOptions::default())
+        .unwrap();
+    let bytes = artifact.as_bytes();
+    assert_eq!(
+        imports(bytes),
+        [
+            ("Canvas2D".to_string(), "release".to_string()),
+            ("AudioNode".to_string(), "release".to_string()),
+            ("Canvas2D".to_string(), "fillRect".to_string()),
+            ("env".to_string(), "default_ping".to_string()),
+        ]
+    );
+
+    let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let log_fill = log.clone();
+    let log_canvas = log.clone();
+    let log_audio = log.clone();
+    let mut machine = Machine::with_imports(bytes, |linker| {
+        linker
+            .func_wrap("Canvas2D", "fillRect", move |slot: i32, w: i32| {
+                log_fill
+                    .lock()
+                    .unwrap()
+                    .push(format!("Canvas2D.fillRect({slot},{w})"));
+            })
+            .unwrap();
+        linker
+            .func_wrap("Canvas2D", "release", move |slot: i32| {
+                log_canvas
+                    .lock()
+                    .unwrap()
+                    .push(format!("Canvas2D.release({slot})"));
+            })
+            .unwrap();
+        linker
+            .func_wrap("AudioNode", "release", move |slot: i32| {
+                log_audio
+                    .lock()
+                    .unwrap()
+                    .push(format!("AudioNode.release({slot})"));
+            })
+            .unwrap();
+        linker.func_wrap("env", "default_ping", || 42i32).unwrap();
+    });
+    let run = machine.func("run");
+    assert_eq!(
+        i32s(&machine.call(&run, &[Val::I32(1), Val::I32(2), Val::I32(72)])),
+        [42]
+    );
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            "Canvas2D.fillRect(1,72)",
+            "Canvas2D.release(1)",
+            "AudioNode.release(2)",
+        ]
+    );
+}
+
+#[test]
+fn import_overrides_reject_duplicates_and_collisions_with_default_module() {
+    let source = "func external %a(v0.i32) {
+}
+func external %b(v0.i32) {
+}
+func external %target(v0.i32) {
+}
+func public %run(v0.i32) {
+    block0:
+        call %a v0;
+        call %b v0;
+        call %target v0;
+        return;
+}
+";
+    let module = parse(source);
+
+    let err = WasmBackend::new()
+        .with_import_override("a", "Ns", "dup")
+        .with_import_override("b", "Ns", "dup")
+        .compile_module(&module, &BackendOptions::default())
+        .unwrap_err();
+    assert!(
+        err.iter()
+            .any(|e| e.to_string().contains("duplicate import (\"Ns\", \"dup\")")),
+        "unexpected error: {err:?}"
+    );
+
+    let err = WasmBackend::new()
+        .with_import_module("env")
+        .with_import_override("a", "env", "target")
+        .compile_module(&module, &BackendOptions::default())
+        .unwrap_err();
+    assert!(
+        err.iter().any(|e| e
+            .to_string()
+            .contains("duplicate import (\"env\", \"target\")")),
+        "unexpected error: {err:?}"
+    );
+
+    // Dotted module/field names stay distinct in diagnostics.
+    let err = WasmBackend::new()
+        .with_import_override("a", "a.b", "c")
+        .with_import_override("b", "a.b", "c")
+        .compile_module(&module, &BackendOptions::default())
+        .unwrap_err();
+    assert!(
+        err.iter()
+            .any(|e| e.to_string().contains("duplicate import (\"a.b\", \"c\")")),
+        "unexpected error: {err:?}"
+    );
+}
+
+#[test]
+fn import_overrides_last_write_wins_and_allow_empty_names() {
+    let source = "func external %a(v0.i32) {
+}
+func external %b(v0.i32) {
+}
+func external %c(v0.i32) {
+}
+func public %run(v0.i32) {
+    block0:
+        call %a v0;
+        call %b v0;
+        call %c v0;
+        return;
+}
+";
+    let module = parse(source);
+    let artifact = WasmBackend::new()
+        .with_import_override("a", "First", "one")
+        .with_import_overrides([
+            ("a".to_string(), ("Bulk".to_string(), "two".to_string())),
+            ("a".to_string(), ("Final".to_string(), "three".to_string())),
+            ("b".to_string(), ("Bulk".to_string(), "old".to_string())),
+        ])
+        .with_import_override("b", "", "")
+        .with_import_module("default_mod")
+        .compile_module(&module, &BackendOptions::default())
+        .unwrap();
+    assert_eq!(
+        imports(artifact.as_bytes()),
+        [
+            ("Final".to_string(), "three".to_string()),
+            ("".to_string(), "".to_string()),
+            ("default_mod".to_string(), "c".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn import_overrides_reject_non_import_functions_and_ignore_absent_symbols() {
+    let source = "func external %malloc(v0.i32) -> *i8 {
+}
+func external %free(v0.*i8) {
+}
+func external %memcpy(v0.*i8, v1.*i8, v2.i32) -> *i8 {
+}
+func external %memmove(v0.*i8, v1.*i8, v2.i32) -> *i8 {
+}
+func external %host(v0.i32) -> i32 {
+}
+func private %helper(v0.i32) -> i32 {
+    block0:
+        v1.i32 = call %host v0;
+        return v1;
+}
+func public %defined(v0.i32) -> i32 {
+    block0:
+        v1.i32 = call %helper v0;
+        return v1;
+}
+";
+    let module = parse(source);
+
+    for bad in ["defined", "helper", "malloc", "free", "memcpy", "memmove"] {
+        let err = WasmBackend::new()
+            .with_import_override(bad, "Custom", "fn")
+            .compile_module(&module, &BackendOptions::default())
+            .unwrap_err();
+        assert!(
+            err.iter().any(|e| e.to_string().contains(&format!(
+                "cannot override import for non-import function `{bad}`"
+            ))),
+            "unexpected error for {bad}: {err:?}"
+        );
+    }
+
+    let artifact = WasmBackend::new()
+        .with_import_override("dced_away", "Custom", "gone")
+        .with_import_override("host", "Custom", "host")
+        .compile_module(&module, &BackendOptions::default())
+        .unwrap();
+    assert_eq!(
+        imports(artifact.as_bytes()),
+        [("Custom".to_string(), "host".to_string())]
+    );
+}
+
 fn typed_memory_module() -> String {
     let mut source = String::new();
     for ty in ["i8", "i16", "i32", "i64"] {
