@@ -15,8 +15,10 @@ use crate::{
     },
     object::{CompileOptions, ObjectArtifact, ObjectCompileError, compile_all_objects},
     optim::{
-        Pipeline, evm_cost::collect_embedded_sections, loop_unroll::RuntimeSizeBudget,
-        pipeline::PipelineRunReport,
+        Pipeline,
+        evm_cost::collect_embedded_sections,
+        loop_unroll::RuntimeSizeBudget,
+        pipeline::{Hooks, Observed, PassObserver, PipelineRunReport},
     },
     stackalloc::StackifySearchProfile,
     transform::aggregate::fold_fresh_aggregates,
@@ -105,31 +107,35 @@ impl<B: Backend> Compile<B> {
     /// Run the backend's optimization pipeline (idempotent) and return a
     /// reference to the optimized module for inspection or IR dumping.
     pub fn optimize(&mut self) -> &Module {
+        self.optimize_with_hooks(&mut ())
+    }
+
+    fn optimize_with_hooks(&mut self, hooks: &mut impl Hooks) -> &Module {
         if !self.optimized {
             if let Some(budget) = self.backend.initial_size_budget(&self.options) {
                 let funcs = self.module.funcs();
                 self.pre_opt_module = Some(self.module.clone_for_funcs(&funcs));
                 fold_fresh_aggregates(&self.module);
                 if let Some(pre_growth) = self.backend.pre_growth_pipeline(&self.options) {
-                    pre_growth.run(&mut self.module);
+                    pre_growth.run_with_hooks(&mut self.module, hooks);
                     let pre_growth_funcs = self.module.funcs();
                     self.pre_growth_module = Some(self.module.clone_for_funcs(&pre_growth_funcs));
                     self.last_opt_report = self
                         .backend
                         .growth_pipeline(&self.options, &budget)
-                        .run_with_report(&mut self.module);
+                        .run_with_hooks(&mut self.module, hooks);
                 } else {
                     self.last_opt_report = self
                         .backend
                         .pipeline(&self.options)
-                        .run_with_report(&mut self.module);
+                        .run_with_hooks(&mut self.module, hooks);
                 }
             } else {
                 fold_fresh_aggregates(&self.module);
                 self.last_opt_report = self
                     .backend
                     .pipeline(&self.options)
-                    .run_with_report(&mut self.module);
+                    .run_with_hooks(&mut self.module, hooks);
             }
             self.optimized = true;
         }
@@ -202,10 +208,11 @@ impl<B: Backend> Compile<B> {
 
     fn compile_internal(
         &mut self,
+        hooks: &mut impl Hooks,
         has_post_opt_hook: bool,
         mut on_post_opt: impl FnMut(&mut Self),
     ) -> Result<B::Artifact, Vec<B::Error>> {
-        self.optimize();
+        self.optimize_with_hooks(hooks);
         on_post_opt(self);
         let allow_ir_retries = has_post_opt_hook || !self.provenance_stamped;
         let has_retry_snapshot = self.pre_growth_module.is_some() || self.pre_opt_module.is_some();
@@ -273,10 +280,11 @@ impl<B: Backend> Compile<B> {
                                 } else {
                                     break;
                                 };
+                            hooks.retry();
                             let retry_report = self
                                 .backend
                                 .growth_pipeline(&self.options, &budget)
-                                .run_with_report(&mut retry_module);
+                                .run_with_hooks(&mut retry_module, hooks);
                             let prev_module = std::mem::replace(&mut self.module, retry_module);
                             let prev_report =
                                 std::mem::replace(&mut self.last_opt_report, retry_report);
@@ -329,10 +337,11 @@ impl<B: Backend> Compile<B> {
                             let funcs = base.funcs();
                             let mut retry_module = base.clone_for_funcs(&funcs);
                             fold_fresh_aggregates(&retry_module);
+                            hooks.retry();
                             let retry_report = self
                                 .backend
                                 .size_fallback_pipeline(&self.options)
-                                .run_with_report(&mut retry_module);
+                                .run_with_hooks(&mut retry_module, hooks);
                             let prev_module = std::mem::replace(&mut self.module, retry_module);
                             let prev_report =
                                 std::mem::replace(&mut self.last_opt_report, retry_report);
@@ -375,11 +384,11 @@ impl<B: Backend> Compile<B> {
         &mut self,
         on_post_opt: impl FnMut(&mut Self),
     ) -> Result<B::Artifact, Vec<B::Error>> {
-        self.compile_internal(true, on_post_opt)
+        self.compile_internal(&mut (), true, on_post_opt)
     }
 
     pub fn compile(mut self) -> Result<B::Artifact, Vec<B::Error>> {
-        self.compile_internal(false, |_| {})
+        self.compile_internal(&mut (), false, |_| {})
     }
 }
 
@@ -841,6 +850,23 @@ impl EvmCompile {
 
     pub fn optimize(&mut self) -> &Module {
         self.inner.optimize()
+    }
+
+    /// Observe the initial optimization pipelines. Calling this after
+    /// optimization has already completed produces no events.
+    pub fn optimize_with_observer(&mut self, observer: &mut dyn PassObserver) -> &Module {
+        self.inner.optimize_with_hooks(&mut Observed::new(observer))
+    }
+
+    /// Like compile(), observing optimization passes including any IR size
+    /// retries. Already completed optimization is not replayed. Backend-only
+    /// recovery runs no pipeline and emits no pass events.
+    pub fn compile_with_observer(
+        mut self,
+        observer: &mut dyn PassObserver,
+    ) -> Result<Vec<ObjectArtifact>, Vec<ObjectCompileError>> {
+        self.inner
+            .compile_internal(&mut Observed::new(observer), false, |_| {})
     }
 
     pub fn stamp_post_opt_provenance(

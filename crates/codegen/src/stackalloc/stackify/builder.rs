@@ -828,6 +828,43 @@ mod tests {
     use sonatina_parser::parse_module;
 
     #[test]
+    fn entry_stacks_distinguish_missing_from_empty() {
+        let parsed = parse_module(
+            r#"target = "evm-ethereum-osaka"
+func public %runtime() {
+block0:
+    evm_stop;
+block1:
+    evm_stop;
+}
+"#,
+        )
+        .unwrap();
+        parsed
+            .module
+            .func_store
+            .view(parsed.module.funcs()[0], |func| {
+                let mut cfg = ControlFlowGraph::new();
+                cfg.compute(func);
+                let mut dom = DomTree::new();
+                dom.compute(&cfg);
+                let mut live = Liveness::new();
+                live.compute(func, &cfg);
+                let build = || StackifyBuilder::new(func, &cfg, &dom, &live, 16);
+                assert!(build().compute().entry_stacks.is_empty());
+                let recorded = build().with_entry_stack_record(true).compute();
+                let mut blocks = func.layout.iter_block();
+                assert!(
+                    recorded.entry_stacks[blocks.next().unwrap()]
+                        .as_ref()
+                        .unwrap()
+                        .is_empty()
+                );
+                assert!(recorded.entry_stacks[blocks.next().unwrap()].is_none());
+            });
+    }
+
+    #[test]
     fn rematerialization_preserves_offset_width_and_excludes_mutable_reads() {
         let parsed = parse_module(
             r#"

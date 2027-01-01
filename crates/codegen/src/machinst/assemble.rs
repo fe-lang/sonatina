@@ -510,11 +510,15 @@ impl<Op> FuncLayout<Op> {
         self.offset
     }
 
-    /// Where `block` starts, if it is laid out.
-    pub(crate) fn block_offset(&self, block: BlockId) -> Option<u32> {
-        self.block_order
-            .contains(&block)
-            .then(|| self.block_offsets[block])
+    /// Exact section-relative range after layout and fixups. Emission order
+    /// can differ from machine IR order, including omitted and empty blocks.
+    pub(crate) fn block_range(&self, block: BlockId) -> Option<std::ops::Range<u32>> {
+        let i = self.block_order.iter().position(|&b| b == block)?;
+        let end = self
+            .block_order
+            .get(i + 1)
+            .map_or_else(|| self.end(), |&next| self.block_offsets[next]);
+        Some(self.block_offsets[block]..end)
     }
 }
 

@@ -413,6 +413,57 @@ impl Step {
     }
 }
 
+/// Observe the ordered passes of one pipeline or compile call. A function
+/// pass produces one pair around the complete parallel round. Indices start
+/// at zero. Each callback receives a fresh snapshot: even interior mutations
+/// through the function store cannot affect compilation or later events.
+pub trait PassObserver {
+    fn pre_pass(&mut self, index: usize, name: &'static str, module: &Module);
+    /// The pass's change flag, which need not imply different printed IR.
+    fn post_pass(&mut self, index: usize, name: &'static str, module: &Module, changed: bool);
+    /// A size retry is starting from an earlier module. Its passes may be
+    /// discarded if backend compilation fails. Indices continue across retries.
+    fn on_retry(&mut self) {}
+}
+
+// Static dispatch keeps the ordinary runner free of snapshots and counters.
+pub(crate) trait Hooks {
+    fn before(&mut self, _name: &'static str, _module: &Module) {}
+    fn after(&mut self, _name: &'static str, _module: &Module, _changed: bool) {}
+    fn retry(&mut self) {}
+}
+
+impl Hooks for () {}
+
+pub(crate) struct Observed<'a> {
+    observer: &'a mut dyn PassObserver,
+    index: usize,
+}
+
+impl<'a> Observed<'a> {
+    pub(crate) fn new(observer: &'a mut dyn PassObserver) -> Self {
+        Self { observer, index: 0 }
+    }
+}
+
+impl Hooks for Observed<'_> {
+    fn before(&mut self, name: &'static str, module: &Module) {
+        let snapshot = module.clone_for_funcs(&module.funcs());
+        self.observer.pre_pass(self.index, name, &snapshot);
+    }
+
+    fn after(&mut self, name: &'static str, module: &Module, changed: bool) {
+        let snapshot = module.clone_for_funcs(&module.funcs());
+        self.observer
+            .post_pass(self.index, name, &snapshot, changed);
+        self.index += 1;
+    }
+
+    fn retry(&mut self) {
+        self.observer.on_retry();
+    }
+}
+
 /// Summary reported by [`Pipeline::run_with_report`] for EIP-170 recovery
 /// calibration.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -1025,6 +1076,24 @@ impl Pipeline {
 
     /// Run the full pipeline on `module` and return a [`PipelineRunReport`].
     pub fn run_with_report(&self, module: &mut Module) -> PipelineRunReport {
+        self.run_with_hooks(module, &mut ())
+    }
+
+    /// Run the same pipeline, reporting each module step and each individual
+    /// pass inside a function round. Snapshot costs are opt-in.
+    pub fn run_with_observer(
+        &self,
+        module: &mut Module,
+        observer: &mut dyn PassObserver,
+    ) -> PipelineRunReport {
+        self.run_with_hooks(module, &mut Observed::new(observer))
+    }
+
+    pub(crate) fn run_with_hooks(
+        &self,
+        module: &mut Module,
+        hooks: &mut impl Hooks,
+    ) -> PipelineRunReport {
         let _run_span = info_span!(
             "sonatina.optim.pipeline.run",
             steps_len = self.steps.len(),
@@ -1043,7 +1112,10 @@ impl Pipeline {
                 step = step.as_str()
             )
             .entered();
-            match step {
+            if !matches!(step, Step::FuncPasses(_)) {
+                hooks.before(step.as_str(), module);
+            }
+            let changed = match step {
                 Step::Inline => {
                     if func_behavior_dirty {
                         let _span =
@@ -1056,6 +1128,7 @@ impl Pipeline {
                         inliner.run(module)
                     };
                     func_behavior_dirty = stats.changed;
+                    stats.changed
                 }
                 Step::FuncPasses(passes) => {
                     let _span = debug_span!(
@@ -1063,12 +1136,14 @@ impl Pipeline {
                         pass_count = passes.len()
                     )
                     .entered();
-                    run_function_pass_round(
+                    run_round_with_hooks(
                         module,
                         passes,
                         &mut func_behavior_dirty,
                         PassScope::Module,
+                        hooks,
                     );
+                    continue;
                 }
                 Step::DeadArgElim => {
                     let _span = debug_span!("sonatina.optim.pipeline.dead_arg_elim").entered();
@@ -1077,20 +1152,23 @@ impl Pipeline {
                     } else {
                         Vec::new()
                     };
-                    run_dead_arg_elim(module, &roots, DeadArgElimConfig::default());
+                    let stats = run_dead_arg_elim(module, &roots, DeadArgElimConfig::default());
                     func_behavior_dirty = true;
+                    stats.rewritten_funcs != 0
                 }
                 Step::PromoteObjectArgs => {
                     let _span =
                         debug_span!("sonatina.optim.pipeline.promote_object_args").entered();
-                    ObjectArgPromotion::default().run(module);
+                    let stats = ObjectArgPromotion::default().run(module);
                     func_behavior_dirty = true;
+                    stats.promoted_args != 0
                 }
                 Step::DeadFuncElim => {
                     let _span = debug_span!("sonatina.optim.pipeline.dead_func_elim").entered();
                     let roots = collect_object_roots(module);
-                    run_dead_func_elim(module, &roots, DeadFuncElimConfig::default());
+                    let stats = run_dead_func_elim(module, &roots, DeadFuncElimConfig::default());
                     func_behavior_dirty = true;
+                    stats.removed_defs != 0
                 }
                 Step::LoopUnrollPolicy {
                     policy,
@@ -1117,8 +1195,10 @@ impl Pipeline {
                         entry.unrolled_loops =
                             entry.unrolled_loops.saturating_add(sec_stat.unrolled_loops);
                     }
+                    stats.changed
                 }
-            }
+            };
+            hooks.after(step.as_str(), module, changed);
         }
         report
     }
@@ -1142,7 +1222,17 @@ pub(crate) fn run_function_pass_round(
     module: &Module,
     passes: &[Pass],
     func_behavior_dirty: &mut bool,
+    scope: PassScope<'_>,
+) {
+    run_round_with_hooks(module, passes, func_behavior_dirty, scope, &mut ());
+}
+
+fn run_round_with_hooks(
+    module: &Module,
+    passes: &[Pass],
+    func_behavior_dirty: &mut bool,
     mut scope: PassScope<'_>,
+    hooks: &mut impl Hooks,
 ) {
     let mut round_facts = RoundFacts::default();
     for &pass in passes {
@@ -1151,7 +1241,9 @@ pub(crate) fn run_function_pass_round(
             func_behavior::analyze_module(module);
             *func_behavior_dirty = false;
         }
+        hooks.before(pass.as_str(), module);
         let result = run_module_pass(pass, module, &mut scope, &mut round_facts);
+        hooks.after(pass.as_str(), module, result.changed);
         if result.changed && result.invalidates_func_behavior {
             *func_behavior_dirty = true;
         }

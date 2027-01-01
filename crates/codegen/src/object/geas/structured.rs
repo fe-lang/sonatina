@@ -100,7 +100,13 @@ impl Structure {
                         }
                         result.names.insert(pc, label);
                     }
-                    write_stack(&mut heading, function, &plan.alloc.entry_stacks[block]);
+                    write_stack(
+                        &mut heading,
+                        function,
+                        plan.alloc.entry_stacks[block]
+                            .as_deref()
+                            .unwrap_or_default(),
+                    );
                     result.headings.insert(pc, heading);
                 }
             });
