@@ -9,6 +9,8 @@ mod tail;
 mod translate;
 mod wide;
 
+use std::collections::BTreeMap;
+
 use sonatina_ir::Module;
 use sonatina_triple::{Architecture, OperatingSystem, TargetTriple, Vendor};
 use sonatina_verifier::{VerifierConfig, verify_function_signature};
@@ -84,6 +86,7 @@ impl WasmArtifact {
 #[derive(Debug, Clone)]
 pub struct WasmBackend {
     import_module: String,
+    import_overrides: BTreeMap<String, (String, String)>,
     stack_bytes: u32,
     host_allocator: bool,
     heap_poison: bool,
@@ -99,16 +102,48 @@ impl WasmBackend {
     pub fn new() -> Self {
         Self {
             import_module: DEFAULT_IMPORT_MODULE.to_string(),
+            import_overrides: BTreeMap::new(),
             stack_bytes: memory::DEFAULT_STACK_BYTES,
             host_allocator: false,
             heap_poison: false,
         }
     }
 
-    /// Select the import module under which every `extern` function is
-    /// imported. The import field name is the function's symbol.
+    /// Select the default import module under which `extern` functions without
+    /// a per-symbol override are imported. The import field name defaults to
+    /// the function's symbol.
     pub fn with_import_module(mut self, module: impl Into<String>) -> Self {
         self.import_module = module.into();
+        self
+    }
+
+    /// Override the WebAssembly `(module, name)` import pair for a single
+    /// external IR symbol. Takes precedence over [`Self::with_import_module`].
+    ///
+    /// Overrides targeting a defined function or built-in runtime routine
+    /// (`malloc`, `free`, `memcpy`, `memmove`) fail compilation. Overrides for
+    /// symbols absent from the module (for example after dead-code elimination)
+    /// are ignored.
+    pub fn with_import_override(
+        mut self,
+        symbol: impl Into<String>,
+        module: impl Into<String>,
+        name: impl Into<String>,
+    ) -> Self {
+        self.import_overrides
+            .insert(symbol.into(), (module.into(), name.into()));
+        self
+    }
+
+    /// Register multiple per-symbol WebAssembly `(module, name)` import
+    /// overrides. Each entry maps an external IR symbol to `(module, name)` and
+    /// takes precedence over [`Self::with_import_module`]. Later entries with
+    /// the same symbol replace earlier ones.
+    pub fn with_import_overrides(
+        mut self,
+        overrides: impl IntoIterator<Item = (String, (String, String))>,
+    ) -> Self {
+        self.import_overrides.extend(overrides);
         self
     }
 
@@ -184,6 +219,7 @@ impl Backend for WasmBackend {
         let mut translated = translate::translate_module(
             &module,
             &self.import_module,
+            &self.import_overrides,
             self.stack_bytes,
             self.host_allocator,
             self.heap_poison,

@@ -83,10 +83,15 @@ are canonical: an `i8` holding -1 is returned as 255.
   parameters and results of an exported function are integers of at most 64 bits
   and pointers (as `i32`); a struct, array, `i128`, `i256` or reference in the signature
   of a public function is an error.
-- A function with `external` linkage and no body is imported as a function
-  whose field name is its symbol. The module name is `env` unless
-  `WasmBackend::with_import_module` selects another. Imports take the same
-  kinds of parameters as exports.
+- A function with `external` linkage and no body is imported as a function. By
+  default, its field name is its symbol and its module name is `env` (or the
+  module selected by `WasmBackend::with_import_module`).
+  `WasmBackend::with_import_override` and `WasmBackend::with_import_overrides`
+  override individual external symbols with an explicit `(module, name)` pair;
+  later entries for the same symbol win, overrides take precedence over
+  `with_import_module`, duplicate resolved `(module, name)` pairs fail
+  compilation, and overrides targeting defined or built-in runtime functions
+  are rejected. Imports take the same kinds of parameters as exports.
 - Functions may return several values (WebAssembly multi-value), among them
   values held in parts.
 - The module has a name section with the names of its functions, so an engine
